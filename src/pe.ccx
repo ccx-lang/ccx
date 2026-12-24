@@ -24,27 +24,9 @@ typedef struct {
     unsigned size, align, rva, raw, stored;
 } PeSection;
 
-typedef struct {
-    const unsigned char *bytes, *relocs;
-    char name[types::NAME_SIZE];
-    unsigned size, alignment, order, merged, reloc_count;
-    int section;
-} InputPart;
-
-typedef struct {
-    char name[types::NAME_SIZE];
-    unsigned offset, type, storage;
-    /* Nonnegative values index output sections. -1 is discarded, -2 is external and undefined. */
-    int section, present;
-} InputSymbol;
-
-typedef struct {
-    const types::ObjectImage *input;
-    const unsigned char *strings, *symbols_at;
-    unsigned strings_size, part_count, symbol_count;
-    InputPart *parts;
-    InputSymbol *symbols;
-} PeInput;
+typedef types::CoffLinkSection InputPart;
+typedef types::CoffLinkSymbol InputSymbol;
+typedef types::CoffLinkInput PeInput;
 
 typedef struct {
     const char *name;
@@ -804,7 +786,7 @@ static void map_pe_text(const PeInput *input, types::size_t *offset, types::size
 
 extern "C" unsigned char *pe_image(const char *path, const types::Target *target,
                                    const types::ObjectImage *objects, unsigned count, types::size_t *size,
-                                   types::LinkedText *text)
+                                   types::LinkedText *text, types::ObjectImage *pdb)
 {
     PeLink link = {0};
     unsigned i;
@@ -854,13 +836,19 @@ extern "C" unsigned char *pe_image(const char *path, const types::Target *target
     write_imports(&link);
     for (i = 0; i < count; ++i)
         merge_input(&link, &inputs[i]);
+    sort_exception_table(&link);
+    write_base_relocs(&link);
+    write_headers(&link);
+    if (pdb) {
+        types::ObjectImage image = {path, link.image, link.file_size};
+        abi::pe_attach_pdb(&image, pdb, inputs, count);
+        link.image = image.bytes;
+        link.file_size = (unsigned)image.size;
+    }
     for (i = 0; i < count; ++i) {
         abi::host_resize(inputs[i].parts, 0);
         abi::host_resize(inputs[i].symbols, 0);
     }
-    sort_exception_table(&link);
-    write_base_relocs(&link);
-    write_headers(&link);
     abi::host_resize(link.base_relocs, 0);
     abi::host_resize(link.globals, 0);
     abi::host_resize(inputs, 0);

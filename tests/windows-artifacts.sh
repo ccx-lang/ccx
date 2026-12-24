@@ -17,6 +17,12 @@ mkdir -p "$out"
 "$ccx" build tests/language/managed_heap_allocator.build --target-file="targets/$target.target" \
     -O1 -o "$out/managed-heap.exe"
 if [ -n "$clang" ]; then
+    "$clang" --target=x86_64-pc-windows-msvc -O1 -ffreestanding -fno-stack-protector \
+        -c tests/interop/pe/pdb_probe.c -o "$out/pdb-probe.obj"
+    "$ccx" --target="$target" --emit=obj tests/interop/pe/pdb_symbols.ccx -o "$out/pdb-symbols.obj"
+    "$ccx" --target="$target" --emit=exe -g --import-library=tests/targets/pdb_probe_kernel32.imports \
+        --import-library=tests/targets/dbghelp.imports "$out/pdb-symbols.obj" "$out/pdb-probe.obj" \
+        -o "$out/pdb-symbols.exe"
     "$ccx" --target="$target" --emit=obj tests/interop/coff/coff_abi.ccx -o "$out/ccx.obj"
     "$ccx" --emit=obj tests/interop/coff/coff_bss.ir -o "$out/bss.obj"
     "$clang" --target=x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -g -gcodeview \

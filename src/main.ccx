@@ -45,14 +45,14 @@ static int release_bin_directory(char *path, unsigned capacity)
 }
 
 static void choose_target(const char *id, const char *path, const char *out, const char *map, const char *meta_map,
-                          const char *const *libraries, unsigned count, int link)
+                          const char *const *libraries, unsigned count, int link, types::LinkDebug *debug)
 {
     char default_path[sizeof "targets/" + types::NAME_SIZE + sizeof ".target"];
     const char prefix[] = "../lib/ccx/";
     char installed[4096 + sizeof prefix + sizeof default_path];
     char *text = nullptr;
     types::Parser parser;
-    const char *outputs[2] = {out, map};
+    const char *outputs[3] = {out, map, nullptr};
     if (!path) {
         if (!id || !safe_target_name(id) || abi::strlen(id) >= types::NAME_SIZE)
             abi::fail((source::Location){0}, "expected a valid target ID or --target-file", id);
@@ -87,7 +87,14 @@ static void choose_target(const char *id, const char *path, const char *out, con
         abi::check_meta_map_input(meta_map, libraries[i]);
         abi::check_meta_map_input(out, libraries[i]);
     }
-    abi::load_link_imports(&target, path, libraries, count, outputs, 2, link);
+    if (link && debug && debug->symbols && !map && target.format == types::OBJECT_COFF) {
+        debug->pdb.path = abi::pdb_output_path(out);
+        abi::check_pdb_output(debug->pdb.path, meta_map);
+        abi::check_meta_map_input(debug->pdb.path, path);
+        abi::check_meta_map_target(debug->pdb.path, path, &target);
+        outputs[2] = debug->pdb.path;
+    }
+    abi::load_link_imports(&target, path, libraries, count, outputs, 3, link);
 }
 
 static int run_test_command(int argc, char **argv)
@@ -159,8 +166,14 @@ static int run_link_command(const struct cli::CompileCommand *command)
         abi::fail(loc, "optimization requires module or IR input", nullptr);
     if (command->check_facts)
         abi::fail(loc, "--check-facts requires module or IR input", nullptr);
+    types::LinkDebug debug = {command->debug_symbols, {0}};
     choose_target(command->target_id, command->target_path, out, nullptr, meta_map, command->libraries,
-                  command->library_count, 1);
+                  command->library_count, 1, &debug);
+    for (unsigned i = 0; debug.pdb.path && i < command->input_count; ++i) {
+        abi::check_meta_map_input(debug.pdb.path, command->inputs[i]);
+        if (command->input_maps[i])
+            abi::check_meta_map_input(debug.pdb.path, command->input_maps[i]);
+    }
     abi::wasm_output_check(&target, format, command->wasm_export_count, 0, loc);
     int bare = abi::check_elf_options(&command->link, &target, 1, 0, loc);
     if (command->elf_align && (bare || !abi::elf_loop_alignment_target(&target)))
@@ -178,14 +191,15 @@ static int run_link_command(const struct cli::CompileCommand *command)
         abi::fail(loc, "--input-meta-map requires native object linking", target.name);
     if (meta_map)
         abi::object_link_mapped(out, meta_map, &target, &module, &code, command->inputs, command->input_maps,
-                                command->input_count, bare ? &command->link : nullptr, command->elf_align, command->debug_symbols);
+                                command->input_count, bare ? &command->link : nullptr, command->elf_align, &debug);
     else if (command->elf_align)
         abi::elf_link_alignment_files(out, &target, &module, &code, command->inputs, command->input_count);
     else if (target.format == types::OBJECT_WASM)
         link_wasm_files(out, command->inputs, command->input_count, command->wasm_exports, command->wasm_export_count);
     else
         abi::object_link_files(out, &target, &module, &code, command->inputs, command->input_count,
-                               bare ? &command->link : nullptr, command->debug_symbols);
+                               bare ? &command->link : nullptr, &debug);
+    abi::host_resize((void *)debug.pdb.path, 0);
     abi::ir_free_module(&module);
     abi::code_reset(&code);
     return 0;
@@ -271,6 +285,7 @@ static int run_compile_command(const struct cli::CompileCommand *command)
     types::MetaMap map = {0};
     types::MetaBuffer loop_ranges = {0};
     types::ModuleOwnership owners = {0};
+    types::LinkDebug debug = {command->debug_symbols, {0}};
     char *module_text = nullptr;
     int exe, emit_ir, bare, module_input = !abi::strcmp(mode, "module"), object_input = !abi::strcmp(mode, object_output_format);
 
@@ -285,7 +300,7 @@ static int run_compile_command(const struct cli::CompileCommand *command)
         abi::fail(loc, "compilation takes exactly one module or IR file", mode);
     if (module_input) {
         const char *id = !command->target_id && !command->target_path ? "riscv64-linux-lp64" : command->target_id;
-        choose_target(id, command->target_path, out, coverage_map, meta_map, command->libraries, command->library_count, exe);
+        choose_target(id, command->target_path, out, coverage_map, meta_map, command->libraries, command->library_count, exe, &debug);
         abi::wasm_output_check(&target, format, command->wasm_export_count, 1, loc);
         if (target.format == types::OBJECT_WASM && coverage_map)
             abi::fail(loc, "coverage requires a hosted executable", target.name);
@@ -316,7 +331,7 @@ static int run_compile_command(const struct cli::CompileCommand *command)
         if (command->target_id && abi::strcmp(module.target, command->target_id))
             abi::fail((source::Location){input, 1, 1}, "IR target does not match requested target", command->target_id);
         choose_target(module.target, command->target_path, out, nullptr, meta_map, command->libraries,
-                      command->library_count, exe);
+                      command->library_count, exe, &debug);
         abi::wasm_output_check(&target, format, command->wasm_export_count, 0, loc);
         bare = abi::check_elf_options(&command->link, &target, exe, 0, loc);
         check_compile_meta_target(meta_map, command->loop_map, exe, bare, loc);
@@ -326,6 +341,9 @@ static int run_compile_command(const struct cli::CompileCommand *command)
     }
     if (command->elf_align && !abi::elf_loop_alignment_target(&target))
         abi::fail(loc, elf_alignment_target_error, target.name);
+    abi::check_meta_map_input(debug.pdb.path, input);
+    if (command->profile)
+        abi::check_meta_map_input(debug.pdb.path, command->profile);
     module.check_facts = command->check_facts;
     module.emit_facts = emit_ir && command->source_origins && command->ir_meta == types::META_PRINT_ALL;
     if (module_input && module.track_source_origins)
@@ -373,10 +391,11 @@ static int run_compile_command(const struct cli::CompileCommand *command)
         }
         abi::ir_free_module(&module);
         unsigned char *image = abi::object_link_image(out, &target, &module, &code, &object, 1,
-                                                      bare ? &command->link : nullptr, command->debug_symbols,
+                                                      bare ? &command->link : nullptr, &debug,
                                                       &size, meta_map ? &text : nullptr);
-        abi::host_write(out, image, size, 1);
+        abi::object_write_executable(out, image, size, &debug);
         if (meta_map) {
+            abi::check_pdb_output(debug.pdb.path, meta_map);
             write_meta_map(command, origins, &map, "vma", text, image, size);
             abi::ir_free_attribute_pool(origins);
         }
@@ -408,6 +427,7 @@ static int run_compile_command(const struct cli::CompileCommand *command)
     }
     abi::ir_free_module(&module);
     abi::code_reset(&code);
+    abi::host_resize((void *)debug.pdb.path, 0);
     abi::host_resize(module_text, 0);
     return 0;
 }
@@ -431,7 +451,7 @@ int main(int argc, char **argv)
         result = run_build_command(argc, argv);
         break;
     case cli::TARGET_CHECK:
-        choose_target(nullptr, path, nullptr, nullptr, nullptr, nullptr, 0, 1);
+        choose_target(nullptr, path, nullptr, nullptr, nullptr, nullptr, 0, 1, nullptr);
         break;
     default: {
         struct cli::CompileCommand command;

@@ -463,7 +463,7 @@ macOS 目标的 `--emit=exe` 及模块构建通过内置链接器生成签名的
 
 单文件、文本 IR、对象链接和 `ccx build` 都接受 `-g`。对 macOS Mach-O 可执行文件，`-g` 在 `__LINKEDIT` 的动态绑定信息和代码签名之间写出 `LC_SYMTAB` 引用的 64 位符号表与字符串表。记录使用链接后的地址，覆盖代码、只读数据、可写数据和零填充节。局部定义与外部定义分别按链接登记顺序写出，`LC_DYSYMTAB` 标出两组。未定义的导入、节重定位锚点和外部汇编的链接器私有标签省略。外部对象保留提供给调试器的局部标签拼写。覆盖率启动代码也有可查询的符号。
 
-普通 Mach-O 构建沿用原有文件布局。`-g` 在文件头和首个代码节之间增加一个 16 KiB 布局页，代码和数据节的文件偏移及虚拟地址整体增加一页。页内位置和热循环布局相同，绝对地址重定位使用移动后的地址。`__PAGEZERO` 仍覆盖低 4 GiB，ARM64 产物在调试器关闭地址随机化时也能加载。带符号文件将重定基与绑定流的零填充计入命令长度，使它们与符号表和字符串表连续，系统 `strip` 可据此处理。UUID 与签名覆盖实际符号数据。对象和对象缓存可在两种构建间共用，其他目标和输出格式按原方式生成。本级提供符号名与地址，源码行继续通过 `--meta-map` 获取。[符号写出分片](src/macho/symbols.ccx) · [跨格式与签名回归](tests/macho_symbols.py)
+普通 Mach-O 构建沿用原有文件布局。`-g` 在文件头和首个代码节之间增加一个 16 KiB 布局页，代码和数据节的文件偏移及虚拟地址整体增加一页。页内位置和热循环布局相同，绝对地址重定位使用移动后的地址。`__PAGEZERO` 仍覆盖低 4 GiB，ARM64 产物在调试器关闭地址随机化时也能加载。带符号文件将重定基与绑定流的零填充计入命令长度，使它们与符号表和字符串表连续，系统 `strip` 可据此处理。UUID 与签名覆盖实际符号数据。对象和对象缓存可在两种构建间共用。本级提供符号名与地址，源码行继续通过 `--meta-map` 获取。[符号写出分片](src/macho/symbols.ccx) · [跨格式与签名回归](tests/macho_symbols.py)
 
 ARM64 Mach-O 链接入口接受适用的外部 `MH_OBJECT`。可混合 Clang 与 CCX 对象，例如用 `clang -target arm64-apple-macos11.0 -c` 构建外部 C ABI 实现，再用 `ccx --target=aarch64-macos-lp64 --emit=exe` 链接。支持同目标版本下的整数、指针与聚合调用、普通代码和数据节、公共符号，以及分支、页地址、GOT 和指针重定位。基础链接路径忽略调试与展开元数据，并诊断超出支持范围的链接特性。[外部对象回归](tests/macho.sh)
 
@@ -477,7 +477,13 @@ macOS x86-64 由 `--target=x86-64-macos-lp64` 启用。目标包复用 Linux x86
 
 COFF 输出包含 `REL32` 调用和地址引用、带加数的 `ADDR64` 数据引用、链接器用于栈展开表的 `ADDR32NB`，以及标准 COFF 符号和字符串表。`LLD_LINK=lld-link sh tests/coff.sh ./ccx` 用独立链接器对拍 CCX 与 Clang 的 COFF 对象。回归另外用 Clang `ms_abi` 在 Linux x86-64 执行双方的调用路径，检查栈参数、大小聚合、间接调用、栈探测和数据重定位。[回归脚本](tests/coff.sh) · [PE/COFF 格式](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format)
 
+#### Windows 可执行文件与调试符号
+
 Windows 的 `--emit=exe` 支持单文件模块、文本 IR、COFF 对象和模块清单。控制台入口为 `int main(void)`。入口桩调用 `main`，并将返回值交给 KERNEL32 的 `ExitProcess`。链接器通过目标默认及显式选择的库导入清单按名称解析 Windows 函数。指向导入函数的普通引用走间接跳转桩，Clang `__imp_` 引用直接绑定到 IAT。输出按 DLL 分组写入导入表，为 `ADDR64` 写入 `DIR64` 基址重定位，并按函数起始 RVA 排序 `.pdata`，使 Windows 能找到对应的 `.xdata`。[PE 链接器](src/pe.ccx) · [Win64 目标包](targets/x86-64-windows-llp64.target)
+
+Windows x64 的 `-g` 对上述四种链接入口生效。`-o program.exe` 同时生成 `program.pdb`，其他后缀或无后缀时在输出名后追加 `.pdb`。PE 最后一节中的 CodeView RSDS 记录写入 PDB 的文件名、GUID 和 age。GUID 由链接后产物和函数记录确定，相同输出名可在不同目录重建相同的文件。调试目录在基址重定位和展开表写完后追加，既有代码和数据节的文件偏移及虚拟地址保持一致。无 `-g` 时走普通 PE 布局，COFF 对象和对象缓存可共用。
+
+PDB 使用 MSF 7 容器，记录参与链接的 COFF 函数定义及其最终节内地址。内部函数沿用 COFF 中的链接名，外部 C 对象的函数与 CCX 函数使用同一个名称索引和地址索引。当前提供函数级符号，源码行列用 `--meta-map` 导出，类型和局部变量没有写入 PDB。[PE 与 PDB 接合](src/pdb/pe.ccx) · [PDB 写出](src/pdb.ccx) · [数据流格式](https://llvm.org/docs/PDB/index.html)
 
 内置链接器接收包含普通代码、数据、BSS 和展开记录的 AMD64 COFF 对象，支持强符号及 `REL32`、`REL32_1` 至 `REL32_5`、`ADDR64` 和 `ADDR32NB` 重定位。同一输出节内按带 `$` 的输入节名排序，同名按输入顺序合并。链接时丢弃 CodeView 和 DWARF 调试节。当前对 COMDAT 节报出独立诊断，COMDAT 选择、TLS、弱符号和归档留待后续扩展。`tests/pe.sh` 检查 PE 结构、跨对象链接和失败诊断。GitHub Actions 在 Linux 上构建四个回归程序，再由 Windows x64 runner 检查退出码。[PE/COFF 格式](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#grouped-sections-object-only) · [PE 回归脚本](tests/pe.sh) · [CI 工作流](.github/workflows/ci.yml)
 
@@ -618,7 +624,7 @@ mkdir -p build
 - 用 `extern @name(%arg: i32) -> i32;` 声明跨对象函数。间接调用 `%r = icall i32 %callback(i32 41)` 显式记录参数类型。聚合用 `byval(大小, 对齐)` 记录跨调用布局。聚合返回通过 `call byval(大小, 对齐) %dest, @f(...)` 指定结果存储。
 - RV64 小聚合使用寄存器、栈或两者，大聚合通过指向调用方副本的地址传递。AArch64 的大聚合返回地址使用 `x8`，放不进剩余参数寄存器的小聚合完整进入栈。x86-64 的大聚合参数按值落栈，返回使用隐藏指针。[RISC-V 整数调用约定](https://riscv-non-isa.github.io/riscv-elf-psabi-doc/#integer-calling-convention) · [AAPCS64](https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst) · [x86-64 psABI](https://gitlab.com/x86-psABIs/x86-64-ABI)
 
-当前 IR 模块可容纳 2048 个函数和 4224 个全局对象。函数表按需增长，每个函数记录留在创建时的页中，解析和优化时持有的函数地址在增长后仍有效。前端按当前容量分配函数签名、导出来源和接口恢复状态。解析调用前保存签名，实参求值可继续添加运行时函数。命令行输入和构建清单模块数的上限为 1408。每个函数可容纳 4096 个 SSA 值、256 个基本块和 4096 条操作。自动对象上限为 64 KiB，原生机器码区上限为 8 MiB，重定位修补项表可容纳 524288 项。[容量定义](src/types.ccx) · [前端函数状态](src/c.ccx)
+当前 IR 模块可容纳 2048 个函数和 4352 个全局对象。函数表按需增长，每个函数记录留在创建时的页中，解析和优化时持有的函数地址在增长后仍有效。前端按当前容量分配函数签名、导出来源和接口恢复状态。解析调用前保存签名，实参求值可继续添加运行时函数。命令行输入和构建清单模块数的上限为 1408。每个函数可容纳 4096 个 SSA 值、256 个基本块和 4096 条操作。自动对象上限为 64 KiB，原生机器码区上限为 8 MiB，重定位修补项表可容纳 524288 项。[容量定义](src/types.ccx) · [前端函数状态](src/c.ccx)
 
 原生发射、ELF 文本合并以及 Mach-O 文本合并和导入跳板共用 `MAX_NATIVE_CODE`。对象互操作用例验证链接超过 4 MiB 的文本节仍可执行，超过 8 MiB 时报告容量错误。[ELF 回归](tests/elf_interop.sh) · [Mach-O 回归](tests/macho.sh)
 

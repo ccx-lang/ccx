@@ -1,0 +1,95 @@
+module ccx.pdb;
+
+enum {
+    PE_DEBUG_DIR = 28, RSDS_HEADER = 24, PE_TEXT_INDEX = 0, COFF_STORAGE_STATIC = 3,
+    COFF_STORAGE_EXTERNAL = 2, COFF_FUNCTION_TYPE = 0x20, MAX_PE_IMAGE = 64 * 1024 * 1024
+};
+
+static unsigned pe_align_debug(unsigned size, unsigned alignment)
+{
+    return (size + alignment - 1) & ~(alignment - 1);
+}
+
+/* Append the only new section after relocation. Existing section headers,
+   file offsets and virtual addresses are retained verbatim. */
+static unsigned char *append_debug_directory(types::ObjectImage *pe, const char *path, source::Location loc)
+{
+    const char *slash = abi::strrchr(path, '/'), *name = slash ? slash + 1 : path;
+    types::size_t length = abi::strlen(name) + 1;
+    unsigned coff_at = (unsigned)abi::get_le(pe->bytes + 60, 4) + 4;
+    const unsigned char *coff = pe->bytes + coff_at;
+    unsigned optional_at = coff_at + types::COFF_HEADER_SIZE;
+    const unsigned char *optional = pe->bytes + optional_at;
+    unsigned count = (unsigned)abi::get_le(coff + 2, 2);
+    unsigned section_at = optional_at + (unsigned)abi::get_le(coff + 16, 2) + count * types::COFF_SECTION_SIZE;
+    if (section_at + types::COFF_SECTION_SIZE > abi::get_le(optional + 60, 4))
+        abi::fail(loc, "PE headers have no space for the debug section", path);
+    if (length > MAX_PE_IMAGE - PE_DEBUG_DIR - RSDS_HEADER)
+        abi::fail(loc, "PDB name exceeds PE debug directory capacity", path);
+    unsigned size = PE_DEBUG_DIR + RSDS_HEADER + (unsigned)length;
+    unsigned stored = pe_align_debug(size, (unsigned)abi::get_le(optional + 36, 4));
+    unsigned rva = (unsigned)abi::get_le(optional + 56, 4), raw = (unsigned)pe->size;
+    unsigned image_size = pe_align_debug(rva + size, (unsigned)abi::get_le(optional + 32, 4));
+    if (raw + stored > MAX_PE_IMAGE || image_size > MAX_PE_IMAGE)
+        abi::fail(loc, "PE image with debug directory exceeds size limit", path);
+
+    pe->size = raw + stored;
+    pe->bytes = abi::host_resize(pe->bytes, pe->size);
+    unsigned char *header = pe->bytes + section_at, *opt = pe->bytes + optional_at;
+    abi::memcpy(header, ".debug", 6);
+    abi::put_le(header + 8, size, 4);
+    abi::put_le(header + 12, rva, 4);
+    abi::put_le(header + 16, stored, 4);
+    abi::put_le(header + 20, raw, 4);
+    abi::put_le(header + 36, 0x42000040U, 4); /* Initialized read-only discardable data. */
+    abi::put_le(pe->bytes + coff_at + 2, count + 1, 2);
+    abi::put_le(opt + 8, abi::get_le(opt + 8, 4) + stored, 4);
+    abi::put_le(opt + 56, image_size, 4);
+    abi::put_le(opt + 112 + 6 * 8, rva, 4);
+    abi::put_le(opt + 116 + 6 * 8, PE_DEBUG_DIR, 4);
+
+    unsigned char *debug = pe->bytes + raw, *rsds = debug + PE_DEBUG_DIR;
+    abi::memset(debug, 0, stored);
+    abi::put_le(debug + 12, 2, 4); /* IMAGE_DEBUG_TYPE_CODEVIEW */
+    abi::put_le(debug + 16, size - PE_DEBUG_DIR, 4);
+    abi::put_le(debug + 20, rva + PE_DEBUG_DIR, 4);
+    abi::put_le(debug + 24, raw + PE_DEBUG_DIR, 4);
+    abi::memcpy(rsds, "RSDS", 4);
+    abi::memcpy(rsds + RSDS_HEADER, name, length);
+    return rsds;
+}
+
+extern "C" void pe_attach_pdb(types::ObjectImage *pe, types::ObjectImage *pdb,
+                               const types::CoffLinkInput *inputs, unsigned count)
+{
+    source::Location loc = {pe->path, 0, 0};
+    unsigned char *rsds = append_debug_directory(pe, pdb->path, loc);
+    unsigned symbol_count = 0, capacity = 0;
+    PdbSymbol *symbols = nullptr;
+    for (unsigned i = 0; i < count; ++i) {
+        const types::CoffLinkInput *input = &inputs[i];
+        for (unsigned j = 0; j < input->symbol_count; ++j) {
+            const types::CoffLinkSymbol *symbol = &input->symbols[j];
+            if (!symbol->present || symbol->section != PE_TEXT_INDEX ||
+                (symbol->type & 0x30) != COFF_FUNCTION_TYPE ||
+                (symbol->storage != COFF_STORAGE_EXTERNAL && symbol->storage != COFF_STORAGE_STATIC) || !symbol->name[0])
+                continue;
+            unsigned part = (unsigned)abi::get_le(input->symbols_at + j * types::COFF_SYMBOL_SIZE + 12, 2);
+            const types::CoffLinkSection *span = &input->parts[part - 1];
+            if (symbol->offset - span->merged >= span->size)
+                continue;
+            if (symbol_count == capacity) {
+                if (capacity >= MAX_SYMBOL_BYTES / sizeof *symbols)
+                    abi::fail(loc, "too many PDB function symbols", pdb->path);
+                capacity = capacity ? 2 * capacity : 64;
+                symbols = abi::host_resize(symbols, capacity * sizeof *symbols);
+            }
+            symbols[symbol_count++] = (PdbSymbol){symbol->name, symbol->offset};
+        }
+    }
+    const unsigned char *coff = pe->bytes + abi::get_le(pe->bytes + 60, 4) + 4;
+    const unsigned char *sections = coff + types::COFF_HEADER_SIZE + abi::get_le(coff + 16, 2);
+    unsigned machine = (unsigned)abi::get_le(coff, 2), section_count = (unsigned)abi::get_le(coff + 2, 2);
+    pdb_write(pdb, pe, machine, sections, section_count, symbols, symbol_count, rsds);
+    abi::host_resize(symbols, 0);
+}

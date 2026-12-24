@@ -99,11 +99,13 @@ jobs:
         run: |
           make CC=/usr/lib/llvm-20/bin/clang ccx
           sh tests/windows-artifacts.sh ./ccx build/windows-tests /usr/lib/llvm-20/bin/clang
-      - name: Upload Windows executables
+      - name: Upload Windows executables and symbols
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
           name: windows-x64-programs
-          path: build/windows-tests/*.exe
+          path: |
+            build/windows-tests/*.exe
+            build/windows-tests/*.pdb
           if-no-files-found: error
       - name: Upload quality reports
         if: ${{ !cancelled() }}
@@ -192,7 +194,7 @@ jobs:
       - name: Execute PE regression programs
         shell: pwsh
         run: |
-          foreach ($name in 'imports', 'modules', 'mixed', 'dllimport', 'boolean', 'nullptr', 'empty_initializers', 'static_assertions', 'managed-heap', 'call-registers') {
+          foreach ($name in 'imports', 'modules', 'mixed', 'dllimport', 'boolean', 'nullptr', 'empty_initializers', 'static_assertions', 'managed-heap', 'call-registers', 'pdb-symbols') {
             $program = Join-Path (Get-Location) "build/windows-tests/$name.exe"
             $result = Start-Process -FilePath $program -Wait -PassThru
             if ($result.ExitCode -ne 42) {

@@ -76,6 +76,14 @@ printf 'target targets/%s.target\nimport-library tests/targets/user32.imports\nm
     "$profile" > "$tmp/imports.build"
 "$ccx" build "$tmp/imports.build" -o "$tmp/imports_manifest.exe"
 cmp "$tmp/imports.exe" "$tmp/imports_manifest.exe"
+pdbutil=${CCX_PDBUTIL:-$(dirname "${clang:-clang}")/llvm-pdbutil}
+if [ ! -x "$pdbutil" ]; then
+    pdbutil=$(command -v llvm-pdbutil || true)
+fi
+if [ -z "$pdbutil" ]; then
+    skip_check clang 'llvm-pdbutil unavailable for PDB symbol checks'
+fi
+"${PYTHON:-python3}" tests/pe_symbols.py "$ccx" "$tmp" "$pdbutil"
 reject 'duplicate library import: ExitProcess' --import-library=targets/kernel32.imports "$tmp/imports.obj"
 reject 'duplicate COFF symbol: main' "$tmp/imports.obj" "$tmp/imports.obj"
 dd if="$tmp/imports.obj" of="$tmp/truncated.obj" bs=1 count=19 2>/dev/null

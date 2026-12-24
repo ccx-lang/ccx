@@ -1,0 +1,277 @@
+module ccx.pdb;
+
+import ccx.abi as abi;
+import ccx.location as source;
+import ccx.types as types;
+
+typedef struct {
+    const unsigned char *bytes;
+    unsigned size;
+} PdbStream;
+
+static void msf_write(types::ObjectImage *pdb, const PdbStream *streams, unsigned count, source::Location loc);
+
+enum {
+    PDB_INFO = 1, PDB_TPI, PDB_DBI, PDB_IPI, PDB_GLOBALS, PDB_PUBLICS, PDB_SYMBOLS, PDB_SECTIONS, PDB_NAMES,
+    PDB_STREAM_COUNT, PDB_AGE = 1, PDB_GUID_SIZE = 16, MAX_SYMBOL_BYTES = 64 * 1024 * 1024,
+    PUBLIC_RECORD = 14, PUBLIC_HEADER = 28, HASH_HEADER = 16, HASH_BUCKETS = 4096,
+    HASH_BITMAP = (HASH_BUCKETS + 32) / 32 * 4, HASH_ENTRY = 8
+};
+
+typedef struct {
+    const char *name;
+    unsigned offset;
+} PdbSymbol;
+
+typedef struct {
+    const PdbSymbol *symbol;
+    unsigned bucket, record;
+} PdbPublic;
+
+/* The PDB v1 name hash XORs little-endian words, then folds the high bits. */
+static unsigned pdb_name_hash(const char *name, unsigned length)
+{
+    unsigned hash = 0;
+    const unsigned char *at = (const unsigned char *)name;
+    while (length >= 4) {
+        hash ^= (unsigned)abi::get_le(at, 4);
+        at += 4;
+        length -= 4;
+    }
+    if (length >= 2) {
+        hash ^= (unsigned)abi::get_le(at, 2);
+        at += 2;
+        length -= 2;
+    }
+    if (length)
+        hash ^= *at;
+    hash |= 0x20202020U;
+    hash ^= hash >> 11;
+    return hash ^ (hash >> 16);
+}
+
+static void pdb_hash_header(unsigned char *out, unsigned count, unsigned buckets)
+{
+    abi::put_le(out, 0xffffffffU, 4);
+    abi::put_le(out + 4, 0xf12f091aU, 4);
+    abi::put_le(out + 8, count * HASH_ENTRY, 4);
+    abi::put_le(out + 12, HASH_BITMAP + 4 * buckets, 4);
+}
+
+/* PDB hash buckets sort first by length, then by name. The Windows
+   lookup folds case for ASCII pairs and uses raw bytes otherwise. */
+static int pdb_public_after(const PdbPublic *left, const PdbPublic *right, int address)
+{
+    if (address) {
+        if (left->symbol->offset != right->symbol->offset)
+            return left->symbol->offset > right->symbol->offset;
+        return abi::strcmp(left->symbol->name, right->symbol->name) > 0;
+    }
+    if (left->bucket != right->bucket)
+        return left->bucket > right->bucket;
+    const char *a = left->symbol->name, *b = right->symbol->name;
+    types::size_t a_size = abi::strlen(a), b_size = abi::strlen(b);
+    if (a_size != b_size)
+        return a_size > b_size;
+    for (types::size_t i = 0; i < a_size; ++i)
+        if (((unsigned char)a[i] | (unsigned char)b[i]) & 0x80)
+            return abi::memcmp(a, b, a_size) > 0;
+    for (; *a; ++a, ++b) {
+        unsigned x = (unsigned char)*a, y = (unsigned char)*b;
+        if (x >= 'A' && x <= 'Z')
+            x += 'a' - 'A';
+        if (y >= 'A' && y <= 'Z')
+            y += 'a' - 'A';
+        if (x != y)
+            return x > y;
+    }
+    return left->symbol->offset > right->symbol->offset;
+}
+
+static void pdb_sort_publics(PdbPublic *symbols, unsigned count, int address)
+{
+    for (unsigned gap = count / 2; gap; gap /= 2) {
+        for (unsigned i = gap; i < count; ++i) {
+            PdbPublic symbol = symbols[i];
+            unsigned j = i;
+            while (j >= gap && pdb_public_after(&symbols[j - gap], &symbol, address)) {
+                symbols[j] = symbols[j - gap];
+                j -= gap;
+            }
+            symbols[j] = symbol;
+        }
+    }
+}
+
+static void pdb_public_streams(PdbStream *streams, const PdbSymbol *inputs,
+                               unsigned symbol_count, source::Location loc)
+{
+    unsigned record_size = 0;
+    PdbPublic *symbols = abi::host_resize(nullptr, symbol_count * sizeof *symbols);
+    for (unsigned i = 0; i < symbol_count; ++i) {
+        unsigned length = (unsigned)abi::strlen(inputs[i].name);
+        unsigned size = (PUBLIC_RECORD + length + 4) & ~3U;
+        if (record_size > MAX_SYMBOL_BYTES - size)
+            abi::fail(loc, "PDB symbol records exceed size limit", nullptr);
+        record_size += size;
+        symbols[i] = (PdbPublic){&inputs[i], pdb_name_hash(inputs[i].name, length) % HASH_BUCKETS, 0};
+    }
+    pdb_sort_publics(symbols, symbol_count, 0);
+    unsigned distinct = symbol_count != 0;
+    for (unsigned i = 1; i < symbol_count; ++i)
+        distinct += symbols[i].bucket != symbols[i - 1].bucket;
+
+    unsigned hash_size = HASH_HEADER + symbol_count * HASH_ENTRY + HASH_BITMAP + 4 * distinct;
+    unsigned index_size = PUBLIC_HEADER + hash_size + 4 * symbol_count;
+    unsigned char *index = abi::host_resize(nullptr, index_size);
+    unsigned char *records = abi::host_resize(nullptr, record_size);
+    abi::memset(index, 0, index_size);
+    abi::memset(records, 0, record_size);
+    abi::put_le(index, hash_size, 4);
+    abi::put_le(index + 4, 4 * symbol_count, 4);
+    pdb_hash_header(index + PUBLIC_HEADER, symbol_count, distinct);
+    unsigned char *hash_entries = index + PUBLIC_HEADER + HASH_HEADER;
+    unsigned char *bitmap = hash_entries + symbol_count * HASH_ENTRY, *bucket_offsets = bitmap + HASH_BITMAP;
+    unsigned record = 0;
+    for (unsigned i = 0; i < symbol_count; ++i) {
+        const PdbSymbol *symbol = symbols[i].symbol;
+        unsigned length = (unsigned)abi::strlen(symbol->name);
+        unsigned size = (PUBLIC_RECORD + length + 4) & ~3U, bucket = symbols[i].bucket;
+        /* CodeView S_PUB32, with the Function flag. PE .text is section 1. */
+        abi::put_le(records + record, size - 2, 2);
+        abi::put_le(records + record + 2, 0x110e, 2);
+        abi::put_le(records + record + 4, 2, 4);
+        abi::put_le(records + record + 8, symbol->offset, 4);
+        abi::put_le(records + record + 12, 1, 2);
+        abi::memcpy(records + record + PUBLIC_RECORD, symbol->name, length + 1);
+        abi::put_le(hash_entries + i * HASH_ENTRY, record + 1, 4);
+        abi::put_le(hash_entries + i * HASH_ENTRY + 4, 1, 4);
+        if (!i || symbols[i - 1].bucket != bucket) {
+            bitmap[bucket / 8] |= (unsigned char)(1U << (bucket % 8));
+            /* Bucket offsets use the historical 12-byte in-memory hash record. */
+            abi::put_le(bucket_offsets, 12 * i, 4);
+            bucket_offsets += 4;
+        }
+        /* The address index refers to the same records as the hash index. */
+        symbols[i].record = record;
+        record += size;
+    }
+    pdb_sort_publics(symbols, symbol_count, 1);
+    for (unsigned i = 0; i < symbol_count; ++i)
+        abi::put_le(index + PUBLIC_HEADER + hash_size + 4 * i, symbols[i].record, 4);
+    abi::host_resize(symbols, 0);
+    streams[PDB_SYMBOLS] = (PdbStream){records, record_size};
+    streams[PDB_PUBLICS] = (PdbStream){index, index_size};
+}
+
+static void pdb_info(unsigned char *info, const unsigned char *guid)
+{
+    abi::put_le(info, 20000404, 4); /* VC70 PDB with an RSDS identifier. */
+    abi::memcpy(info + 4, guid, 4);
+    abi::put_le(info + 8, PDB_AGE, 4);
+    abi::memcpy(info + 12, guid, PDB_GUID_SIZE);
+    abi::put_le(info + 28, sizeof "/names", 4);
+    abi::memcpy(info + 32, "/names", sizeof "/names");
+    unsigned char *table = info + 32 + sizeof "/names";
+    abi::put_le(table, 1, 4);
+    abi::put_le(table + 4, 4, 4);
+    abi::put_le(table + 8, 1, 4); /* One bitmap word of occupied buckets. */
+    abi::put_le(table + 12, 1U << (pdb_name_hash("/names", 6) % 4), 4);
+    abi::put_le(table + 24, PDB_NAMES, 4);
+    abi::put_le(table + 32, 20140508, 4); /* VC140 feature, with an IPI stream. */
+}
+
+static void pdb_empty_types(unsigned char *type)
+{
+    abi::put_le(type, 20040203, 4); /* V80 type stream. */
+    abi::put_le(type + 4, 56, 4);
+    abi::put_le(type + 8, 0x1000, 4);
+    abi::put_le(type + 12, 0x1000, 4);
+    abi::put_le(type + 20, 0xffffffffU, 4); /* No type hash streams. */
+    abi::put_le(type + 24, 4, 4);
+    abi::put_le(type + 28, 0x3ffff, 4);
+}
+
+static unsigned pdb_dbi(unsigned char *dbi, unsigned machine, const unsigned char *sections, unsigned count)
+{
+    unsigned section_map_size = 4 + 20 * (count + 1);
+    abi::put_le(dbi, 0xffffffffU, 4);
+    abi::put_le(dbi + 4, 19990903, 4); /* V70 DBI header. */
+    abi::put_le(dbi + 8, PDB_AGE, 4);
+    abi::put_le(dbi + 12, PDB_GLOBALS, 2);
+    abi::put_le(dbi + 14, 0x8000, 2); /* New DBI version encoding. */
+    abi::put_le(dbi + 16, PDB_PUBLICS, 2);
+    abi::put_le(dbi + 20, PDB_SYMBOLS, 2);
+    abi::put_le(dbi + 32, section_map_size, 4);
+    abi::put_le(dbi + 36, 4, 4); /* File info with zero modules and source files. */
+    abi::put_le(dbi + 48, 22, 4);
+    abi::put_le(dbi + 56, 2, 2); /* Stripped PDB: public symbols only. */
+    abi::put_le(dbi + 58, machine, 2);
+
+    unsigned char *map = dbi + 64;
+    abi::put_le(map, count + 1, 2);
+    abi::put_le(map + 2, count + 1, 2);
+    map += 4;
+    for (unsigned i = 0; i < count; ++i, map += 20) {
+        unsigned flags = (unsigned)abi::get_le(sections + i * types::COFF_SECTION_SIZE + 36, 4);
+        /* 32-bit linear selector, with read/write/execute from PE permissions. */
+        abi::put_le(map, 0x108 | (flags >> 30 & 1) | (flags >> 30 & 2) | (flags >> 27 & 4), 2);
+        abi::put_le(map + 6, i + 1, 2);
+        abi::put_le(map + 8, 0xffffffffU, 4);
+        abi::put_le(map + 16, abi::get_le(sections + i * types::COFF_SECTION_SIZE + 8, 4), 4);
+    }
+    abi::put_le(map, 0x208, 2); /* Absolute section map entry. */
+    abi::put_le(map + 6, count + 1, 2);
+    abi::put_le(map + 8, 0xffffffffU, 4);
+    abi::put_le(map + 16, 0xffffffffU, 4);
+
+    unsigned char *debug = dbi + 64 + section_map_size + 4;
+    abi::memset(debug, 0xff, 22);
+    abi::put_le(debug + 10, PDB_SECTIONS, 2);
+    return 64 + section_map_size + 4 + 22;
+}
+
+static void pdb_write(types::ObjectImage *pdb, const types::ObjectImage *pe, unsigned machine,
+                           const unsigned char *sections, unsigned section_count,
+                           const PdbSymbol *symbols, unsigned count, unsigned char *rsds)
+{
+    PdbStream streams[PDB_STREAM_COUNT] = {0};
+    unsigned char info[75] = {0}, type[56] = {0};
+    unsigned dbi_capacity = 64 + 4 + 20 * (section_count + 1) + 4 + 22;
+    unsigned char *dbi = abi::host_resize(nullptr, dbi_capacity);
+    abi::memset(dbi, 0, dbi_capacity);
+    unsigned char globals[HASH_HEADER + HASH_BITMAP] = {0}, names[25] = {0};
+    source::Location loc = {pdb->path, 0, 0};
+    pdb_public_streams(streams, symbols, count, loc);
+    pdb_empty_types(type);
+    pdb_hash_header(globals, 0, 0);
+    abi::put_le(names, 0xeffeeffeU, 4);
+    abi::put_le(names + 4, 1, 4);
+    abi::put_le(names + 8, 1, 4); /* Empty string at index zero. */
+    abi::put_le(names + 13, 1, 4);
+
+    /* The PE and PDB share an identifier derived from the final image and symbol records. */
+    types::Digest digest;
+    unsigned char hash[types::DIGEST_SIZE];
+    abi::digest_init(&digest);
+    abi::digest_update(&digest, "ccx-pdb-1", sizeof "ccx-pdb-1");
+    abi::digest_update(&digest, pe->bytes, pe->size);
+    abi::digest_update(&digest, streams[PDB_SYMBOLS].bytes, streams[PDB_SYMBOLS].size);
+    abi::digest_finish(&digest, hash);
+    abi::memcpy(rsds + 4, hash, PDB_GUID_SIZE);
+    abi::put_le(rsds + 20, PDB_AGE, 4);
+    pdb_info(info, hash);
+
+    unsigned dbi_size = pdb_dbi(dbi, machine, sections, section_count);
+    streams[PDB_INFO] = (PdbStream){info, sizeof info};
+    streams[PDB_TPI] = (PdbStream){type, sizeof type};
+    streams[PDB_IPI] = (PdbStream){type, sizeof type};
+    streams[PDB_DBI] = (PdbStream){dbi, dbi_size};
+    streams[PDB_GLOBALS] = (PdbStream){globals, sizeof globals};
+    streams[PDB_NAMES] = (PdbStream){names, sizeof names};
+    streams[PDB_SECTIONS] = (PdbStream){sections, section_count * types::COFF_SECTION_SIZE};
+    msf_write(pdb, streams, PDB_STREAM_COUNT, loc);
+    abi::host_resize(dbi, 0);
+    abi::host_resize((void *)streams[PDB_SYMBOLS].bytes, 0);
+    abi::host_resize((void *)streams[PDB_PUBLICS].bytes, 0);
+}

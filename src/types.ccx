@@ -30,7 +30,7 @@ export enum {
     MAX_BYVAL = 4096,
     MAX_INPUTS = 1408,
     MAX_FUNCS = 2048,
-    MAX_GLOBALS = 4224,
+    MAX_GLOBALS = 4352,
     MAX_GLOBAL_SIZE = (32 * 1024 * 1024),
     MAX_INITIALIZED_DATA = (2 * 1024 * 1024),
     MAX_BLOCKS = 256,
@@ -661,6 +661,33 @@ export typedef struct {
     unsigned char *bytes;
     size_t size;
 } ObjectImage;
+
+export typedef struct {
+    int symbols;
+    ObjectImage pdb;
+} LinkDebug;
+
+export typedef struct {
+    const unsigned char *bytes, *relocs;
+    char name[NAME_SIZE];
+    unsigned size, alignment, order, merged, reloc_count;
+    int section;
+} CoffLinkSection;
+
+export typedef struct {
+    char name[NAME_SIZE];
+    unsigned offset, type, storage;
+    /* Nonnegative values index output sections. -1 is discarded, -2 is external and undefined. */
+    int section, present;
+} CoffLinkSymbol;
+
+export typedef struct {
+    const ObjectImage *input;
+    const unsigned char *strings, *symbols_at;
+    unsigned strings_size, part_count, symbol_count;
+    CoffLinkSection *parts;
+    CoffLinkSymbol *symbols;
+} CoffLinkInput;
 
 export typedef struct {
     unsigned offset, shift;

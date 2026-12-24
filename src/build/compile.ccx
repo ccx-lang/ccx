@@ -589,13 +589,15 @@ static void check_build_map_inputs(const Manifest *config, const char *manifest,
 
 static void prepare_build_outputs(const Manifest *config, const char *manifest, const char *target_path,
                                   const char *output, types::BuildFormat format, const types::BuildOptions *options,
-                                  types::Target *target)
+                                  types::Target *target, const char *pdb)
 {
     const char suffix[] = ".deps.h";
-    const char *outputs[4];
+    const char *outputs[5];
     char *header = nullptr;
     unsigned count = 0, i;
     outputs[count++] = output;
+    if (pdb)
+        outputs[count++] = pdb;
     if (options->statistics)
         outputs[count++] = options->statistics;
     if (options->coverage_map)
@@ -665,6 +667,7 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
     Manifest config = {0};
     types::ObjectImage objects[types::MAX_INPUTS + 1];
     BuildImages images = {objects, nullptr, nullptr, nullptr};
+    types::LinkDebug debug = {options->debug_symbols, {0}};
     types::Parser p;
     types::ModuleCache cache = {0};
     types::MetaBuffer feedback = {0}, requests = {0};
@@ -715,7 +718,17 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
                                   (source::Location){manifest, 0, 0});
     if (options->loop_map && (bare || !abi::elf_loop_alignment_target(t)))
         abi::fail((source::Location){manifest, 0, 0}, "--loop-map requires hosted AArch64 Linux with loop alignment", t->name);
-    prepare_build_outputs(&config, manifest, target_path, output, format, options, t);
+    if (format == types::BUILD_EXECUTABLE && t->format == types::OBJECT_COFF && debug.symbols && !profile) {
+        debug.pdb.path = abi::pdb_output_path(output);
+        abi::check_pdb_output(debug.pdb.path, options->meta_map);
+        abi::check_pdb_output(debug.pdb.path, options->statistics);
+        check_build_map_inputs(&config, manifest, target_path, t, debug.pdb.path);
+        if (options->profile)
+            abi::check_meta_map_input(debug.pdb.path, options->profile);
+        if (options->cache_directory)
+            abi::check_meta_map_input(debug.pdb.path, options->cache_directory);
+    }
+    prepare_build_outputs(&config, manifest, target_path, output, format, options, t, debug.pdb.path);
     if (options->meta_map) {
         check_build_map_inputs(&config, manifest, target_path, t, options->meta_map);
         check_build_map_inputs(&config, manifest, target_path, t, output);
@@ -794,12 +807,15 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
             image = abi::elf_link_aligned_image(t, m, code, objects, images.alternatives, i, &image_size,
                                                images.maps ? &placed : nullptr, &aligned);
         } else {
-            image = abi::object_link_image(output, t, m, code, objects, i, bare ? &config.elf : nullptr, 0, &image_size, &placed);
+            image = abi::object_link_image(output, t, m, code, objects, i, bare ? &config.elf : nullptr, &debug, &image_size, &placed);
         }
-        abi::host_write(output, image, image_size, 1);
+        abi::object_write_executable(output, image, image_size, &debug);
     } else {
-        abi::object_link_images(output, t, m, code, objects, i, bare ? &config.elf : nullptr, 0);
+        abi::object_link_images(output, t, m, code, objects, i, bare ? &config.elf : nullptr, &debug);
     }
+    abi::check_pdb_output(debug.pdb.path, options->meta_map);
+    abi::check_pdb_output(debug.pdb.path, options->statistics);
+    abi::host_resize((void *)debug.pdb.path, 0);
     if (images.maps)
         check_build_map_outputs(options, output);
     if (stats.enabled) {
