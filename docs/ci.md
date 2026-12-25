@@ -1,6 +1,6 @@
 # CI 测试矩阵
 
-目标为 `main` 的 Pull Request 和合并队列会触发 [CI](../.github/workflows/ci.yml)。CI 每周六 09:00 UTC 还对 `main` 完整运行一次，也可用 `gh workflow run ci.yml --ref BRANCH` 对任意分支手动运行。GitHub 的 macOS arm64 runner 容量不足，PR 的 macOS 任务常常排队数小时，最后因拿不到 runner 被取消，PR 因此无法合并。2026-12-22 起，PR 和合并队列不运行 macOS check、macOS 的自举和原生单测任务以及发布演练，这些任务只在每周运行和手动运行中执行。macOS 特有的问题最晚在当周的运行中发现，不再逐个 PR 拦截。改动 Mach-O、Darwin 运行时、`bootstrap-macos.ccx` 或 macOS 任务时，合并前手动运行一次。每周运行失败时，GitHub 通知最后修改定时设置的人，修复另提 PR。Change record 只在 PR 和合并队列中运行。推送到 `main` 不触发 CI：Ruleset 要求分支与 `main` 同步后才能合并，且没有绕过者，合并后的树就是 PR 中测试过的树。关闭这项要求或增加绕过者时，恢复 `push` 触发。同一分支有新推送时，CI 取消旧的运行。CI 调用可复用的 [Bootstrap](../.github/workflows/bootstrap.yml) 工作流重建被测提交。[Bootstrap each commit](../.github/workflows/bootstrap-commits.yml) 需要手动运行 `gh workflow run bootstrap-commits.yml --ref BRANCH -f head=BRANCH`，`--ref` 让它使用分支上的工作流。它对分支相对 `main` 新增的 1 到 20 个提交逐一运行 Bootstrap 的五个任务。修改工作流、开发门禁或自举验证工具时，同步更新本文件。
+目标为 `main` 的 Pull Request 和合并队列会触发 [CI](../.github/workflows/ci.yml)。CI 每周六 09:00 UTC 还对 `main` 完整运行一次，也可用 `gh workflow run ci.yml --ref BRANCH` 对任意分支手动运行。GitHub 的 macOS arm64 runner 容量不足，PR 的 macOS 任务常常排队数小时，最后因拿不到 runner 被取消，PR 因此无法合并。2026-12-22 起，PR 和合并队列不运行 macOS check、macOS 的自举和原生单测任务以及发布演练，这些任务只在每周运行和手动运行中执行。macOS 特有的问题最晚在当周的运行中发现，不再逐个 PR 拦截。改动 Mach-O、Darwin 运行时、`bootstrap-macos.ccx` 或 macOS 任务时，审核通过后、合并前由主管手动运行一次。每周运行失败时，GitHub 通知最后修改定时设置的人，修复另提 PR。Change record 只在 PR 和合并队列中运行。推送到 `main` 不触发 CI：Ruleset 要求分支与 `main` 同步后才能合并，且没有绕过者，合并后的树就是 PR 中测试过的树。关闭这项要求或增加绕过者时，恢复 `push` 触发。同一分支有新推送时，CI 取消旧的运行。CI 调用可复用的 [Bootstrap](../.github/workflows/bootstrap.yml) 工作流重建被测提交。[Bootstrap each commit](../.github/workflows/bootstrap-commits.yml) 需要手动运行 `gh workflow run bootstrap-commits.yml --ref BRANCH -f head=BRANCH`，`--ref` 让它使用分支上的工作流。它对分支相对 `main` 新增的 1 到 20 个提交逐一运行 Bootstrap 的五个任务。修改工作流、开发门禁或自举验证工具时，同步更新本文件。
 
 `gh workflow run bootstrap-commits.yml --ref BRANCH -f head=BRANCH -f x86-allocation=true` 只运行原生 x86-64 Linux 的分配评估，以 `--ref` 对应的提交为固定输入。该入口用同一份源码和宿主编译器对照无分配、R13/R14 分配及附带目标专用直接复制规则的三档。它执行 SysV 互链与各档的 `-O1` 三代自举，分别对相邻的两档配置做整数负载配对计时，并上传代码节大小、原始样本与筛选理由。 [评估脚本](../tools/benchmark_x86_allocation.sh)
 
@@ -106,7 +106,7 @@ Shell 回归入口及共用的 `runner.sh` 位于 `tests/` 根目录。回归输
 | 类别 | 依赖 | 检查 | CI 中的位置 | 本地门禁 |
 | --- | --- | --- | --- | --- |
 | 测试质量 | 源码与测试 | `src/` 与 `runtime/` 的源码行数上限、LLVM 行与分支覆盖率（排除测试源码及其 C 视图）、libFuzzer 与 ASan/UBSan、Clang 结构体布局对拍、预定义源码变异、自举、门禁与协作工具的单元测试 | Linux quality | 运行 |
-| 文档链接 | 文档与源码 | Markdown 文档的相对链接与标题锚点，拒绝行号链接 | 纯 Markdown PR 在 Change record 运行，其余在 Linux quality 运行 | `make check` 和门禁运行。只改 Markdown 的提交由提交钩子检查暂存内容的链接 |
+| 文档链接 | 文档与源码 | Markdown 文档的相对链接与标题锚点，拒绝行号链接 | 草稿 PR 和纯 Markdown PR 在 Change record 运行，其余在 Linux quality 运行 | `make check` 和门禁运行。只改 Markdown 的提交由提交钩子检查暂存内容的链接 |
 | 变更记录 | 源码与 PR 基线 | 变更片段的格式、保留已有片段及分支新增要求。汇总工具的测试使用临时 Git 仓库 | Change record 校验 PR，Linux quality 运行汇总、打包和安装工具测试 | 校验片段格式并运行工具测试。只改 Markdown 的提交由提交钩子校验暂存的片段 |
 | 性能记录 | 源码与 PR 基线 | 改动代码的提交是否带有相符的性能记录、结论是否符合分支和提交类型、记录只增不改，以及代码与门禁改动分开 | Change record 校验 PR 的每个提交 | 提交钩子检查暂存的改动，推送钩子检查推送的分支。性能门禁本身在本机运行，不在 CI 中运行 |
 | 编译器回归 | 被测编译器二进制 | `make check` 的回归脚本，以及 RV64 `virt` 和 Wasm 回归。脚本为全部目标生成产物，核对黄金字节、诊断和运行结果，并在仓库外验证已安装编译器的目标查找 | 每种宿主版各一次：Linux quality 用 Linux 宿主版，macOS check 用 macOS 宿主版。每个 macOS 自举任务用各自的 Stage 3 运行 `make check` 中除 `build/unit` 外的脚本，x86-64 的 Stage 3 经 Rosetta 运行 | 本机宿主版 |
@@ -117,7 +117,9 @@ Shell 回归入口及共用的 `runner.sh` 位于 `tests/` 根目录。回归输
 
 表中的 macOS check、macOS 的自举和原生单测任务以及发布演练只在每周运行和手动运行中执行，PR 的 Compare outputs 只汇总三个 Linux 自举任务的语料。
 
-PR 只改 Markdown 时，Change record 校验文档链接、变更片段、分支提交和性能记录。判断以 PR 基线提交和 CI 实际检出的被测提交为准，按原路径和新路径分别计入改名，删除也按原路径计入。基线缺少判断脚本或无法比较时，运行完整 CI。纯 Markdown 路径保留必需检查名称。Linux 自举矩阵逐项上报成功，Linux quality、Windows 执行和 Compare outputs 上报跳过。合并队列、每周运行、手动运行和包含其他文件改动的 PR 沿用完整检查。
+草稿 PR 还在审核，只运行 Change record：它校验文档链接、变更片段、分支提交和性能记录，其余任务都跳过。审核通过后标为可评审，`ready_for_review` 事件触发一次完整 CI。草稿期间跳过整个 Bootstrap 调用，三个 Linux 自举任务和 Compare outputs 的必需检查因此没有上报，标为可评审后要等完整 CI 上报它们，GitHub 才允许合并。是否为草稿在运行时向 GitHub 查询，重跑草稿期间开始的运行也按 PR 当前的状态执行，查询失败时按已标为可评审处理。
+
+已标为可评审的 PR 只改 Markdown 时，Change record 校验同样的内容，其余任务只上报、不执行。判断以 PR 基线提交和 CI 实际检出的被测提交为准，按原路径和新路径分别计入改名，删除也按原路径计入。基线缺少判断脚本或无法比较时，运行完整 CI。纯 Markdown 路径保留必需检查名称。Linux 自举矩阵逐项上报成功，Linux quality、Windows 执行和 Compare outputs 上报跳过。合并队列、每周运行、手动运行和包含其他文件改动的 PR 沿用完整检查。
 
 每个编译器二进制都为全部目标交叉生成产物。编译器回归核对这些产物是否正确，输出一致检查证明各平台生成的字节相同。因此产物正确性只需核对一处，执行交给对应的目标平台。自举任务中只用于生成种子和语料基准的宿主版，由输出一致检查覆盖。
 
@@ -147,7 +149,7 @@ x86-64 macOS 的自举、回归和原生单测都在 Apple 芯片上经 Rosetta 
 
 | 检查 | 工作流 | Runner | 平台与执行方式 | 内容 | 超时 | 上传产物 |
 | --- | --- | --- | --- | --- | --- | --- |
-| Change record | CI | `ubuntu-24.04` | 无 | 校验变更片段，普通 PR 保留旧片段并新增片段。所有 PR 均校验分支提交，拒绝合并提交和 `size-opt/` 分支，改动代码的提交须带有相符的性能记录。纯 Markdown PR 同时校验文档链接。发布分支名须为 `release/vX.Y.Z` 或 `release/vX.Y.Z-rc.N`，还核对同名 tag 是否已存在、源码版本和基线变更，合并标题缺少 PR 编号时经 GitHub API 查询。合并队列检查格式。`main` 要求同名检查通过并禁用 Rebase 合并 | 5 分钟 | 无 |
+| Change record | CI | `ubuntu-24.04` | 无 | 校验变更片段，普通 PR 保留旧片段并新增片段。所有 PR 均校验分支提交，拒绝合并提交和 `size-opt/` 分支，改动代码的提交须带有相符的性能记录。草稿和纯 Markdown PR 同时校验文档链接。发布分支名须为 `release/vX.Y.Z` 或 `release/vX.Y.Z-rc.N`，还核对同名 tag 是否已存在、源码版本和基线变更，合并标题缺少 PR 编号时经 GitHub API 查询。合并队列检查格式。`main` 要求同名检查通过并禁用 Rebase 合并 | 5 分钟 | 无 |
 | Linux quality | CI | `ubuntu-24.04-arm` | AArch64 原生运行，RV64 和 x86-64 经 QEMU 用户态运行。要求 `riscv64 aarch64 x86_64 clang` 运行器 | 完整 `make quality`：CCX 单元测试、自举工具单元测试、原生单测与 IR 变异、RV64 Linux 执行回归、RV64 `virt` 的 QEMU 系统回归、Wasm 验证与执行、IR 指令回归、九个整数基准的校验值、线程计时和机器码回归、Clang 结构体布局对拍、LLVM 行与分支覆盖率、libFuzzer 与 ASan/UBSan 的 20,000 次输入、预定义源码变异。随后用 Clang 20 构建宿主版，交叉生成 Windows 回归程序 | 30 分钟 | `linux-quality`：门禁日志、覆盖率报告。`windows-x64-programs`：PE 程序及 PDB |
 | macOS check | CI，每周和手动运行 | `macos-15`，Xcode 26.1 | ARM64 原生运行，x86-64 经 Rosetta 运行。要求 `macos-arm64 macos-x86_64 clang` 运行器 | 先运行 macOS 安装器文件锁与中断恢复测试，再运行宿主版 `make check`：`build/unit`、`check.sh`、两个 Mach-O 目标的 `macho.sh`、`elf_interop.sh`、`coff.sh`、`pe.sh`、`optimize.sh`，`installed_targets.sh`，以及设 `CCX_NATIVE_SCOPE=full` 的完整 `native_test.sh` | 30 分钟 | `macos-check`：检查日志、变异日志 |
 | Windows x64 PE execution | CI，在 Linux quality 之后运行 | `windows-2025` | x64 原生运行 | 运行 Linux quality 生成的 `imports`、`modules`、`mixed`、`dllimport`、`boolean`、`nullptr`、`empty_initializers`、`static_assertions`、`managed-heap` 和 `call-registers`，退出状态须为 42。`call-registers` 覆盖跨调用寄存器与 Windows 展开。`pdb-symbols` 用 DbgHelp 分别在普通查找和仅公共符号模式下，按名称和实际加载地址查找 CCX 与 C 函数，退出状态须为 42。`unreachable` 须以 `STATUS_ILLEGAL_INSTRUCTION` 终止 | 10 分钟 | 无 |

@@ -15,11 +15,11 @@
 1. 从最新的 `main` 建分支，分支名用 `<type>/<主题>`，例如 `perf/target-rule-index`。
 2. 按 AGENTS.md 实现、测试、运行门禁，带上性能记录、变更片段和文档。
 3. PR 标题沿用 Issue 标题，子任务的 PR 按该项内容另拟标题。正文第一行写 `Role: implementer`，并写明 `Closes #N`（子任务写 `Refs #N` 和完成的是哪一项，提交说明中也不写 `Closes #N`）、逐条对应验收标准的验证命令与结果（子任务对应本项列出的验收标准）、性能结论，以及没有在本机验证的项目。
-4. 按 AGENTS.md 的「推送与 PR」先开草稿 PR，CI 通过后标为可评审，并加 `status:review`。
+4. 按 AGENTS.md 的「推送与 PR」开草稿 PR，Change record 通过后加 `status:review`。PR 保持草稿，审核通过后由主管标为可评审并运行完整 CI。
 
 ## 提交之后
 
-1. CI 失败时按 AGENTS.md「推送与 PR」第 3 步查日志并修正，PR 保持草稿，CI 通过后再标为可评审。
+1. Change record 失败时，按 AGENTS.md「推送与 PR」第 3 步查日志并修正。完整 CI 失败时，主管会把 PR 转回草稿并加 `status:changes`，同样按第 3 步查日志。
 2. 标上 `status:review` 后不结束工作。循环运行 `python3 tools/collaboration_events.py implementer wait`，按收到的事件处理，处理完再运行：
    - PR 加上 `status:changes`：按「处理审核意见」修正。主管要求与 `main` 同步时，按「与 main 同步」处理。
    - 加上 `status:blocked`：读评论中写明的原因，需要实现者处理的就处理，否则继续等待。
@@ -40,4 +40,4 @@
 ## 不做的事
 
 - 不修改 Issue 的验收标准。范围或标准需要调整时，在 Issue 中说明，由主管修改。
-- 不勾选子任务，不加 `status:approved`，不合并。
+- 不勾选子任务，不把 PR 标为可评审，不加 `status:approved`，不合并。

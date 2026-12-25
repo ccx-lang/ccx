@@ -239,11 +239,11 @@ meta 事实只用于证明运行时检查冗余和改进诊断。消费者要明
 - 在隔离环境运行门禁时，从拟提交的 Git tree 导出到干净目录，并在运行前核对两端的树哈希。覆盖复制源码会遗漏删除操作，使重命名前的文件继续参与测试。
 - 并行验证宿主版与自举产物时，为各自的回归导出独立目录。`ccx test` 在当前目录下写入 `build/test`，`native_test.sh` 会清理旧报告，可能删除另一条验证仍在使用的测试程序。
 - 门禁工具属于开发验证环境。自举仍须按设计独立运行，门禁可检查自举产物并运行语义测试。LLVM 覆盖率报告记录插桩宿主版的执行情况。
-- 本地门禁只在宿主目标上运行原生单测，不含五个目标的三代自举。PR 的 CI 在每次推送后为 Linux 目标补齐这两项，macOS 目标由 CI 的每周运行和手动运行补齐，见下节。额外的跨平台执行、多平台三代自举和发布包验证由 CI 运行。定位 CI 失败时，可在对应平台单独复现故障。
+- 本地门禁只在宿主目标上运行原生单测，不含五个目标的三代自举。PR 标为可评审后，CI 为 Linux 目标补齐这两项，macOS 目标由 CI 的每周运行和手动运行补齐，见下节。额外的跨平台执行、多平台三代自举和发布包验证由 CI 运行。定位 CI 失败时，可在对应平台单独复现故障。
 
 ## 推送与 PR
 
-每项改动在功能分支上进行，经 PR 合入 `main`。普通 PR 在 `changes/` 新增一个 Markdown 变更片段，按 `- 部分 | 类型 | 内容` 记录改动，并保留目标分支已有的所有片段。合并日期和 PR 编号由发布工具取得。仓库及 `main` 的 Ruleset 只允许 GitHub merge commit 和 squash merge，合并时保留提交标题中的 PR 编号。提交前可用 `python3 tools/changelog.py check --base origin/main` 检查。发布分支 `release/vX.Y.Z` 或 `release/vX.Y.Z-rc.N` 按[发布规则](docs/release.md#变更记录)验证，免加片段。预发布保留已有片段，正式发布将片段汇总进版本小节后移除。每次推送后，CI 验证分支最新提交与 `main` 合并后的结果。macOS 任务和发布演练不在 PR 中运行，每周六对 `main` 运行一次。改动 Mach-O、Darwin 运行时、`bootstrap-macos.ccx` 或 macOS 任务时，合并前用 `gh workflow run ci.yml --ref BRANCH` 手动运行完整 CI。各任务的平台、内容、超时和产物见 [CI 测试矩阵](docs/ci.md)。新增、移动或删除检查时，按[检查分类与放置](docs/ci.md#检查分类与放置)确定它在本地门禁和 CI 中的位置，不得减少原有覆盖。
+每项改动在功能分支上进行，经 PR 合入 `main`。普通 PR 在 `changes/` 新增一个 Markdown 变更片段，按 `- 部分 | 类型 | 内容` 记录改动，并保留目标分支已有的所有片段。合并日期和 PR 编号由发布工具取得。仓库及 `main` 的 Ruleset 只允许 GitHub merge commit 和 squash merge，合并时保留提交标题中的 PR 编号。提交前可用 `python3 tools/changelog.py check --base origin/main` 检查。发布分支 `release/vX.Y.Z` 或 `release/vX.Y.Z-rc.N` 按[发布规则](docs/release.md#变更记录)验证，免加片段。预发布保留已有片段，正式发布将片段汇总进版本小节后移除。草稿 PR 的推送只运行 Change record。PR 标为可评审后，CI 在每次推送时验证分支最新提交与 `main` 合并后的结果。macOS 任务和发布演练不在 PR 中运行，每周六对 `main` 运行一次。改动 Mach-O、Darwin 运行时、`bootstrap-macos.ccx` 或 macOS 任务时，审核通过后、合并前用 `gh workflow run ci.yml --ref BRANCH` 手动运行完整 CI。各任务的平台、内容、超时和产物见 [CI 测试矩阵](docs/ci.md)。新增、移动或删除检查时，按[检查分类与放置](docs/ci.md#检查分类与放置)确定它在本地门禁和 CI 中的位置，不得减少原有覆盖。
 
 推送钩子 `tools/hooks/pre-push` 检查推送分支从与 `origin/main` 的分叉点起的每个提交：改动代码的提交须带有相符的性能记录，结论符合分支类型，`perf` 类型提交的结论须为 `faster`、`compile_faster` 或 `size_o1`，分支头提交的记录包含历史对比。钩子拒绝推送 `size-opt/` 分支、合并提交，以及同时改动代码和负载或门禁工具（`benchmarks/`、基准清单引用的测试模块、`tools/performance_*`、`tools/benchmark_pair.py`、`tools/benchmark_loops.py`、`tools/benchmark_bootstrap.py` 和 `tools/hooks/`）的分支。CI 的 Change record 任务用 PR 基线修订版中的检查工具运行同样的检查，`--no-verify` 只能跳过本地钩子。
 
@@ -261,10 +261,10 @@ PR 标题遵循[提交标题格式](#提交格式与规范)，只写一个主范
 | Bootstrap | 三个 Linux 目标从种子三代重建，两个 macOS 目标在每周和手动运行中重建，x86-64 macOS 在 Apple 芯片上经 Rosetta 运行。比较 Stage 2 与 Stage 3，检查进程边界、产物依赖和两代语义，比较宿主版与 Stage 3 的输出语料并跨任务汇总，按 CI 测试矩阵运行原生单测和 macOS Stage 3 的回归 |
 
 1. 从 `main` 创建功能分支。首个可评审提交通过 `make quality` 后推送，随即创建目标为 `main` 的草稿 PR。此后推送前确认该分支仍有开放 PR。
-2. 每个提交照常先通过本地门禁，不必每个提交都推送并等待 CI。CI 只验证推送时分支的最新提交，同一分支的新推送会取消尚未结束的运行。某个提交较重要、不希望它的问题与后续提交混在一起时，推送到该提交为止，用 `gh pr checks --watch` 等到 CI 结果再推送后续提交。每次推送后确认最新提交的检查已经启动，与 `main` 冲突的 PR 不会触发 CI。
-3. CI 失败时，用 `gh run view RUN_ID --log-failed` 查看失败步骤，用 `gh run download RUN_ID` 取回自举日志和测试报告。本机能直接复现的问题，先复现再修正。需要其他平台或长时间运行才能复现时，根据日志和源码确定原因，修正后通过本地门禁即推送，由 CI 验证。修正属于此前某个提交时，用 `git commit --fixup=COMMIT` 记录，需要同时改写提交说明时用 `--fixup=amend:COMMIT`。
-4. 标记为可评审前整理提交。用 `GIT_SEQUENCE_EDITOR=: git rebase -i --autosquash --exec 'make quality' main` 合并修正，并为每个改写后的提交重跑门禁。改写会改变被测 tree，改动代码的提交需要重新运行 `make performance` 并补入新记录。再用 `git push --force-with-lease` 推送。最新提交的 CI 通过后即可标记，不再为此前的提交逐个补跑 CI。
-5. 开始评审后，修正以新提交推送，不再改写已评审的提交。只为与 `main` 同步而变基除外，做法见[合作说明](docs/collaboration/README.md#与-main-同步)。合并须等 CI 通过，并按[合作模式](#合作模式)审核、放行和合并。
+2. 每个提交照常先通过本地门禁，不必每个提交都推送。PR 在审核期间保持草稿，审核来回修改时只运行 Change record，不浪费完整 CI。CI 只验证推送时分支的最新提交，同一分支的新推送会取消尚未结束的运行。每次推送后确认最新提交的检查已经启动，与 `main` 冲突的 PR 不会触发 CI。
+3. CI 失败时，用 `gh run view RUN_ID --log-failed` 查看失败步骤，用 `gh run download RUN_ID` 取回自举日志和测试报告。本机能直接复现的问题，先复现再修正。需要其他平台或长时间运行才能复现时，根据日志和源码确定原因，修正后通过本地门禁即推送，由 CI 验证。开始评审前，修正属于此前某个提交时，用 `git commit --fixup=COMMIT` 记录，需要同时改写提交说明时用 `--fixup=amend:COMMIT`。
+4. 请求审核前整理提交。用 `GIT_SEQUENCE_EDITOR=: git rebase -i --autosquash --exec 'make quality' main` 合并修正，并为每个改写后的提交重跑门禁。改写会改变被测 tree，改动代码的提交需要重新运行 `make performance` 并补入新记录。再用 `git push --force-with-lease` 推送。完整 CI 只验证最新提交，不为此前的提交逐个补跑。
+5. 开始评审后，修正以新提交推送，不再改写已评审的提交。只为与 `main` 同步而变基除外，做法见[合作说明](docs/collaboration/README.md#与-main-同步)。审核通过后，落后于 `main` 的分支先同步，再标为可评审，由此触发的完整 CI 就是合并前的验证。合并须等它通过，并按[合作模式](#合作模式)审核、放行和合并。
 
 CI 的自举使用宿主版交叉生成的种子，验证当前源码能够自我重建。固定种子的迁移、过渡种子和独立重建记录仍按上一节在对应环境执行并记录。
 
@@ -275,12 +275,12 @@ CI 的自举使用宿主版交叉生成的种子，验证当前源码能够自�
 | 角色 | 由谁担任 | 职责 | 权限 |
 | --- | --- | --- | --- |
 | 维护者 | 仓库所有者 | 确定方向，指定任务或调整优先级，裁决分歧，修改协作规则 | 全部操作。合并下文保留给维护者的 PR，创建和推送 tag |
-| 开发主管 | Claude 主会话 | 排期并写 Issue，派审核者，按审核结论放行或退回，协调同一主机上的门禁，编写协作工具约束流程 | 创建和编辑 Issue 与标签，推送自己的分支并创建 PR，解决经其裁决或经维护者同意的线程，合并普通 PR 并删除其远端分支。不向实现者的分支推送提交 |
-| 实现者 | Codex | 领取 Issue，实现、验证并提交 PR，处理审核意见 | 推送自己的功能分支，创建 PR。不合并，不设置放行标签 |
+| 开发主管 | Claude 主会话 | 排期并写 Issue，派审核者，按审核结论放行或退回，协调同一主机上的门禁，编写协作工具约束流程 | 创建和编辑 Issue 与标签，推送自己的分支并创建 PR，把审核通过的 PR 标为可评审，解决经其裁决或经维护者同意的线程，合并普通 PR 并删除其远端分支。不向实现者的分支推送提交 |
+| 实现者 | Codex | 领取 Issue，实现、验证并提交 PR，处理审核意见 | 推送自己的功能分支，创建草稿 PR。不标为可评审，不合并，不设置放行标签 |
 | 审核者 | 开发主管为每轮审核新派的子 Agent | 按 Issue 和仓库规范审核 PR，给出通过或需修改的结论 | 提交审核意见，解决已修正或已接受理由的线程。不修改代码，不改标签，不合并 |
 
-开发主管在以下条件全部满足时合并 PR：审核者的结论为通过；必需检查全部通过；评论线程全部解决；改动代码的提交带有相符的性能记录，结论符合分支类型；没有等待维护者裁决的分歧。默认用 squash 合并，后续分支基于本 PR 的提交继续开发时用 merge commit。以下 PR 由主管放行后交维护者合并：发布 PR；修改 `AGENTS.md`、`docs/collaboration/` 或 `.github/ISSUE_TEMPLATE/` 的 PR；改动[推送与 PR](#推送与-pr) 所列负载或门禁工具的 PR，包括门禁参数、用例列表和规模；标题带 `!` 的不兼容变更。
+开发主管在以下条件全部满足时合并 PR：审核者的结论为通过；PR 标为可评审后运行的必需检查全部通过；评论线程全部解决；改动代码的提交带有相符的性能记录，结论符合分支类型；没有等待维护者裁决的分歧。默认用 squash 合并，后续分支基于本 PR 的提交继续开发时用 merge commit。以下 PR 由主管放行后交维护者合并：发布 PR；修改 `AGENTS.md`、`docs/collaboration/` 或 `.github/ISSUE_TEMPLATE/` 的 PR；改动[推送与 PR](#推送与-pr) 所列负载或门禁工具的 PR，包括门禁参数、用例列表和规模；标题带 `!` 的不兼容变更。
 
 ## 发布
 
-版本号、tag、发布步骤和仓库设置见 [docs/release.md](docs/release.md)。AI 工具可以准备发布 PR：从最新的 `main` 创建 `release/vX.Y.Z` 或 `release/vX.Y.Z-rc.N` 分支，用 `python3 tools/changelog.py release VERSION` 生成改动，正式版本按需在小节开头手写概述，通过门禁后推送并创建 PR。发布 PR 不加变更片段，也不含其他改动。合并发布 PR、创建和推送 tag 由维护者完成，AI 工具不创建或推送 `v*` tag，不修改 Release。正式版本发布后，下一个合入 `main` 的 PR 顺带把版本常量改为下一个 MINOR 加 `-dev`。
+版本号、tag、发布步骤和仓库设置见 [docs/release.md](docs/release.md)。AI 工具可以准备发布 PR：从最新的 `main` 创建 `release/vX.Y.Z` 或 `release/vX.Y.Z-rc.N` 分支，用 `python3 tools/changelog.py release VERSION` 生成改动，正式版本按需在小节开头手写概述，通过门禁后推送并创建草稿 PR。发布 PR 不加变更片段，也不含其他改动。合并发布 PR、创建和推送 tag 由维护者完成，AI 工具不创建或推送 `v*` tag，不修改 Release。正式版本发布后，下一个合入 `main` 的 PR 顺带把版本常量改为下一个 MINOR 加 `-dev`。
