@@ -18,14 +18,15 @@
 | --- | --- | --- | --- |
 | `status:ready` | Issue | 可以领取 | 主管 |
 | `status:in-progress` | Issue | 已被领取，正在实现 | 实现者 |
-| `status:blocked` | Issue、PR | 受阻，评论写明原因和需要谁处理 | 任一角色 |
+| `status:blocked` | Issue、PR | 受阻，评论写明原因和需要谁处理 | 主管或实现者 |
 | `status:review` | PR | 等待审核或复审 | 实现者 |
 | `status:changes` | PR | 审核要求修改 | 主管 |
 | `status:approved` | PR | 主管已放行 | 主管 |
 
 - 分歧在对应的评论线程中讨论，写明理由和证据。实现者与审核者谈不拢时由主管裁决，对主管的裁决有异议时交维护者裁决。
-- 各角色在自己的工作树和分支上工作，不删除、不修改其他角色的工作树和分支。
-- 同一台主机上同时只运行一个门禁。启动 `make performance` 或 `make quality` 前，用 `pgrep -fl 'performance_gate|quality_gate'` 确认其他角色没有正在运行的门禁，有就等它结束。
+- 评论线程由提出方确认后解决。审核者的线程由复审的审核者在修正到位或接受不修改的理由后解决。由主管裁决的线程，主管在线程中写明裁决后解决。维护者的线程由维护者解决，或在维护者回复同意后由主管解决。实现者不解决线程。
+- 各角色在自己的工作树和分支上工作，不删除、不修改其他角色的工作树和分支。PR 合并后，合并者删除它的远端功能分支，不动本地分支和工作树。
+- 同一台主机上同时只运行一个门禁。启动 `make performance` 或 `make quality` 前，用 `pgrep -fl 'performance_gate|quality_gate'` 确认其他角色没有正在运行的门禁，有就等它结束。其他程序造成的负载按 AGENTS.md 的「提交门禁」处理，不必等待。
 
 ## 任务的流转
 
@@ -36,3 +37,12 @@
 5. 结论为需修改时，主管把标签改为 `status:changes`。实现者修正后改回 `status:review`，主管再派审核者复审。
 6. 结论为通过时，主管核对合并条件，加 `status:approved`。属于主管合并范围的 PR 由主管合并，其余告知维护者合并。合并后 GitHub 按 `Closes #N` 关闭 Issue。
 7. 实现中发现 Issue 的范围或验收标准不对时，实现者在 Issue 中说明，由主管修改 Issue。实现者不自行扩大或缩小范围。
+
+## 与 main 同步
+
+`main` 要求分支与它同步才能合并，并且拒绝含合并提交的分支，所以不使用 GitHub 的 Update branch。PR 落后于 `main` 而不能合并，或与 `main` 冲突时：
+
+1. 主管在 PR 中说明需要同步，标签改为 `status:changes`。
+2. 实现者把分支变基到最新的 `main`。这是「不改写已审核的提交」的唯一例外。改动代码的提交按 AGENTS.md 重跑门禁并补入新的性能记录，再用 `git push --force-with-lease` 推送。
+3. 实现者在 PR 中贴出 `git range-diff` 的摘要，说明冲突怎样解决，再把标签改回 `status:review`。
+4. `range-diff` 只显示上下文变化时，主管核对合并条件即可，不必复审。出现冲突解决或内容变化时，主管派审核者只复审这些差异。

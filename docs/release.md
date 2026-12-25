@@ -98,7 +98,7 @@ CI 的每周运行和手动运行（`gh workflow run ci.yml --ref BRANCH`）在�
 
 | 设置 | 内容 |
 | --- | --- |
-| Ruleset "Main PR and CI" | 保护默认分支：只能经 PR 合并，只允许 merge commit 和 squash merge，要求分支与 `main` 同步并通过必需检查，其中包括 Change record。仓库设置也关闭了 Rebase 合并。 |
+| Ruleset "Main PR and CI" | 保护默认分支：只能经 PR 合并，只允许 merge commit 和 squash merge，要求分支与 `main` 同步、评审线程全部解决并通过必需检查，其中包括 Change record。不要求批准，因为所有角色共用一个账号，见 [AGENTS.md 的合作模式](../AGENTS.md#合作模式)。仓库设置也关闭了 Rebase 合并。 |
 | Ruleset "Release tags are permanent" | `refs/tags/v*` 禁止更新和删除，没有可绕过的角色。 |
 | Ruleset "Only admins create release tags" | `refs/tags/v*` 只有仓库管理员能创建。绕过权限作用于整个 Ruleset，因此创建限制单独成为一个 Ruleset，管理员也不能移动或删除 tag。 |
 | 不可变发布 | 公开的 Release 不能增删资源，对应 tag 不能移动或删除。草稿不受限制，因此工作流先在草稿中补齐并核对全部资源再公开。[GitHub 不可变发布](https://docs.github.com/en/code-security/how-tos/secure-your-supply-chain/establish-provenance-and-integrity/prevent-release-changes) |
