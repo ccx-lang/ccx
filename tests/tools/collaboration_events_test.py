@@ -17,30 +17,38 @@ import collaboration_events as events
 
 
 REPO = "owner/repo"
+ACCOUNT = "shared-account"
 STATUS = ("status:ready", "status:in-progress", "status:blocked", "status:review", "status:changes", "status:approved")
 # The labels that the table of docs/collaboration/README.md lists for each role, written out here so
 # that a change to the tool's own table cannot also change what the test expects.
 DOCUMENTED = {"implementer": ("status:ready", "status:changes", "status:approved", "status:blocked"),
               "lead": ("status:in-progress", "status:review", "status:blocked")}
+LABEL_STEPS = {
+    "implementer": {"status:ready": "--add-label status:in-progress", "status:changes": "--add-label status:review",
+                    "status:approved": "不需要处理", "status:blocked": "读评论中的原因"},
+    "lead": {"status:in-progress": "不需要处理", "status:review": "gh pr ready N --undo",
+             "status:blocked": "能裁决的写明裁决"},
+}
 PULL_LABELS = ("status:review", "status:changes", "status:approved")
 
 
 def issue(number, labels=(), state="open", pull=False, merged_at=None, created_at="2026-12-01T00:00:00Z",
-          closed_at=None, title="Task", body=None):
+          closed_at=None, title="Task", body=None, login=ACCOUNT):
     """An issue signed by the lead, or a pull request signed by the implementer unless `body` says otherwise."""
     if body is None:
         body = "Role: implementer\n\nCloses #7" if pull else "角色：主管\n\n任务"
     entry = {"number": number, "title": title, "html_url": f"https://github.com/{REPO}/issues/{number}",
              "labels": [{"name": name} for name in labels], "state": state, "created_at": created_at,
-             "closed_at": closed_at, "body": body}
+             "closed_at": closed_at, "body": body, "user": {"login": login}}
     if pull:
         entry["pull_request"] = {"merged_at": merged_at}
     return entry
 
 
-def comment(identifier, number, body, url_kind="issue_url", review=None):
+def comment(identifier, number, body, url_kind="issue_url", review=None, login=ACCOUNT, created_at=None):
     entry = {"id": identifier, "body": body, url_kind: f"https://api.github.com/repos/{REPO}/issues/{number}",
-             "html_url": f"https://github.com/{REPO}/issues/{number}#issuecomment-{identifier}"}
+             "html_url": f"https://github.com/{REPO}/issues/{number}#issuecomment-{identifier}",
+             "user": {"login": login}, "created_at": created_at}
     if review is not None:
         entry["pull_request_review_id"] = review
     return entry
@@ -55,11 +63,16 @@ class FakeGitHub:
         self.comments = []
         self.review_comments = []
         self.reviews = {}
+        self.item_comments = {}
+        self.item_review_comments = {}
+        self.commits = {}
         self.items = {}
         self.requests = []
 
     def __call__(self, path):
         self.requests.append(path)
+        if path == "user":
+            return [{"login": ACCOUNT}]
         if path.startswith(f"repos/{REPO}/issues?state=open"):
             return self.open_issues
         if path.startswith(f"repos/{REPO}/issues?state=all"):
@@ -70,6 +83,12 @@ class FakeGitHub:
             return self.review_comments
         if path.startswith(f"repos/{REPO}/pulls/") and "/reviews" in path:
             return self.reviews.get(path.split("/")[4], [])
+        if path.startswith(f"repos/{REPO}/pulls/") and "/commits" in path:
+            return self.commits.get(path.split("/")[4], [])
+        if path.startswith(f"repos/{REPO}/pulls/") and "/comments" in path:
+            return self.item_review_comments.get(path.split("/")[4], [])
+        if path.startswith(f"repos/{REPO}/issues/") and "/comments" in path:
+            return self.item_comments.get(path.split("/")[4], [])
         if path.startswith(f"repos/{REPO}/issues/") and path.split("/")[4].isdigit():
             number = path.split("/")[4]
             return [self.items.get(number) or issue(int(number))]
@@ -96,6 +115,16 @@ class Clock:
         return self.time
 
 
+def headlines(watcher):
+    return [notice.line for notice in watcher.poll()]
+
+
+def watch_once(watcher):
+    out = StringIO()
+    events.watch(watcher, 60, out=out, polls=1)
+    return out.getvalue()
+
+
 class Events(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -114,12 +143,15 @@ class Events(unittest.TestCase):
         self.github.updated = []
         self.clock.time = "2026-12-25T08:00:00Z"
         watcher = self.watcher(role)
-        self.assertEqual(watcher.poll(), [])
+        self.assertEqual(headlines(watcher), [])
         self.clock.time = "2026-12-25T08:01:00Z"
         return watcher
 
     def since_of(self, request):
         return request.split("since=")[1].split("&")[0]
+
+    def updated_request(self, offset):
+        return next(path for path in self.github.requests[offset:] if "?state=all" in path)
 
 
 class LabelTest(Events):
@@ -133,13 +165,27 @@ class LabelTest(Events):
                     watcher = self.started(role, [issue(5, pull=pull)])
                     self.github.updated = [issue(5, [label], pull=pull)]
                     noun = "pull request" if pull else "issue"
-                    expected = [f"#5 {noun} labeled {label}: Task https://github.com/{REPO}/issues/5"]
-                    self.assertEqual(watcher.poll(), expected if label in heard else [])
+                    expected = f"#5 {noun} labeled {label}: Task https://github.com/{REPO}/issues/5"
+                    output = watch_once(watcher)
+                    self.assertEqual([line for line in output.splitlines() if line.startswith("#")],
+                                     [expected] if label in heard else [])
+                    if label in heard:
+                        self.assertIn(LABEL_STEPS[role][label], output)
 
     def test_a_removed_label_is_not_an_event(self):
         watcher = self.started("implementer", [issue(7, ["status:changes"], pull=True)])
         self.github.updated = [issue(7, [], pull=True)]
-        self.assertEqual(watcher.poll(), [])
+        self.assertEqual(headlines(watcher), [])
+
+    def test_a_label_on_the_wrong_item_keeps_the_event_but_has_no_action(self):
+        for role, label in (("implementer", "status:changes"), ("lead", "status:review")):
+            with self.subTest(role=role):
+                watcher = self.started(role, [issue(7)])
+                self.github.updated = [issue(7, [label])]
+                output = watch_once(watcher)
+                self.assertIn(f"#7 issue labeled {label}:", output)
+                self.assertIn("不需要处理。这个状态标签用于另一类事项", output)
+                self.assertNotIn("gh pr", output)
 
 
 class StateChangeTest(Events):
@@ -150,7 +196,7 @@ class StateChangeTest(Events):
                 self.github.updated = [
                     issue(9, state="closed", pull=True, merged_at="2026-12-25T08:00:30Z", closed_at="2026-12-25T08:00:30Z"),
                     issue(10, state="closed", closed_at="2026-12-25T08:00:40Z")]
-                self.assertEqual(watcher.poll(), [f"#9 pull request merged: Task https://github.com/{REPO}/issues/9",
+                self.assertEqual(headlines(watcher), [f"#9 pull request merged: Task https://github.com/{REPO}/issues/9",
                                                   f"#10 issue closed: Task https://github.com/{REPO}/issues/10"])
 
     def test_a_merge_seen_again_in_the_overlap_is_reported_once(self):
@@ -161,20 +207,20 @@ class StateChangeTest(Events):
                 watcher = self.started(role, [issue(9, pull=True)])
                 self.github.updated = [issue(9, state="closed", pull=True, merged_at="2026-12-25T08:00:50Z",
                                              closed_at="2026-12-25T08:00:50Z")]
-                self.assertEqual(len(watcher.poll()), 1)
+                self.assertEqual(len(headlines(watcher)), 1)
                 self.clock.time = "2026-12-25T08:01:30Z"
-                self.assertEqual(watcher.poll(), [])
+                self.assertEqual(headlines(watcher), [])
 
     def test_a_close_after_reopening_is_reported_again(self):
         watcher = self.started("lead", [issue(10)])
         self.github.updated = [issue(10, state="closed", closed_at="2026-12-25T08:00:40Z")]
-        self.assertEqual(len(watcher.poll()), 1)
+        self.assertEqual(len(headlines(watcher)), 1)
         self.clock.time = "2026-12-25T08:02:00Z"
         self.github.updated = [issue(10)]
-        self.assertEqual(watcher.poll(), [])
+        self.assertEqual(headlines(watcher), [])
         self.clock.time = "2026-12-25T08:03:00Z"
         self.github.updated = [issue(10, state="closed", closed_at="2026-12-25T08:02:30Z")]
-        self.assertEqual(watcher.poll(), [f"#10 issue closed: Task https://github.com/{REPO}/issues/10"])
+        self.assertEqual(headlines(watcher), [f"#10 issue closed: Task https://github.com/{REPO}/issues/10"])
 
     def test_only_the_lead_hears_a_new_pull_request(self):
         for role, expected in (("lead", [f"#11 pull request opened: Task https://github.com/{REPO}/issues/11"]),
@@ -182,14 +228,14 @@ class StateChangeTest(Events):
             with self.subTest(role=role):
                 watcher = self.started(role)
                 self.github.updated = [issue(11, pull=True, created_at="2026-12-25T08:00:20Z")]
-                self.assertEqual(watcher.poll(), expected)
+                self.assertEqual(headlines(watcher), expected)
 
     def test_a_role_does_not_hear_the_pull_requests_it_opened(self):
         # The lead's own pull requests are signed `Role: lead`; the implementer's reach the lead.
         watcher = self.started("lead")
         self.github.updated = [issue(14, pull=True, created_at="2026-12-25T08:00:20Z", body="Role: lead\n\nWhy"),
                                issue(15, pull=True, created_at="2026-12-25T08:00:30Z")]
-        self.assertEqual(watcher.poll(), [f"#15 pull request opened: Task https://github.com/{REPO}/issues/15"])
+        self.assertEqual(headlines(watcher), [f"#15 pull request opened: Task https://github.com/{REPO}/issues/15"])
 
     def test_the_implementer_follows_only_its_own_pull_requests(self):
         # When the lead's own pull request needs changes or merges, only the lead acts on it; the
@@ -205,14 +251,14 @@ class StateChangeTest(Events):
                 self.github.updated = [lead_pull(["status:changes"])]
                 self.github.comments = [comment(1, 20, "角色：审核\n结论：需修改")]
                 self.github.reviews["20"] = [
-                    {"id": 4, "body": "角色：审核\n结论：需修改", "submitted_at": "2026-12-25T08:00:50Z", "html_url": "r4"}]
+                    {"id": 4, "user": {"login": ACCOUNT}, "body": "角色：审核\n结论：需修改", "submitted_at": "2026-12-25T08:00:50Z", "html_url": "r4"}]
                 if role == "lead":
                     expected[0].append("#20 review [角色：审核] 结论：需修改 r4")
-                self.assertEqual(watcher.poll(), expected[0])
+                self.assertEqual(headlines(watcher), expected[0])
                 self.github.comments = []
                 self.clock.time = "2026-12-25T08:02:00Z"
                 self.github.updated = [lead_pull(**merged)]
-                self.assertEqual(watcher.poll(), expected[1])
+                self.assertEqual(headlines(watcher), expected[1])
 
     def test_an_item_unknown_to_the_baseline_reports_only_recent_changes(self):
         # A comment on a long-closed issue updates it without closing or labeling it again; a new
@@ -220,7 +266,7 @@ class StateChangeTest(Events):
         watcher = self.started("implementer")
         self.github.updated = [issue(3, ["status:ready"], state="closed", closed_at="2026-11-01T00:00:00Z"),
                                issue(12, ["status:ready"], created_at="2026-12-25T08:00:10Z")]
-        self.assertEqual(watcher.poll(),
+        self.assertEqual(headlines(watcher),
                          [f"#12 issue labeled status:ready: Task https://github.com/{REPO}/issues/12"])
 
 
@@ -237,7 +283,7 @@ class CommentTest(Events):
             with self.subTest(role=role):
                 watcher = self.started(role)
                 self.github.comments = [comment(index, 7, body) for index, body in enumerate(bodies)]
-                reported = watcher.poll()
+                reported = headlines(watcher)
                 self.assertEqual([line.split(" ", 2)[2].rsplit(" ", 1)[0] for line in reported], expected[role])
                 self.assertTrue(all(line.startswith("#7 comment ") for line in reported))
 
@@ -252,9 +298,9 @@ class CommentTest(Events):
                 self.github.comments = [comment(1, 20, "角色：主管\n\n已修正。"), comment(2, 9, "角色：审核\n\n看过了。"),
                                         comment(3, 7, "角色：审核\n\n补充。")]
                 self.github.review_comments = [comment(5, 20, "这里漏了诊断。", "pull_request_url", review=6)]
-                self.github.reviews["20"] = [{"id": 6, "body": "角色：审核\n结论：需修改", "submitted_at": "x",
+                self.github.reviews["20"] = [{"id": 6, "user": {"login": ACCOUNT}, "body": "角色：审核\n结论：需修改", "submitted_at": "x",
                                               "html_url": "r6"}]
-                self.assertEqual([line.split()[0] for line in watcher.poll()], expected)
+                self.assertEqual([line.split()[0] for line in headlines(watcher)], expected)
 
     def test_the_position_keeps_the_newest_reported_ids(self):
         # The overlap returns the latest comments again, so the ids kept must be the newest ones.
@@ -263,28 +309,28 @@ class CommentTest(Events):
         self.addCleanup(setattr, events, "SEEN", original)
         watcher = self.started("lead")
         self.github.comments = [comment(n, 7, f"角色：实现\n\n第 {n} 条。") for n in (1, 2, 3)]
-        self.assertEqual(len(watcher.poll()), 3)
+        self.assertEqual(len(headlines(watcher)), 3)
         self.github.comments = [comment(n, 7, f"角色：实现\n\n第 {n} 条。") for n in (2, 3, 4)]
-        self.assertEqual([line.split()[4] for line in watcher.poll()], ["4"])
+        self.assertEqual([line.split()[4] for line in headlines(watcher)], ["4"])
 
     def test_a_comment_seen_in_an_overlapping_window_is_reported_once(self):
         # Each poll asks a little before the previous one ended, so the same comment comes back.
         watcher = self.started("lead")
         self.github.comments = [comment(1, 7, "角色：实现\n\n有个问题。")]
-        self.assertEqual(len(watcher.poll()), 1)
-        self.assertEqual(watcher.poll(), [])
+        self.assertEqual(len(headlines(watcher)), 1)
+        self.assertEqual(headlines(watcher), [])
 
     def test_review_comments_and_reviews_are_reported(self):
         watcher = self.started("implementer", [issue(9, ["status:review"], pull=True)])
         self.github.updated = [issue(9, ["status:review"], pull=True)]
         self.github.review_comments = [comment(5, 9, "角色：审核\n\n这里漏了诊断。", "pull_request_url")]
         self.github.reviews["9"] = [
-            {"id": 1, "body": "角色：审核\n结论：需修改", "submitted_at": "2026-12-25T08:00:50Z", "html_url": "u1"},
-            {"id": 2, "body": "", "submitted_at": "2026-12-25T08:00:55Z", "html_url": "u2"},
-            {"id": 3, "body": "角色：审核\n结论：通过", "submitted_at": "2026-12-20T00:00:00Z", "html_url": "u3"}]
-        self.assertEqual(watcher.poll(), [
+            {"id": 1, "user": {"login": ACCOUNT}, "body": "角色：审核\n结论：需修改", "submitted_at": "2026-12-25T08:00:50Z", "html_url": "u1"},
+            {"id": 2, "user": {"login": ACCOUNT}, "body": "", "submitted_at": "2026-12-25T08:00:55Z", "html_url": "u2"},
+            {"id": 3, "user": {"login": ACCOUNT}, "body": "角色：审核\n结论：通过", "submitted_at": "2026-12-20T00:00:00Z", "html_url": "u3"}]
+        self.assertEqual(headlines(watcher), [
             f"#9 review comment [角色：审核] 这里漏了诊断。 https://github.com/{REPO}/issues/9#issuecomment-5",
-            "#9 review [角色：审核] 结论：需修改 u1"])
+            "#9 review [角色：审核] 结论：需修改 u1", "#9 review [unsigned]  u2"])
 
     def test_an_inline_comment_carries_the_signature_of_its_review(self):
         # Inline comments of a review are unsigned themselves; the review body names the role. A
@@ -299,10 +345,10 @@ class CommentTest(Events):
                     comment(7, 9, "可以合并。", "pull_request_url", review=3),
                     comment(8, 9, "角色：实现\n已在 abc123 修正。", "pull_request_url", review=1)]
                 self.github.reviews["9"] = [
-                    {"id": 1, "body": "角色：审核\n结论：需修改", "submitted_at": "2026-12-20T00:00:00Z", "html_url": "u1"},
-                    {"id": 2, "body": "", "submitted_at": "2026-12-20T00:00:00Z", "html_url": "u2"},
-                    {"id": 3, "body": "角色：主管\n裁决", "submitted_at": "2026-12-20T00:00:00Z", "html_url": "u3"}]
-                reported = [line.split(" ", 3)[3].rsplit(" ", 1)[0] for line in watcher.poll()]
+                    {"id": 1, "user": {"login": ACCOUNT}, "body": "角色：审核\n结论：需修改", "submitted_at": "2026-12-20T00:00:00Z", "html_url": "u1"},
+                    {"id": 2, "user": {"login": ACCOUNT}, "body": "", "submitted_at": "2026-12-20T00:00:00Z", "html_url": "u2"},
+                    {"id": 3, "user": {"login": ACCOUNT}, "body": "角色：主管\n裁决", "submitted_at": "2026-12-20T00:00:00Z", "html_url": "u3"}]
+                reported = [line.split(" ", 3)[3].rsplit(" ", 1)[0] for line in headlines(watcher)]
                 self.assertEqual(reported, ["[角色：审核] 必须修改：漏了诊断。", "[unsigned] 这里再看看。"] + others)
 
 
@@ -312,8 +358,8 @@ class PositionTest(Events):
         self.assertTrue(self.state.exists())
         # Events between two runs reach the next run, which reads the position from the file.
         self.github.updated = [issue(7, ["status:changes"], pull=True)]
-        self.assertEqual(len(self.watcher("implementer").poll()), 1)
-        self.assertEqual(self.watcher("implementer").poll(), [])
+        self.assertEqual(len(headlines(self.watcher("implementer"))), 1)
+        self.assertEqual(headlines(self.watcher("implementer")), [])
 
     def test_each_poll_asks_from_the_previous_start_less_the_overlap(self):
         # The first poll asks from the baseline, not from before it, so that what happened before
@@ -321,12 +367,12 @@ class PositionTest(Events):
         watcher = self.started("lead")
         self.clock.time = "2026-12-25T08:03:00Z"
         first = len(self.github.requests)
-        watcher.poll()
-        self.assertEqual(self.since_of(self.github.requests[first]), "2026-12-25T08:00:00Z")
+        headlines(watcher)
+        self.assertEqual(self.since_of(self.updated_request(first)), "2026-12-25T08:00:00Z")
         self.clock.time = "2026-12-25T08:06:00Z"
         second = len(self.github.requests)
-        watcher.poll()
-        self.assertEqual(self.since_of(self.github.requests[second]), "2026-12-25T08:02:00Z")
+        headlines(watcher)
+        self.assertEqual(self.since_of(self.updated_request(second)), "2026-12-25T08:02:00Z")
 
     def test_a_failed_poll_keeps_the_previous_position(self):
         watcher = self.started("implementer", [issue(7, ["status:review"], pull=True)])
@@ -334,14 +380,24 @@ class PositionTest(Events):
         self.github.updated = [issue(7, ["status:changes"], pull=True)]
         self.github.comments = None  # Iterating None raises inside the poll.
         with self.assertRaises(TypeError):
-            watcher.poll()
+            headlines(watcher)
         self.github.comments = []
         self.clock.time = "2026-12-25T08:04:00Z"
         retry = len(self.github.requests)
-        self.assertEqual(len(self.watcher("implementer").poll()), 1)
+        self.assertEqual(len(headlines(self.watcher("implementer"))), 1)
         # The retry still asks from the position before the failure, or GitHub would leave out what
         # changed in between.
-        self.assertEqual(self.since_of(self.github.requests[retry]), "2026-12-25T08:00:00Z")
+        self.assertEqual(self.since_of(self.updated_request(retry)), "2026-12-25T08:00:00Z")
+
+    def test_an_event_without_steps_does_not_consume_the_position(self):
+        watcher = self.started("implementer")
+        previous = self.state.read_bytes()
+        self.github.updated = [issue(7, ["status:ready"])]
+        with mock.patch.object(watcher, "item_events", return_value=[events.Notice("new event", "new-action")]):
+            with self.assertRaisesRegex(ValueError, "missing event action 'new-action'"):
+                watcher.poll()
+        self.assertEqual(self.state.read_bytes(), previous)
+        self.assertIn("labeled status:ready", headlines(watcher)[0])
 
 
 class CommandTest(Events):
@@ -374,7 +430,8 @@ class CommandTest(Events):
             self.github.updated = [issue(9, ["status:changes"], pull=True)]
         status, out, _ = self.run_wait("implementer", [lambda: None, later])
         self.assertEqual(status, 0)
-        self.assertEqual(out, f"#9 pull request labeled status:changes: Task https://github.com/{REPO}/issues/9\n")
+        self.assertEqual(out.splitlines()[0], f"#9 pull request labeled status:changes: Task https://github.com/{REPO}/issues/9")
+        self.assertIn("`gh pr view N --comments`", out)
 
     def polls(self):
         return sum(request.startswith(f"repos/{REPO}/issues?state=all") for request in self.github.requests)
@@ -384,7 +441,9 @@ class CommandTest(Events):
         self.started("implementer")
         before = self.polls()
         status, out, _ = self.run_wait("implementer", [lambda: None] * 3, timeout=120)
-        self.assertEqual((status, out, self.polls() - before), (events.TIMED_OUT, "", 3))
+        self.assertEqual((status, self.polls() - before), (events.TIMED_OUT, 3))
+        self.assertIn("没有新的事件", out)
+        self.assertIn("implementer wait", out)
 
     def test_wait_stops_after_repeated_failures(self):
         self.started("implementer")
@@ -434,12 +493,187 @@ class CommandTest(Events):
                                    issue(15, ["status:blocked"], pull=True, body="Role: lead\n\nWhy")]
         out = StringIO()
         events.pending(events.ROLES["implementer"], REPO, self.github, out)
-        self.assertEqual([line.split(":")[0] for line in out.getvalue().splitlines()],
+        self.assertEqual([line.split(":")[0] for line in out.getvalue().splitlines() if line.startswith("#")],
                          ["#9 pull request status", "#7 issue status", "#8 issue status", "#12 issue status"])
+        for step in ("--add-label status:review", "--add-label status:in-progress", "接着实现", "处理人"):
+            self.assertIn(step, out.getvalue())
         out = StringIO()
         events.pending(events.ROLES["lead"], REPO, self.github, out)
-        self.assertEqual([line.split(" ")[0] for line in out.getvalue().splitlines()], ["#10", "#11", "#12", "#15"])
+        self.assertEqual([line.split()[0] for line in out.getvalue().splitlines() if line.startswith("#")],
+                         ["#10", "#11", "#12", "#15"])
+        for step in ("派新的审核者", "gh run watch RUN_ID --exit-status", "读评论中的阻塞原因"):
+            self.assertIn(step, out.getvalue())
         self.assertFalse(self.state.exists())
+
+
+class ActionTest(Events):
+    def test_lifecycle_and_comment_steps_for_each_role(self):
+        for role in ("implementer", "lead"):
+            with self.subTest(role=role):
+                watcher = self.started(role, [issue(7), issue(9, pull=True), issue(10, pull=True)])
+                closed = "2026-12-25T08:00:50Z"
+                self.github.updated = [issue(7, state="closed", closed_at=closed),
+                                       issue(9, state="closed", closed_at=closed, pull=True, merged_at=closed),
+                                       issue(10, state="closed", closed_at=closed, pull=True),
+                                       issue(12, pull=True, created_at=closed)]
+                self.github.comments = [comment(25, 7, "共同账号的评论")]
+                output = watch_once(watcher)
+                blocks = event_blocks(output)
+                self.assertIn("清理", blocks["#7 issue closed"])
+                for subject in ("#9 pull request merged", "#10 pull request closed"):
+                    self.assertIn("工作树", blocks[subject])
+                    self.assertIn("本地分支", blocks[subject])
+                self.assertIn("回复", blocks["#7 comment"])
+                if role == "lead":
+                    self.assertIn("等 PR 带上 `status:review`", blocks["#12 pull request opened"])
+                    self.assertIn("不需要处理", blocks["#12 pull request opened"])
+                else:
+                    self.assertNotIn("#12 pull request opened", blocks)
+                self.assertIn(f"{role} watch", output)
+
+    def test_missing_steps_fail_before_the_cursor_is_created(self):
+        root = self.state.parent
+        doc = root / "docs/collaboration/implementer.md"
+        doc.parent.mkdir(parents=True)
+        role = events.ROLES["implementer"]
+        original = events.ROOT / "docs/collaboration/implementer.md"
+        doc.write_text(original.read_text(encoding="utf-8").replace("<!-- event: changes -->", "<!-- event: typo -->"),
+                       encoding="utf-8")
+        original_reader = events.read_actions
+        with mock.patch.object(events, "read_actions", side_effect=lambda role: original_reader(role, root)):
+            with self.assertRaisesRegex(ValueError, "missing event actions.*changes"):
+                self.watcher(role.name)
+        self.assertFalse(self.state.exists())
+
+    def test_lead_follows_only_trusted_review_summaries_as_verdicts(self):
+        watcher = self.started("lead", [issue(9, pull=True)])
+        self.github.updated = [issue(9, pull=True)]
+        submissions = (
+            (1, "角色：审核\n结论：需修改", ACCOUNT),
+            (2, "角色：审核\n结论：通过", ACCOUNT),
+            (3, "\n角色：审核\n结论：需修改", ACCOUNT),
+            (4, "角色：审核\n等待补充证据", ACCOUNT),
+            (5, "角色：审核\n结论：通过", "outside"),
+            (6, "", ACCOUNT),
+        )
+        self.github.reviews["9"] = [{"id": number, "body": body, "user": {"login": login},
+                                      "submitted_at": "2026-12-25T08:00:50Z", "html_url": f"u{number}"}
+                                     for number, body, login in submissions]
+        notices = watcher.poll()
+        self.assertEqual([notice.action for notice in notices],
+                         ["review-changes", "review-passed", "comment", "comment", "external-comment", "comment"])
+        out = StringIO()
+        events.write_notices(out, notices, watcher.actions, "watch-next")
+        blocks = event_blocks(out.getvalue(), keep_url=True)
+        self.assertIn("立即把 PR 改为 `status:changes`", next(block for key, block in blocks.items() if key.endswith("u1")))
+        self.assertIn("gh pr ready N", next(block for key, block in blocks.items() if key.endswith("u2")))
+        self.assertIn("仅供参考", next(block for key, block in blocks.items() if key.endswith("u5")))
+
+    def test_external_pr_cannot_claim_an_implementers_signature(self):
+        watcher = self.started("implementer")
+        pr = issue(11, ["status:changes"], pull=True, body="Role: implementer\nCloses #7", login="outside")
+        self.github.updated = [pr]
+        self.github.open_issues = [pr]
+        self.assertNotIn("#11", watch_once(watcher))
+        out = StringIO()
+        events.pending(events.ROLES["implementer"], REPO, self.github, out)
+        self.assertNotIn("#11", out.getvalue())
+        self.assertIn("没有新的事件", out.getvalue())
+
+    def test_wait_prints_claim_and_review_follow_up_steps(self):
+        watcher = self.started("implementer", [issue(7), issue(9, ["status:review"], pull=True)])
+        self.github.updated = [issue(7, ["status:ready"]), issue(9, ["status:changes"], pull=True)]
+        out = StringIO()
+        self.assertEqual(events.wait(watcher, 60, out=out), 0)
+        claim, changes = out.getvalue().split("#9 pull request labeled status:changes")
+        self.assertIn("status:in-progress", claim)
+        self.assertIn("revert(", claim)
+        self.assertIn("status:review", changes)
+        self.assertIn("implementer wait", changes)
+
+    def test_watch_writes_a_complete_event_once(self):
+        watcher = self.started("lead", [issue(9, pull=True)])
+        self.github.updated = [issue(9, ["status:review"], pull=True)]
+        out = mock.Mock(wraps=StringIO())
+        events.watch(watcher, 60, out=out, polls=1)
+        self.assertEqual(out.write.call_count, 1)
+        self.assertIn("gh pr ready N --undo", out.write.call_args.args[0])
+        self.assertIn("派", out.write.call_args.args[0])
+
+    def test_only_the_lead_sees_an_external_accounts_comment(self):
+        self.github.comments = [comment(1, 7, "角色：主管\n\n外部评论。", login="outside")]
+        for role in ("implementer", "lead"):
+            with self.subTest(role=role):
+                watcher = self.started(role, [issue(7)])
+                out = StringIO()
+                events.watch(watcher, 60, out=out, polls=1)
+                if role == "implementer":
+                    self.assertNotIn("#7 comment", out.getvalue())
+                else:
+                    self.assertIn("outside", out.getvalue())
+                    self.assertIn("仅供参考", out.getvalue())
+
+    def test_pending_lists_only_comments_after_the_implementers_last_activity(self):
+        self.github.open_issues = [issue(7, ["status:in-progress"]), issue(9, ["status:review"], pull=True)]
+        self.github.item_comments["7"] = [
+            comment(1, 7, "角色：主管\n旧问题", created_at="2026-12-25T08:00:00Z"),
+            comment(2, 7, "角色：实现\n已领取", created_at="2026-12-25T08:01:00Z"),
+            comment(3, 7, "角色：主管\n新问题", created_at="2026-12-25T08:02:00Z"),
+        ]
+        self.github.item_comments["9"] = [
+            comment(4, 9, "角色：主管\n旧意见", created_at="2026-12-25T08:03:00Z"),
+            comment(5, 9, "角色：主管\n新意见", created_at="2026-12-25T08:05:00Z"),
+        ]
+        self.github.commits["9"] = [{"commit": {"committer": {"date": "2026-12-25T08:04:00Z"}},
+                                     "committer": {"login": ACCOUNT}}]
+        out = StringIO()
+        events.pending(events.ROLES["implementer"], REPO, self.github, out)
+        self.assertIn("新问题", out.getvalue())
+        self.assertIn("新意见", out.getvalue())
+        self.assertNotIn("旧问题", out.getvalue())
+        self.assertNotIn("旧意见", out.getvalue())
+        self.assertFalse(self.state.exists())
+
+    def test_pending_uses_an_inline_reply_as_the_cutoff_and_checks_authors(self):
+        self.github.open_issues = [issue(9, ["status:review"], pull=True)]
+        self.github.item_comments["9"] = [
+            comment(1, 9, "角色：主管\n已经回复", created_at="2026-12-25T08:03:00Z"),
+            comment(2, 9, "角色：主管\n外部账号", login="outside", created_at="2026-12-25T08:06:00Z"),
+        ]
+        self.github.item_review_comments["9"] = [
+            comment(3, 9, "角色：实现\n已处理", "pull_request_url", created_at="2026-12-25T08:04:00Z"),
+            comment(4, 9, "还有一处", "pull_request_url", review=5, created_at="2026-12-25T08:06:00Z"),
+        ]
+        self.github.reviews["9"] = [{"id": 5, "body": "角色：审核\n结论：需修改", "user": {"login": ACCOUNT},
+                                     "submitted_at": "2026-12-25T08:06:00Z", "html_url": "r5"}]
+        self.github.commits["9"] = [{"commit": {"committer": {"date": "2026-12-25T08:08:00Z"}},
+                                     "committer": {"login": "outside"}}]
+        out = StringIO()
+        events.pending(events.ROLES["implementer"], REPO, self.github, out)
+        self.assertNotIn("已经回复", out.getvalue())
+        self.assertNotIn("外部账号", out.getvalue())
+        self.assertIn("review comment [角色：审核] 还有一处", out.getvalue())
+        self.assertIn("review [角色：审核] 结论：需修改", out.getvalue())
+        self.assertIn("先打开链接读完整内容", out.getvalue())
+
+        self.github.item_review_comments["9"].append(
+            comment(6, 9, "角色：实现\n已再次回复", "pull_request_url", created_at="2026-12-25T08:07:00Z"))
+        out = StringIO()
+        events.pending(events.ROLES["implementer"], REPO, self.github, out)
+        self.assertNotIn("先打开链接读完整内容", out.getvalue())
+        self.assertIn("没有新的事件", out.getvalue())
+
+
+def event_blocks(output, keep_url=False):
+    blocks = {}
+    key = None
+    for line in output.splitlines():
+        if line.startswith("#"):
+            key = line if keep_url else line.split(":", 1)[0].split(" [", 1)[0]
+            blocks[key] = ""
+        elif key:
+            blocks[key] += line + "\n"
+    return blocks
 
 
 if __name__ == "__main__":

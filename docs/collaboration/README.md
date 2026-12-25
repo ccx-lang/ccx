@@ -11,6 +11,7 @@
 ## 共同约定
 
 - 所有角色共用同一个 GitHub 账号。Issue 正文、评论和审核意见的第一行写 `角色：主管`、`角色：实现` 或 `角色：审核`。PR 正文用英文，第一行写 `Role: implementer` 或 `Role: lead`。维护者的评论不需要标注。
+- 事件工具只认可作者与当前 `gh` 登录账号相同的评论、审核及 PR 正文中的首行签名。共用账号的未签名评论按维护者评论处理。其他账号的评论和审核只报告给主管，标明作者账号，仅供参考。
 - Issue、评论和审核意见用中文。Issue 标题、提交说明和 PR 正文按 AGENTS.md 用英文。
 - 任务状态用下表的标签表示。一个 Issue 或 PR 同时只带一个 `status:` 标签，换标签时去掉旧的。PR 只在带 `status:approved` 时是可评审状态，其余时候都是草稿：把 `status:approved` 换成其他标签之前，先用 `gh pr ready N --undo` 转回草稿。否则审核期间每次推送都会运行完整 CI，重新放行时也不会触发新的运行。
 
@@ -54,12 +55,14 @@ python3 tools/collaboration_events.py ROLE watch     # 持续打印事件，直�
 
 | 角色 | 报告的事件 | `pending` 列出 |
 | --- | --- | --- |
-| 实现者 | 加上 `status:ready`、`status:changes`、`status:approved` 或 `status:blocked`；PR 合并或关闭；Issue 关闭；不带 `角色：实现` 或 `Role: implementer` 签名的评论和审核。PR 只限实现者自己开的，即正文第一行为 `Role: implementer` 的 PR | 自己的 PR 中带 `status:changes` 的；带 `status:ready` 或 `status:in-progress` 的 Issue；带 `status:blocked` 的 Issue 和自己的 PR |
-| 主管 | 加上 `status:in-progress`、`status:review` 或 `status:blocked`；其他角色新开的 PR；PR 合并或关闭；Issue 关闭；不带 `角色：主管` 或 `Role: lead` 签名的评论和审核 | 带 `status:review` 或 `status:approved` 的 PR；带 `status:blocked` 的 Issue 和 PR |
+| 实现者 | 加上 `status:ready`、`status:changes`、`status:approved` 或 `status:blocked`；PR 合并或关闭；Issue 关闭；共用账号下其他角色及维护者的评论和审核。PR 只限带有效实现者签名的 PR | 自己的 PR 中带 `status:changes` 的；带 `status:ready` 或 `status:in-progress` 的 Issue；带 `status:blocked` 的 Issue 和自己的 PR；自己负责事项上的新评论 |
+| 主管 | 加上 `status:in-progress`、`status:review` 或 `status:blocked`；其他角色新开的 PR；PR 合并或关闭；Issue 关闭；其他角色、维护者及外部账号的评论和审核 | 带 `status:review` 或 `status:approved` 的 PR；带 `status:blocked` 的 Issue 和 PR |
 
 - 每个角色只听通常由其他角色设置的标签，所以实现者领取和提交审核、主管排期和放行都不会报回给自己。主管在自己的 PR 上设置 `status:review` 或 `status:blocked` 时仍会收到。`status:blocked` 两个角色都会设置，所以双方都会收到。
 - 标签按相邻两次轮询的差别判断：去掉标签不算事件，一个轮询间隔内加上又去掉的标签也不会报告。
-- 评论按第一行的签名判断角色。审核的行内意见本身不带签名，按所属审核总结的签名判断；评论自己带签名时以评论为准，例如实现者在线程中的回复。
+- 每条事件或待处理事项的首行后是从本角色规则文档读取的完整步骤。`watch` 把一条事件及其步骤一次写出。输出结尾说明如何继续等待；`pending` 无事项、`wait` 到期限仍无事件，或者 `watch` 的首次查询暂无事件时也会说明。
+- 审核的行内意见可采用同一账号下所属审核总结的签名；有效的评论首行签名优先。审核结论只采用有效 `角色：审核` 总结中第二行的 `结论：通过` 或 `结论：需修改`。没有总结或结论的审核按普通评论处理。
+- `implementer pending` 还检查正在实现的 Issue、已回复过的受阻 Issue 及自己开放的 PR。每个事项按该事项的时间线查找最后一次实现者回复；PR 同时核对实现者最新提交。只列出之后的其他角色和维护者的新评论。这个查询不读取位置文件。实现者启动门禁前、开 PR 前和设置 `status:review` 前都运行它。
 - 工具把每个角色读到的位置记在 Git 公共目录下的 `ccx-collaboration/ROLE.json`，同一仓库的各工作树共用，下次运行时报告期间发生的事件。第一次运行只记录位置，已有的状态和此前发生的事件都不报告。`wait` 报出的事件如果没处理完会话就中断了，下次不会再报。所以会话开始时先运行 `pending`。
 - `wait` 收到事件后以状态 0 退出。加 `--timeout SECONDS` 时，到时限仍没有事件就以状态 3 退出，再运行一次即可；运行命令的时长有限制时使用。连续 5 次查询 GitHub 失败时以状态 2 退出。`watch` 遇到连续 5 次失败时打印一行说明，然后继续重试。
 - 默认每 60 秒查询一次，可用 `--interval` 调整。同一角色同时运行两个进程时，用 `--state FILE` 给每个进程指定不同的位置文件，否则它们会互相分走事件。`--repo OWNER/NAME` 指定仓库，默认取当前检出的仓库。
