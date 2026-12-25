@@ -117,7 +117,9 @@ int main(void) {
 qemu-riscv64 build/hello
 ```
 
-扩展名为 `.ccx` 的输入按模块编译，其他文件名可加 `--input=module`。`--target=ID` 或 `--target-file=FILE` 选择目标，默认目标为 `riscv64-linux-lp64`。支持 `--emit=ir|obj|exe|bin`、`-O1` 以及对应目标的裸机和 WebAssembly 选项。`--coverage-map=FILE` 用于生成带覆盖率插桩的宿主可执行文件。该模块是程序入口，未被 `main`、其他定义或 `--wasm-export` 引用的私有定义同样报错。WebAssembly 没有程序入口，与清单构建相同，`main` 是保留模块限定名的普通私有函数，和其他私有函数一样须被其他定义或 `--wasm-export` 引用。例如只导出调用 `main` 的函数即可；宿主需要直接调用 `main` 时，用限定名导出它，例如 `--wasm-export=run=example.hello::main`。生成 Wasm 对象或 IR 时也可给出 `--wasm-export`，它只把点名的私有函数标记为引用根，链接时仍须指定导出项。导入其他源码模块时报错，程序由多个模块组成时改用清单和 `ccx build`。
+省略 `--input=module|ir|obj` 时，`ccx` 按第一个输入的扩展名推断格式。`.ccx` 按模块编译，`.o` 和 `.obj` 按对象文件处理，`.c` 报错，其他文件名按文本 IR 读取。支持 `--emit=ir|obj|exe|bin`，省略时默认生成对象文件。编译模块时可用 `--target=ID` 或 `--target-file=FILE` 选择目标，两个选项都省略时使用 `riscv64-linux-lp64`。文本 IR 使用其中声明的目标，链接对象时须指定 `--emit=exe` 和目标选项。
+
+支持 `-O1` 以及对应目标的裸机和 WebAssembly 选项。`--coverage-map=FILE` 用于生成带覆盖率插桩的宿主可执行文件。该模块是程序入口，未被 `main`、其他定义或 `--wasm-export` 引用的私有定义同样报错。WebAssembly 没有程序入口，与清单构建相同，`main` 是保留模块限定名的普通私有函数，和其他私有函数一样须被其他定义或 `--wasm-export` 引用。例如只导出调用 `main` 的函数即可；宿主需要直接调用 `main` 时，用限定名导出它，例如 `--wasm-export=run=example.hello::main`。生成 Wasm 对象或 IR 时也可给出 `--wasm-export`，它只把点名的私有函数标记为引用根，链接时仍须指定导出项。导入其他源码模块时报错，程序由多个模块组成时改用清单和 `ccx build`。
 
 ## 源文件与词法
 

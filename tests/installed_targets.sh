@@ -58,6 +58,17 @@ command_usage()
 } > expected-help
 cmp expected-help actual-help
 
+sed -n '1p' actual-help > compile-help
+for text in '[--input=module|ir|obj]' '[--emit=ir|obj|exe|bin]' \
+    "If --input is omitted, infer the format from the first input's filename extension." \
+    'Output defaults to --emit=obj.' \
+    'Module compilation defaults to --target=riscv64-linux-lp64.'; do
+    if ! grep -Fq -- "$text" compile-help; then
+        printf 'ccx compile usage is missing %s\n' "$text" >&2
+        exit 1
+    fi
+done
+
 printf 'module example;\nint main(void) { return 0; }\n' > example.ccx
 for target in "$targets"/*.target; do
     id=${target##*/}
