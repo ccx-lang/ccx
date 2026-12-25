@@ -29,7 +29,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
-      report-only: ${{ steps.changes.outputs.report-only }}
+      draft: ${{ steps.changes.outputs.draft }}
+      markdown-only: ${{ steps.changes.outputs.markdown-only }}
     permissions:
       contents: read
       # The release tool looks up a merged PR whose number its merge title lacks.
@@ -49,21 +50,18 @@ jobs:
           PULL: ${{ github.event.pull_request.number }}
           REPO: ${{ github.repository }}
         run: |
-          report_only=false
           # Ask GitHub for the current state: a rerun of a run that began on a draft must not skip
-          # the full CI once the pull request is ready. A failed query runs the full CI.
+          # the full CI once the pull request is ready. A failed query counts as ready.
           draft=$(gh api "repos/$REPO/pulls/$PULL" --jq .draft 2>/dev/null) || draft=false
-          if [ "$draft" = true ]; then
-            report_only=true
-          else
-            # A PR changing the classifier must still be judged by the base revision.
-            classifier="$RUNNER_TEMP/markdown-only.sh"
-            if git show "$BASE:.github/scripts/markdown-only.sh" > "$classifier" 2>/dev/null &&
-               sh "$classifier" "$BASE" HEAD; then
-              report_only=true
-            fi
+          echo "draft=$draft" >> "$GITHUB_OUTPUT"
+          markdown_only=false
+          # A PR changing the classifier must still be judged by the base revision.
+          classifier="$RUNNER_TEMP/markdown-only.sh"
+          if git show "$BASE:.github/scripts/markdown-only.sh" > "$classifier" 2>/dev/null &&
+             sh "$classifier" "$BASE" HEAD; then
+            markdown_only=true
           fi
-          echo "report-only=$report_only" >> "$GITHUB_OUTPUT"
+          echo "markdown-only=$markdown_only" >> "$GITHUB_OUTPUT"
       - name: Check change fragments
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
@@ -99,13 +97,13 @@ jobs:
           fi
           python3 "$tools/performance_records.py" check-range --base "$BASE" --head "$HEAD" --branch "$HEAD_BRANCH"
       - name: Check documentation links
-        if: ${{ !cancelled() && steps.changes.outputs.report-only == 'true' }}
+        if: ${{ !cancelled() && (steps.changes.outputs.draft == 'true' || steps.changes.outputs.markdown-only == 'true') }}
         run: python3 tools/doc_links.py
 
   linux:
     name: Linux quality
     needs: change-record
-    if: ${{ !cancelled() && needs.change-record.outputs.report-only != 'true' }}
+    if: ${{ !cancelled() && needs.change-record.outputs.draft != 'true' && needs.change-record.outputs.markdown-only != 'true' }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     steps:
@@ -200,11 +198,13 @@ jobs:
   bootstrap:
     name: Bootstrap
     needs: change-record
-    if: ${{ !cancelled() }}
+    # Skipping the call on a draft leaves its required checks unreported, so GitHub refuses to merge
+    # until the run that starts when the pull request is marked ready reports them.
+    if: ${{ !cancelled() && needs.change-record.outputs.draft != 'true' }}
     uses: ./.github/workflows/bootstrap.yml
     with:
       ref: ${{ github.sha }}
-      report-only: ${{ needs.change-record.outputs.report-only == 'true' }}
+      markdown-only: ${{ needs.change-record.outputs.markdown-only == 'true' }}
       release-artifacts: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
       macos: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
 

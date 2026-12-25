@@ -41,8 +41,12 @@ PR 带上 `status:review` 后，派一个新的子 Agent 担任审核者。与 `
 审核结论为通过后：
 
 1. PR 落后于 `main` 时，先按[与 main 同步](README.md#与-main-同步)处理。草稿上同步不运行完整 CI。
-2. 标签改为 `status:approved`，用 `gh pr ready N` 把 PR 标为可评审，由此运行完整 CI。在审核通过到 CI 结束之间，标签不再停在 `status:review`，免得被当成还在审核。新运行的各项检查要等前置任务结束才出现，在此之前同一提交上仍是草稿期间只上报的结果，跳过算作通过，`gh pr checks` 也会报告通过。所以要等这次运行本身：标为可评审前用 `date -u +%FT%TZ` 记下时间，之后用 `gh run list --workflow ci.yml --commit HEAD_SHA --event pull_request --json databaseId,createdAt` 找到创建时间晚于该时间的运行，还没出现就稍后再查。`HEAD_SHA` 须为完整的提交哈希，可用 `gh pr view N --json headRefOid -q .headRefOid` 取得。再用 `gh run watch RUN_ID --exit-status` 等它结束。PR 改动 Mach-O、Darwin 运行时、`bootstrap-macos.ccx` 或 macOS 任务时，同时用 `gh workflow run ci.yml --ref BRANCH` 手动运行完整 CI，用 `gh run list --workflow ci.yml --branch BRANCH --event workflow_dispatch` 找到这次运行，同样等它成功。
-3. 这两次运行中任一失败时，用 `gh pr ready N --undo` 转回草稿，在 PR 中写明失败的任务，标签改为 `status:changes`。失败确属偶发时，例如挂在已有 Issue 记录的不稳定测试上，或遇到 runner、网络等故障，可以用 `gh run rerun RUN_ID --failed` 重跑失败的任务，不转回草稿。
+2. 标签改为 `status:approved`，用 `gh pr ready N` 把 PR 标为可评审，由此运行完整 CI，再等它成功：
+   - 在审核通过到 CI 结束之间，标签不再停在 `status:review`，免得被当成还在审核。
+   - 草稿期间没有上报自举的必需检查，完整 CI 上报它们之前 GitHub 不允许合并。`gh pr checks` 只看已经出现的检查，会提前报告通过，所以要等这次运行本身。
+   - 标为可评审前后各运行一次 `gh run list --workflow ci.yml --commit HEAD_SHA --event pull_request`，新出现的就是这次运行，还没出现就稍后再查，再用 `gh run watch RUN_ID --exit-status` 等它结束。`HEAD_SHA` 须为完整的提交哈希，可用 `gh pr view N --json headRefOid -q .headRefOid` 取得。
+   - PR 改动 Mach-O、Darwin 运行时、`bootstrap-macos.ccx` 或 macOS 任务时，同时用 `gh workflow run ci.yml --ref BRANCH` 手动运行完整 CI，用 `gh run list --workflow ci.yml --branch BRANCH --event workflow_dispatch` 找到这次运行，同样等它成功。
+3. 第 2 步的运行失败时，用 `gh pr ready N --undo` 转回草稿，在 PR 中写明失败的任务，标签改为 `status:changes`。失败确属偶发时，例如挂在已有 Issue 记录的不稳定测试上，或遇到 runner、网络等故障，可以用 `gh run rerun RUN_ID --failed` 重跑失败的任务，不转回草稿。
 4. 运行成功后读审核总结，核对 AGENTS.md 列出的合并条件。
 
 - 条件不全满足时，在 PR 中说明缺少哪一项，标签改为 `status:changes` 或 `status:blocked`。
