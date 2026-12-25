@@ -106,7 +106,7 @@ Shell 回归入口及共用的 `runner.sh` 位于 `tests/` 根目录。回归输
 | 类别 | 依赖 | 检查 | CI 中的位置 | 本地门禁 |
 | --- | --- | --- | --- | --- |
 | 测试质量 | 源码与测试 | `src/` 与 `runtime/` 的源码行数上限、LLVM 行与分支覆盖率（排除测试源码及其 C 视图）、libFuzzer 与 ASan/UBSan、Clang 结构体布局对拍、预定义源码变异、自举与门禁工具的单元测试 | Linux quality | 运行 |
-| 文档链接 | 文档与源码 | Markdown 文档的相对链接与标题锚点，拒绝行号链接 | Linux quality | `make check` 和门禁运行。只改 Markdown 的提交由提交钩子检查暂存内容的链接 |
+| 文档链接 | 文档与源码 | Markdown 文档的相对链接与标题锚点，拒绝行号链接 | 纯 Markdown PR 在 Change record 运行，其余在 Linux quality 运行 | `make check` 和门禁运行。只改 Markdown 的提交由提交钩子检查暂存内容的链接 |
 | 变更记录 | 源码与 PR 基线 | 变更片段的格式、保留已有片段及分支新增要求。汇总工具的测试使用临时 Git 仓库 | Change record 校验 PR，Linux quality 运行汇总、打包和安装工具测试 | 校验片段格式并运行工具测试。只改 Markdown 的提交由提交钩子校验暂存的片段 |
 | 性能记录 | 源码与 PR 基线 | 改动代码的提交是否带有相符的性能记录、结论是否符合分支和提交类型、记录只增不改，以及代码与门禁改动分开 | Change record 校验 PR 的每个提交 | 提交钩子检查暂存的改动，推送钩子检查推送的分支。性能门禁本身在本机运行，不在 CI 中运行 |
 | 编译器回归 | 被测编译器二进制 | `make check` 的回归脚本，以及 RV64 `virt` 和 Wasm 回归。脚本为全部目标生成产物，核对黄金字节、诊断和运行结果，并在仓库外验证已安装编译器的目标查找 | 每种宿主版各一次：Linux quality 用 Linux 宿主版，macOS check 用 macOS 宿主版。每个 macOS 自举任务用各自的 Stage 3 运行 `make check` 中除 `build/unit` 外的脚本，x86-64 的 Stage 3 经 Rosetta 运行 | 本机宿主版 |
@@ -116,6 +116,8 @@ Shell 回归入口及共用的 `runner.sh` 位于 `tests/` 根目录。回归输
 | 输出一致 | 宿主版与自举产物 | 同一 runner 上的宿主版与 Stage 3 为固定语料生成的产物和诊断逐字节一致，语料覆盖全部目标。各任务语料摘要相同 | 每个 Bootstrap 任务，以及汇总任务 | 不运行 |
 
 表中的 macOS check、macOS 的自举和原生单测任务以及发布演练只在每周运行和手动运行中执行，PR 的 Compare outputs 只汇总三个 Linux 自举任务的语料。
+
+PR 只改 Markdown 时，Change record 校验文档链接、变更片段、分支提交和性能记录。判断以 PR 基线提交和 CI 实际检出的被测提交为准，按原路径和新路径分别计入改名，删除也按原路径计入。基线缺少判断脚本或无法比较时，运行完整 CI。纯 Markdown 路径保留必需检查名称。Linux 自举矩阵逐项上报成功，Linux quality、Windows 执行和 Compare outputs 上报跳过。合并队列、每周运行、手动运行和包含其他文件改动的 PR 沿用完整检查。
 
 每个编译器二进制都为全部目标交叉生成产物。编译器回归核对这些产物是否正确，输出一致检查证明各平台生成的字节相同。因此产物正确性只需核对一处，执行交给对应的目标平台。自举任务中只用于生成种子和语料基准的宿主版，由输出一致检查覆盖。
 
@@ -145,7 +147,7 @@ x86-64 macOS 的自举、回归和原生单测都在 Apple 芯片上经 Rosetta 
 
 | 检查 | 工作流 | Runner | 平台与执行方式 | 内容 | 超时 | 上传产物 |
 | --- | --- | --- | --- | --- | --- | --- |
-| Change record | CI | `ubuntu-24.04` | 无 | 校验变更片段，普通 PR 保留旧片段并新增片段。PR 中改动代码的提交须带有相符的性能记录。发布分支名须为 `release/vX.Y.Z` 或 `release/vX.Y.Z-rc.N`，还核对同名 tag 是否已存在、源码版本和基线变更，合并标题缺少 PR 编号时经 GitHub API 查询。合并队列检查格式。`main` 要求同名检查通过并禁用 Rebase 合并 | 5 分钟 | 无 |
+| Change record | CI | `ubuntu-24.04` | 无 | 校验变更片段，普通 PR 保留旧片段并新增片段。所有 PR 均校验分支提交，拒绝合并提交和 `size-opt/` 分支，改动代码的提交须带有相符的性能记录。纯 Markdown PR 同时校验文档链接。发布分支名须为 `release/vX.Y.Z` 或 `release/vX.Y.Z-rc.N`，还核对同名 tag 是否已存在、源码版本和基线变更，合并标题缺少 PR 编号时经 GitHub API 查询。合并队列检查格式。`main` 要求同名检查通过并禁用 Rebase 合并 | 5 分钟 | 无 |
 | Linux quality | CI | `ubuntu-24.04-arm` | AArch64 原生运行，RV64 和 x86-64 经 QEMU 用户态运行。要求 `riscv64 aarch64 x86_64 clang` 运行器 | 完整 `make quality`：CCX 单元测试、自举工具单元测试、原生单测与 IR 变异、RV64 Linux 执行回归、RV64 `virt` 的 QEMU 系统回归、Wasm 验证与执行、IR 指令回归、九个整数基准的校验值、线程计时和机器码回归、Clang 结构体布局对拍、LLVM 行与分支覆盖率、libFuzzer 与 ASan/UBSan 的 20,000 次输入、预定义源码变异。随后用 Clang 20 构建宿主版，交叉生成 Windows 回归程序 | 30 分钟 | `linux-quality`：门禁日志、覆盖率报告。`windows-x64-programs`：PE 程序及 PDB |
 | macOS check | CI，每周和手动运行 | `macos-15`，Xcode 26.1 | ARM64 原生运行，x86-64 经 Rosetta 运行。要求 `macos-arm64 macos-x86_64 clang` 运行器 | 先运行 macOS 安装器文件锁与中断恢复测试，再运行宿主版 `make check`：`build/unit`、`check.sh`、两个 Mach-O 目标的 `macho.sh`、`elf_interop.sh`、`coff.sh`、`pe.sh`、`optimize.sh`，`installed_targets.sh`，以及设 `CCX_NATIVE_SCOPE=full` 的完整 `native_test.sh` | 30 分钟 | `macos-check`：检查日志、变异日志 |
 | Windows x64 PE execution | CI，在 Linux quality 之后运行 | `windows-2025` | x64 原生运行 | 运行 Linux quality 生成的 `imports`、`modules`、`mixed`、`dllimport`、`boolean`、`nullptr`、`empty_initializers`、`static_assertions`、`managed-heap` 和 `call-registers`，退出状态须为 42。`call-registers` 覆盖跨调用寄存器与 Windows 展开。`pdb-symbols` 用 DbgHelp 分别在普通查找和仅公共符号模式下，按名称和实际加载地址查找 CCX 与 C 函数，退出状态须为 42。`unreachable` 须以 `STATUS_ILLEGAL_INSTRUCTION` 终止 | 10 分钟 | 无 |
@@ -160,6 +162,6 @@ x86-64 macOS 的自举、回归和原生单测都在 Apple 芯片上经 Rosetta 
 | Release rehearsal / Pack Stage 3 | CI 的每周和手动运行，在 Bootstrap 后运行。真实发布和手动演练复用 | `ubuntu-24.04` | 无 | 用自举日志核对五个 Stage 3 摘要，打包并生成 SHA256SUMS | 10 分钟 | `release-packages-SHA` |
 | Release rehearsal / Test archive | CI 的每周和手动运行，在打包后运行。真实发布和手动演练复用 | Linux x86-64、AArch64、经 QEMU 的 RV64、macOS ARM64 与 x86-64 | 对应目标执行，macOS x86-64 在 `macos-15` 上经 Rosetta 执行 | 从仓库外检查最终归档、运行版本命令并编译执行示例。正式版及预发布版在 Linux x86-64、AArch64 和 macOS ARM64 runner 上另用本地归档验证安装脚本。安装脚本在 Rosetta 下选择 ARM64 包，因此 x86-64 macOS 包不经安装脚本验证 | 10 分钟 | 无 |
 
-CI 的每周运行和手动运行以及发布工作流请求 Bootstrap 另外上传 `stage3-ID-SHA`，内含通过验证的编译器和自举日志。打包阶段等待 Compare outputs 通过，macOS x86-64 包使用 Rosetta 任务的产物。
+PR 和合并队列中的 Linux quality 与 Bootstrap 在 Change record 结束后运行。CI 的每周运行和手动运行以及发布工作流请求 Bootstrap 另外上传 `stage3-ID-SHA`，内含通过验证的编译器和自举日志。打包阶段等待 Compare outputs 通过，macOS x86-64 包使用 Rosetta 任务的产物。
 
 每个 Bootstrap 任务在摘要页记录三代编译器的 SHA-256。提交中还没有 `tools/output_corpus.py` 时，Bootstrap 照常三代自举并运行原生单测，跳过语料比较和汇总。该提交的 `native_test.sh` 不接受 macOS 目标时，Rosetta 自举任务改测 runner 架构的目标，x86-64 原生单测任务不运行测试。Ruleset 要求 PR 中运行的检查：Change record、Linux quality、Windows x64 PE execution、三个 Linux 自举任务和 Compare outputs。Linux riscv64-linux-lp64 native tests 由 Compare outputs 要求通过。macOS check 以及 macOS 的自举和原生单测任务不在 PR 中运行，不是必需检查。固定种子的迁移、过渡种子和独立重建记录不在 CI 中，按 [AGENTS.md](../AGENTS.md#自举流程与迁移验收) 在对应环境执行并记录。

@@ -10,6 +10,10 @@ on:
         description: Commit SHA to rebuild
         required: true
         type: string
+      markdown-only:
+        description: Report the Linux matrix checks without bootstrapping a Markdown-only PR
+        type: boolean
+        default: false
       release-artifacts:
         description: Preserve the verified Stage 3 and its bootstrap log
         type: boolean
@@ -25,7 +29,7 @@ permissions:
 jobs:
   linux:
     name: ${{ matrix.name }}
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ inputs.markdown-only && 'ubuntu-24.04' || matrix.runner }}
     timeout-minutes: ${{ matrix.timeout }}
     strategy:
       fail-fast: false
@@ -76,13 +80,19 @@ jobs:
       TARGET: ${{ matrix.target }}
       OUTPUT: build/bootstrap/${{ matrix.target }}
     steps:
+      # All matrix jobs must be created so their expanded check names are reported.
+      - name: Report Markdown-only changes
+        if: inputs.markdown-only
+        run: echo 'Markdown-only PR. Bootstrap is covered by the tested base.'
       - name: Check out the commit
+        if: ${{ !inputs.markdown-only }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref }}
           fetch-depth: 0
           persist-credentials: false
       - name: Detect the output corpus
+        if: ${{ !inputs.markdown-only }}
         id: commit
         run: |
           # Commits before tools/output_corpus.py bootstrap as before, without comparing outputs.
@@ -93,6 +103,7 @@ jobs:
             echo corpus=false >> "$GITHUB_OUTPUT"
           fi
       - name: Install build and trace tools
+        if: ${{ !inputs.markdown-only }}
         env:
           MACHINE: ${{ matrix.machine }}
         run: |
@@ -103,32 +114,33 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends $packages
       - name: Build the host compiler
+        if: ${{ !inputs.markdown-only }}
         run: make ccx
       - name: Rebuild three generations
-        if: ${{ matrix.bootstrap }}
+        if: ${{ !inputs.markdown-only && matrix.bootstrap }}
         run: |
           mkdir -p build/bootstrap
           ./ccx build bootstrap.ccx --target-file="targets/$TARGET.target" -o build/bootstrap/seed
           python3 tools/bootstrap_linux.py build/bootstrap/seed "$OUTPUT" --target "$TARGET" \
             --compare-with build/bootstrap/seed
       - name: Compare the outputs of the host build and Stage 3
-        if: ${{ matrix.bootstrap && steps.commit.outputs.corpus == 'true' }}
+        if: ${{ !inputs.markdown-only && matrix.bootstrap && steps.commit.outputs.corpus == 'true' }}
         run: python3 tools/output_corpus.py job ./ccx "$OUTPUT/ccx-stage3" "$TARGET" build/corpus
       - name: Upload the output corpus
-        if: ${{ matrix.bootstrap && steps.commit.outputs.corpus == 'true' }}
+        if: ${{ !inputs.markdown-only && matrix.bootstrap && steps.commit.outputs.corpus == 'true' }}
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
           name: corpus-${{ matrix.id }}-${{ inputs.ref }}
           path: build/corpus/upload
           if-no-files-found: error
       - name: Verify installed target lookup
-        if: ${{ matrix.bootstrap }}
+        if: ${{ !inputs.markdown-only && matrix.bootstrap }}
         run: |
           if [ -f tests/installed_targets.sh ]; then
             sh tests/installed_targets.sh "$OUTPUT/ccx-stage3"
           fi
       - name: Run native tests
-        if: ${{ matrix.native-tests != 'none' }}
+        if: ${{ !inputs.markdown-only && matrix.native-tests != 'none' }}
         env:
           CCX_NATIVE_TARGET: ${{ matrix.target }}
           CCX_NATIVE_SCOPE: ${{ matrix.native-scope }}
@@ -141,14 +153,14 @@ jobs:
           fi
           sh tests/native_test.sh "$compiler"
       - name: Record stage digests
-        if: ${{ matrix.bootstrap }}
+        if: ${{ !inputs.markdown-only && matrix.bootstrap }}
         run: |
           {
             printf '### %s\n\n| Stage | SHA-256 |\n| --- | --- |\n' "$TARGET"
             sed -n 's/^stage \([123]\) \([0-9a-f]*\)$/| \1 | `\2` |/p' "$OUTPUT/bootstrap.log"
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Preserve verified Stage 3
-        if: ${{ matrix.bootstrap && inputs.release-artifacts }}
+        if: ${{ !inputs.markdown-only && matrix.bootstrap && inputs.release-artifacts }}
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
           name: stage3-${{ matrix.id }}-${{ inputs.ref }}
@@ -157,7 +169,7 @@ jobs:
             build/bootstrap/${{ matrix.target }}/bootstrap.log
           if-no-files-found: error
       - name: Upload bootstrap logs
-        if: ${{ !cancelled() }}
+        if: ${{ !inputs.markdown-only && !cancelled() }}
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
           name: bootstrap-${{ matrix.id }}-${{ inputs.ref }}
@@ -339,7 +351,7 @@ jobs:
   compare:
     name: Compare outputs
     needs: [linux, macos]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && !inputs.markdown-only }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
