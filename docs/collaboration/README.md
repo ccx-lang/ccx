@@ -38,6 +38,26 @@
 6. 结论为通过时，主管核对合并条件，加 `status:approved`。属于主管合并范围的 PR 由主管合并，其余告知维护者合并。合并后 GitHub 按 `Closes #N` 关闭 Issue。带子任务列表的 Issue 由主管勾选完成的一项并注明 PR 编号，全部完成后由主管关闭。
 7. 实现中发现 Issue 的范围或验收标准不对时，实现者在 Issue 中说明，由主管修改 Issue。实现者不自行扩大或缩小范围。
 
+## 事件工具
+
+各角色用 [tools/collaboration_events.py](../../tools/collaboration_events.py) 得知需要自己处理的事件，不靠维护者转告。`ROLE` 为 `implementer` 或 `lead`。审核者由主管按轮派出，不使用本工具。
+
+```sh
+python3 tools/collaboration_events.py ROLE pending   # 列出现在等待本角色处理的 Issue 和 PR
+python3 tools/collaboration_events.py ROLE wait      # 等到有事件时打印事件并退出
+python3 tools/collaboration_events.py ROLE watch     # 持续打印事件，直到被停止
+```
+
+| 角色 | 报告的事件 | `pending` 列出 |
+| --- | --- | --- |
+| 实现者 | 加上 `status:ready`、`status:changes`、`status:approved` 或 `status:blocked`；PR 合并或关闭；Issue 关闭；不带 `角色：实现` 或 `Role: implementer` 签名的评论和审核 | 带 `status:changes` 的 PR；带 `status:ready` 或 `status:in-progress` 的 Issue；带 `status:blocked` 的 Issue 和 PR |
+| 主管 | 加上 `status:in-progress`、`status:review` 或 `status:blocked`；新开 PR；PR 合并或关闭；Issue 关闭；不带 `角色：主管` 或 `Role: lead` 签名的评论和审核 | 带 `status:review` 或 `status:approved` 的 PR；带 `status:blocked` 的 Issue 和 PR |
+
+- 每个角色只听其他角色设置的标签，自己的操作不会被报回来。`status:blocked` 两个角色都会设置，所以双方都会收到。去掉标签不算事件。
+- 工具把每个角色读到的位置记在 Git 公共目录下的 `ccx-collaboration/ROLE.json`，同一仓库的各工作树共用，下次运行时报告期间发生的事件。第一次运行只记录位置，不报告已有的状态。`wait` 报出的事件如果没处理完会话就中断了，下次不会再报。所以会话开始时先运行 `pending`。
+- `wait` 收到事件后以状态 0 退出。加 `--timeout SECONDS` 时，到时限仍没有事件就以状态 3 退出，再运行一次即可；运行命令的时长有限制时使用。连续 5 次查询 GitHub 失败时以状态 2 退出。`watch` 遇到连续 5 次失败时打印一行说明，然后继续重试。
+- 默认每 60 秒查询一次，可用 `--interval` 调整。
+
 ## 与 main 同步
 
 `main` 要求分支与它同步才能合并。Change record 检查和推送钩子拒绝含合并提交的功能分支。GitHub 的 Update branch 要么产生合并提交，要么在服务器上变基而绕过本地门禁和性能记录，所以不使用。PR 落后于 `main` 而不能合并，或与 `main` 冲突时：
