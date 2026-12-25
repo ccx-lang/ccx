@@ -22,7 +22,7 @@ PR 带上 `status:review` 后，派一个新的子 Agent 担任审核者。提�
 读审核总结，核对 AGENTS.md 列出的合并条件。
 
 - 条件不全满足时，在 PR 中说明缺少哪一项，标签改为 `status:changes` 或 `status:blocked`。
-- PR 落后于 `main` 而不能合并时，按[与 main 同步](README.md#与-main-同步)处理。
+- PR 落后于 `main` 而不能合并时，按[与 main 同步](README.md#与-main-同步)处理。合并一个 PR 会让其他已放行的 PR 落后，所以有多个 PR 待合并时逐个同步、逐个合并。
 - 条件全部满足时加 `status:approved`。属于主管合并范围的 PR 由主管合并，按 AGENTS.md 选择 squash 或 merge commit，合并后用 `git push origin --delete BRANCH` 删除远端功能分支。其余 PR 在评论中告知维护者合并。
 
 ## 协调
