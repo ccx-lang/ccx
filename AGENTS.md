@@ -283,4 +283,4 @@ CI 的自举使用宿主版交叉生成的种子，验证当前源码能够自�
 
 ## 发布
 
-版本号、tag、发布步骤和仓库设置见 [docs/release.md](docs/release.md)。AI 工具可以准备发布 PR：从最新的 `main` 创建 `release/vX.Y.Z` 或 `release/vX.Y.Z-rc.N` 分支，用 `python3 tools/changelog.py release VERSION` 生成改动，正式版本按需在小节开头手写概述，通过门禁后推送并创建草稿 PR。发布 PR 不加变更片段，也不含其他改动。合并发布 PR、创建和推送 tag 由维护者完成，AI 工具不创建或推送 `v*` tag，不修改 Release。正式版本发布后，下一个合入 `main` 的 PR 顺带把版本常量改为下一个 MINOR 加 `-dev`。
+版本号、tag、发布步骤和仓库设置见 [docs/release.md](docs/release.md)。发布 PR 由实现者或维护者准备：从最新的 `main` 创建 `release/vX.Y.Z` 或 `release/vX.Y.Z-rc.N` 分支，用 `python3 tools/changelog.py release VERSION` 生成改动，正式版本按需在小节开头手写概述，通过门禁后推送并创建草稿 PR。发布 PR 不加变更片段，也不含其他改动。合并发布 PR、创建和推送 tag 由维护者完成，AI 工具不创建或推送 `v*` tag，不修改 Release。正式版本发布后，下一个改动代码的 PR 顺带把版本常量改为下一个 MINOR 加 `-dev`。
