@@ -8,6 +8,17 @@
 - 一次只安排一个任务：带 `status:` 标签的 Issue 最多一个，带 `status:blocked` 的也计算在内。它关闭后再安排下一个。
 - 主动发现问题：门禁、CI、工具、文档和代码中的错误、过时内容和低效之处，核实后先开 Issue 记录现象和证据，不加 `status:` 标签。排到时补全模板各节，再加 `status:ready`。
 
+## 跟进事件
+
+- 会话开始时先运行 `python3 tools/collaboration_events.py lead pending`，处理列出的事项。
+- 有带 `status:` 标签的 Issue 或开放的 PR 时保持监听：能接收后台通知的会话运行 `lead watch`，例如用 Claude Code 的 Monitor，到期后重新启动；否则循环运行 `lead wait`。监听随会话结束而停止。见[事件工具](README.md#事件工具)。
+- 按事件处理：
+  - PR 加上 `status:review`：派审核。
+  - 加上 `status:blocked`：读原因，能裁决的写明裁决，否则交维护者。
+  - 实现者的提问：在原处回复，范围或验收标准需要调整时修改 Issue。
+  - 维护者的评论：按要求处理。
+  - PR 合并：清理自己的工作树、本地分支和临时文件，并确认审核者已按规则清理；维护者合并的 PR 同样处理。然后安排下一个任务。
+
 ## 写 Issue
 
 使用[任务模板](../../.github/ISSUE_TEMPLATE/task.md)。
@@ -32,6 +43,15 @@ PR 带上 `status:review` 后，派一个新的子 Agent 担任审核者。与 `
 - 条件不全满足时，在 PR 中说明缺少哪一项，标签改为 `status:changes` 或 `status:blocked`。
 - PR 落后于 `main` 而不能合并时，按[与 main 同步](README.md#与-main-同步)处理。合并一个 PR 会让其他已放行的 PR 落后，所以有多个 PR 待合并时逐个同步、逐个合并。
 - 条件全部满足时加 `status:approved`。属于主管合并范围的 PR 由主管合并，按 AGENTS.md 选择 squash 或 merge commit，合并后用 `git push origin --delete BRANCH` 删除远端功能分支。其余 PR 在评论中告知维护者合并。
+
+## 合并后发现问题
+
+- 问题挡住 `main`，例如必需检查不再上报或 `main` 上的门禁失败：立即开回退 PR，只撤销该次合并，派审核者确认后按被回退 PR 的合并范围合并，再重新打开原 Issue 写明原因。
+- 不挡住 `main` 的缺陷：开 `type:fix` Issue 写明现象和证据，作为下一个任务安排，优先于其他待办。
+
+## 协作工具
+
+协作中出现角色停在原地、步骤被跳过、检查被遗漏等管理问题时，主管编写或改进 `tools/` 下的协作工具来约束流程，并在本目录写明各角色的用法。这类工具由主管自己实现，不作为 Issue 交给实现者；同样要带测试、通过门禁并派审核者审核。修改本目录的 PR 由维护者合并。现有的协作工具是[事件工具](README.md#事件工具)。
 
 ## 协调
 

@@ -1106,6 +1106,7 @@ def run(args, report):
                  "tests/tools/doc_links_test.py", "tests/tools/pre_commit_test.py", "tests/tools/pre_push_test.py",
                  "tests/tools/changelog_test.py", "tests/tools/package_release_test.py",
                  "tests/tools/c_view_test.py", "tests/tools/host_view_parts_test.py", "tests/tools/quality_gate_test.py",
+                 "tests/tools/collaboration_events_test.py",
                  "tests/tools/benchmark_pair_test.py",
                  "tests/tools/performance_verdict_test.py",
                  "tests/tools/performance_build_test.py",
