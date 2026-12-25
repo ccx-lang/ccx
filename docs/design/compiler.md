@@ -863,7 +863,7 @@ LDFLAGS=-Wl,-ld_classic make quality \
 
 ### GitHub 合并门禁
 
-贡献者向 `main` 提交 Pull Request，由维护者审核。GitHub Ruleset 可要求 `.github/CODEOWNERS` 中指定的维护者批准，并要求 **Linux quality**、**Windows x64 PE execution** 和 **Bootstrap** 下 PR 运行的检查通过。GitHub 的 macOS arm64 runner 容量不足，**macOS check**、macOS 的自举和原生单测任务以及发布演练不在 PR 中运行，改为每周对 `main` 运行一次，也可对任意分支手动运行。**Bootstrap / Compare outputs** 要求本次运行的全部自举任务成功，包括不单独设为必需检查的 RV64 原生单测任务，以及每周和手动运行中的 x86-64 macOS 原生单测任务。启用推送新提交后撤销旧审批，可以确保维护者审核的是当前改动。[代码所有者](../../.github/CODEOWNERS) · [CI 工作流](../../.github/workflows/ci.yml)
+贡献者向 `main` 提交 Pull Request，按[合作模式](../../AGENTS.md#合作模式)审核与合并。Ruleset 要求评审线程全部解决后才能合并。GitHub Ruleset 可要求 `.github/CODEOWNERS` 中指定的维护者批准，并要求 **Linux quality**、**Windows x64 PE execution** 和 **Bootstrap** 下 PR 运行的检查通过。GitHub 的 macOS arm64 runner 容量不足，**macOS check**、macOS 的自举和原生单测任务以及发布演练不在 PR 中运行，改为每周对 `main` 运行一次，也可对任意分支手动运行。**Bootstrap / Compare outputs** 要求本次运行的全部自举任务成功，包括不单独设为必需检查的 RV64 原生单测任务，以及每周和手动运行中的 x86-64 macOS 原生单测任务。启用推送新提交后撤销旧审批，可以确保维护者审核的是当前改动。[代码所有者](../../.github/CODEOWNERS) · [CI 工作流](../../.github/workflows/ci.yml)
 
 Linux 任务在 AArch64 Ubuntu 上运行完整的 `make quality`。AArch64 ELF 本机运行，RV64 和 x86-64 ELF 由 QEMU 用户态运行器执行。macOS 任务在每周和手动运行中以完整的原生单测范围执行 `make check`，要求两个 Mach-O 架构都实际运行，x86-64 经 Rosetta 执行。两个任务均要求 Clang 对象互操作检查，日志可从 Actions 的运行详情下载。[CI 测试矩阵](../ci.md)
 
