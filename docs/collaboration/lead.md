@@ -45,7 +45,8 @@ PR 带上 `status:review` 后，派一个新的子 Agent 担任审核者。与 `
 1. 读审核总结，核对 AGENTS.md 列出的合并条件中 CI 以外的各项。PR 落后于 `main` 时，先按[与 main 同步](README.md#与-main-同步)处理。草稿上同步不运行完整 CI。
 2. 标签改为 `status:approved`，用 `gh pr ready N` 把 PR 标为可评审，由此运行完整 CI，再等它成功：
    - 在审核通过到 CI 结束之间，标签不再停在 `status:review`，免得被当成还在审核。
-   - PR 已是可评审状态时，例如创建时没有建成草稿，先用 `gh pr ready N --undo` 转为草稿再标，否则不会触发运行。
+   - PR 已是可评审状态时，先用 `gh pr ready N --undo` 转为草稿再标，否则不会触发运行。
+   - PR 由维护者合并时，同时在评论中写明合并方式，用 squash 的附上整理好的说明，去掉已经过时的内容。维护者可能在 CI 通过后随即合并，不能等运行结束再写。
    - 草稿期间没有上报自举的必需检查，完整 CI 上报它们之前 GitHub 不允许合并。`gh pr checks` 只看已经出现的检查，会提前报告通过，所以要等这次运行本身。
    - 标为可评审前后各运行一次 `gh run list --workflow ci.yml --commit HEAD_SHA --event pull_request`，新出现的就是这次运行，还没出现就稍后再查，再用 `gh run watch RUN_ID --exit-status` 等它结束。`HEAD_SHA` 须为完整的提交哈希，可用 `gh pr view N --json headRefOid -q .headRefOid` 取得。
    - PR 改动 Mach-O、Darwin 运行时、`bootstrap-macos.ccx` 或 macOS 任务时，同时用 `gh workflow run ci.yml --ref BRANCH` 手动运行完整 CI，用 `gh run list --workflow ci.yml --commit HEAD_SHA --event workflow_dispatch` 找到这次运行，同样等它成功。它不显示在 PR 的检查中，失败时也不会挡住合并，所以在 PR 评论中写明它的链接和结果。
@@ -54,7 +55,7 @@ PR 带上 `status:review` 后，派一个新的子 Agent 担任审核者。与 `
 
 - 条件不全满足时，在 PR 中说明缺少哪一项，标签改为 `status:changes` 或 `status:blocked`。
 - PR 落后于 `main` 而不能合并时，按[与 main 同步](README.md#与-main-同步)处理。合并一个 PR 会让其他已放行的 PR 落后，所以有多个 PR 待合并时逐个同步、逐个合并。
-- 条件全部满足时，属于主管合并范围的 PR 由主管合并，按 AGENTS.md 选择 squash 或 merge commit，合并后用 `git push origin --delete BRANCH` 删除远端功能分支。其余 PR 放行时就在评论中附上整理好的 squash 说明，去掉已经过时的内容，运行成功后告知维护者合并。
+- 条件全部满足时，属于主管合并范围的 PR 由主管合并，按 AGENTS.md 选择 squash 或 merge commit，合并后用 `git push origin --delete BRANCH` 删除远端功能分支。其余 PR 在评论中告知维护者合并。
 
 ## 合并后发现问题
 
