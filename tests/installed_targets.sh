@@ -23,6 +23,41 @@ printf 'ccx %s\n' "$version" > expected-version
 ./compiler --version --unknown missing.c > actual-version
 cmp expected-version actual-version
 
+status=0
+./compiler --help > actual-help 2> help-error || status=$?
+if [ "$status" -ne 0 ]; then
+    cat help-error >&2
+    printf 'ccx --help exited with status %s\n' "$status" >&2
+    exit 1
+fi
+test ! -s help-error
+./compiler --help --unknown missing.c > trailing-help 2> help-error
+test ! -s help-error
+cmp actual-help trailing-help
+
+command_usage()
+{
+    expected_status=$1
+    shift
+    status=0
+    ./compiler "$@" > usage-out 2> usage-error || status=$?
+    test "$status" -eq "$expected_status"
+    test ! -s usage-out
+    usage=$(sed -n 's/^ccx: usage: //p' usage-error)
+    test -n "$usage"
+    printf 'ccx: usage: %s\n' "$usage" | cmp - usage-error
+    printf '%s\n' "$usage"
+}
+
+# The parser and help output must present the same command forms.
+{
+    command_usage 1
+    command_usage 1 build
+    command_usage 2 test
+    printf '%s\n' 'ccx target check FILE' 'ccx --version' 'ccx --help'
+} > expected-help
+cmp expected-help actual-help
+
 printf 'module example;\nint main(void) { return 0; }\n' > example.ccx
 for target in "$targets"/*.target; do
     id=${target##*/}

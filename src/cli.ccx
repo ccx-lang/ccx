@@ -71,6 +71,18 @@ static const struct args::Option test_options[] = {
     {"-O", OPT_LEVEL, args::INLINE_VALUE},
 };
 
+static const char compile_usage[] =
+    "ccx --input=module|ir|obj [--target=ID] [--target-file=FILE] --emit=ir|obj|exe|bin [--import-library=FILE] "
+    "[--ir-meta=none|code|origin|all] [--meta-map=FILE|--loop-map=FILE] [--input-meta-map=N:FILE] [--profile=FILE] [--check-facts] [--elf-align] "
+    "[--runtime=none --startup=none|rv64.virt --entry-symbol=SYMBOL --memory-layout=FILE] "
+    "[--wasm-export=NAME=SYMBOL] [--coverage-map=FILE] [-O0|-O1] [-g] INPUT... -o OUTPUT";
+static const char build_usage[] =
+    "ccx build MANIFEST [--target-file=FILE] [--emit=obj|host-c] [--cache-dir=DIR] [--stats=FILE] [--profile=FILE] [--loop-align=FILE] [--coverage-map=FILE] [--meta-map=FILE|--loop-map=FILE] [--check-facts] [-O0|-O1] [-g] [-o OUTPUT]";
+static const char test_usage[] =
+    "ccx test MANIFEST [--list] [--filter=PATTERN] [--mutate] [--min-mutation-score=PERCENT] "
+    "[--mutation-batch-size=N] [--target-file=FILE] [--runner=PROGRAM] [--start-timeout-ms=N] "
+    "[--timeout-ms=N] [--timeout-multiplier=K] [--jobs=N] [--coverage-map=FILE] [--check-facts] [-O0|-O1]";
+
 extern "C" cli::Command ccx_cli_command(int argc, char **argv, const char **target_description)
 {
     if (argc < 2)
@@ -85,7 +97,20 @@ extern "C" cli::Command ccx_cli_command(int argc, char **argv, const char **targ
         *target_description = argv[3];
         return cli::TARGET_CHECK;
     }
+    if (!abi::strcmp(argv[1], "--help"))
+        return cli::HELP;
     return cli::COMPILE;
+}
+
+extern "C" void ccx_cli_print_usage(void)
+{
+    const char *const forms[] = {
+        compile_usage, build_usage, test_usage, "ccx target check FILE", "ccx --version", "ccx --help"
+    };
+    for (unsigned i = 0; i < sizeof forms / sizeof forms[0]; ++i) {
+        abi::host_test_message(forms[i], abi::strlen(forms[i]));
+        abi::host_test_message("\n", 1);
+    }
 }
 
 static int first_use(const struct args::Argument *arg, unsigned char *seen)
@@ -129,16 +154,13 @@ static unsigned test_number(const struct args::Argument *arg, const char *name,
 
 extern "C" const char *ccx_cli_read_test(int argc, char **argv, types::TestOptions *options)
 {
-    const char usage[] = "ccx test MANIFEST [--list] [--filter=PATTERN] [--mutate] [--min-mutation-score=PERCENT] "
-                         "[--mutation-batch-size=N] [--target-file=FILE] [--runner=PROGRAM] [--start-timeout-ms=N] "
-                         "[--timeout-ms=N] [--timeout-multiplier=K] [--jobs=N] [--coverage-map=FILE] [--check-facts] [-O0|-O1]";
     const source::Location loc = {0};
     struct args::Parser parser;
     struct args::Argument arg;
     args::Result result;
     unsigned char seen[OPTION_COUNT] = {0};
     if (argc < 3)
-        abi::fail(loc, "usage", usage);
+        abi::fail(loc, "usage", test_usage);
     args::ccx_args_init(&parser, argc, argv, 3, args::LITERAL_OPTIONS);
     *options = (types::TestOptions){0};
     options->environment = argv + argc + 1;
@@ -189,14 +211,13 @@ extern "C" const char *ccx_cli_read_test(int argc, char **argv, types::TestOptio
 
 extern "C" void ccx_cli_read_build(int argc, char **argv, struct cli::BuildCommand *build)
 {
-    const char *usage = "ccx build MANIFEST [--target-file=FILE] [--emit=obj|host-c] [--cache-dir=DIR] [--stats=FILE] [--profile=FILE] [--loop-align=FILE] [--coverage-map=FILE] [--meta-map=FILE|--loop-map=FILE] [--check-facts] [-O0|-O1] [-g] [-o OUTPUT]";
     const source::Location loc = {0};
     struct args::Parser parser;
     struct args::Argument arg;
     args::Result result;
     unsigned char seen[OPTION_COUNT] = {0};
     if (argc < 3)
-        abi::fail(loc, "usage", usage);
+        abi::fail(loc, "usage", build_usage);
     args::ccx_args_init(&parser, argc, argv, 3, args::LITERAL_OPTIONS);
     *build = (struct cli::BuildCommand){0};
     build->manifest = argv[2];
@@ -204,7 +225,7 @@ extern "C" void ccx_cli_read_build(int argc, char **argv, struct cli::BuildComma
     build->format = types::BUILD_EXECUTABLE;
     while ((result = args::ccx_args_next(&parser, build_options, sizeof build_options / sizeof build_options[0], &arg)) != args::END) {
         if (!valid_command_option(result, &arg, seen))
-            abi::fail(loc, "usage", usage);
+            abi::fail(loc, "usage", build_usage);
         switch (arg.id) {
         case OPT_TARGET_PATH: build->target_path = arg.value; break;
         case OPT_OUTPUT: build->output = arg.value; break;
@@ -212,7 +233,7 @@ extern "C" void ccx_cli_read_build(int argc, char **argv, struct cli::BuildComma
         case OPT_PROFILE: build->options.profile = arg.value; break;
         case OPT_LOOP_ALIGN:
             if (!*arg.value)
-                abi::fail(loc, "usage", usage);
+                abi::fail(loc, "usage", build_usage);
             build->options.loop_alignment = arg.value;
             break;
         case OPT_STATS: build->options.statistics = arg.value; break;
@@ -220,7 +241,7 @@ extern "C" void ccx_cli_read_build(int argc, char **argv, struct cli::BuildComma
         case OPT_META_MAP:
         case OPT_LOOP_MAP:
             if (!*arg.value)
-                abi::fail(loc, "usage", usage);
+                abi::fail(loc, "usage", build_usage);
             if (build->options.meta_map)
                 abi::fail(loc, "choose one of --meta-map and --loop-map", arg.text);
             build->options.meta_map = arg.value;
@@ -235,7 +256,7 @@ extern "C" void ccx_cli_read_build(int argc, char **argv, struct cli::BuildComma
             else if (!abi::strcmp(arg.value, "obj"))
                 build->format = types::BUILD_OBJECT;
             else
-                abi::fail(loc, "usage", usage);
+                abi::fail(loc, "usage", build_usage);
             break;
         }
     }
@@ -352,11 +373,7 @@ extern "C" void ccx_cli_read_compile(int argc, char **argv, struct cli::CompileC
         }
     }
     if (!compile->input_count || !compile->output)
-        abi::fail(loc, "usage",
-             "ccx --input=module|ir|obj [--target=ID] [--target-file=FILE] --emit=ir|obj|exe|bin [--import-library=FILE] "
-             "[--ir-meta=none|code|origin|all] [--meta-map=FILE|--loop-map=FILE] [--input-meta-map=N:FILE] [--profile=FILE] [--check-facts] [--elf-align] "
-             "[--runtime=none --startup=none|rv64.virt --entry-symbol=SYMBOL --memory-layout=FILE] "
-             "[--wasm-export=NAME=SYMBOL] [--coverage-map=FILE] [-O0|-O1] [-g] INPUT... -o OUTPUT");
+        abi::fail(loc, "usage", compile_usage);
     if (seen[OPT_IR_META] && abi::strcmp(compile->format, "ir"))
         abi::fail(loc, "--ir-meta requires --emit=ir", nullptr);
     compile->mode = input_mode(compile->inputs[0], compile->mode, loc);
