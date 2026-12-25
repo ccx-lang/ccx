@@ -17,18 +17,21 @@ REPO = "owner/repo"
 
 
 def issue(number, labels=(), state="open", pull=False, merged_at=None, created_at="2026-12-01T00:00:00Z",
-          closed_at=None, title="Task"):
+          closed_at=None, title="Task", body=""):
     entry = {"number": number, "title": title, "html_url": f"https://github.com/{REPO}/issues/{number}",
              "labels": [{"name": name} for name in labels], "state": state, "created_at": created_at,
-             "closed_at": closed_at}
+             "closed_at": closed_at, "body": body}
     if pull:
         entry["pull_request"] = {"merged_at": merged_at}
     return entry
 
 
-def comment(identifier, number, body, url_kind="issue_url"):
-    return {"id": identifier, "body": body, url_kind: f"https://api.github.com/repos/{REPO}/issues/{number}",
-            "html_url": f"https://github.com/{REPO}/issues/{number}#issuecomment-{identifier}"}
+def comment(identifier, number, body, url_kind="issue_url", review=None):
+    entry = {"id": identifier, "body": body, url_kind: f"https://api.github.com/repos/{REPO}/issues/{number}",
+             "html_url": f"https://github.com/{REPO}/issues/{number}#issuecomment-{identifier}"}
+    if review is not None:
+        entry["pull_request_review_id"] = review
+    return entry
 
 
 class FakeGitHub:
@@ -132,6 +135,13 @@ class StateChangeTest(Events):
                 self.github.updated = [issue(11, pull=True, created_at="2026-12-25T08:00:20Z")]
                 self.assertEqual(watcher.poll(), expected)
 
+    def test_a_role_does_not_hear_the_pull_requests_it_opened(self):
+        # The lead's own pull requests are signed `Role: lead`; the implementer's reach the lead.
+        watcher = self.started("lead")
+        self.github.updated = [issue(14, pull=True, created_at="2026-12-25T08:00:20Z", body="Role: lead\n\nWhy"),
+                               issue(15, pull=True, created_at="2026-12-25T08:00:30Z", body="Role: implementer\n\nCloses #7")]
+        self.assertEqual(watcher.poll(), [f"#15 pull request opened: Task https://github.com/{REPO}/issues/15"])
+
     def test_an_item_unknown_to_the_baseline_reports_only_recent_changes(self):
         # A comment on a long-closed issue updates it without closing or labeling it again; a new
         # issue that already carries a label reports that label.
@@ -178,6 +188,29 @@ class CommentTest(Events):
         self.assertEqual(watcher.poll(), [
             f"#9 review comment [角色：审核] 这里漏了诊断。 https://github.com/{REPO}/issues/9#issuecomment-5",
             "#9 review [角色：审核] 结论：需修改 u1"])
+
+
+    def test_an_inline_comment_carries_the_signature_of_its_review(self):
+        # Inline comments of a review are unsigned themselves; the review body names the role. A
+        # comment's own signature wins, as in a reply that its author signed.
+        for role, expected in (("implementer", ["[角色：审核] 必须修改：漏了诊断。", "[unsigned] 这里再看看。"]),
+                               ("lead", ["[角色：审核] 必须修改：漏了诊断。", "[unsigned] 这里再看看。"])):
+            with self.subTest(role=role):
+                self.state.unlink(missing_ok=True)
+                watcher = self.started(role, [issue(9, ["status:review"], pull=True)])
+                self.github.updated = [issue(9, ["status:review"], pull=True)]
+                self.github.review_comments = [
+                    comment(5, 9, "必须修改：漏了诊断。", "pull_request_url", review=1),
+                    comment(6, 9, "这里再看看。", "pull_request_url", review=2),
+                    comment(7, 9, "可以合并。", "pull_request_url", review=3),
+                    comment(8, 9, "角色：实现\n已在 abc123 修正。", "pull_request_url", review=1)]
+                self.github.reviews["9"] = [
+                    {"id": 1, "body": "角色：审核\n结论：需修改", "submitted_at": "2026-12-20T00:00:00Z", "html_url": "u1"},
+                    {"id": 2, "body": "", "submitted_at": "2026-12-20T00:00:00Z", "html_url": "u2"},
+                    {"id": 3, "body": "角色：主管\n裁决", "submitted_at": "2026-12-20T00:00:00Z", "html_url": "u3"}]
+                reported = [line.split(" ", 3)[3].rsplit(" ", 1)[0] for line in watcher.poll()]
+                others = ["[角色：主管] 可以合并。"] if role == "implementer" else ["[角色：实现] 已在 abc123 修正。"]
+                self.assertEqual(reported, expected + others)
 
 
 class PositionTest(Events):

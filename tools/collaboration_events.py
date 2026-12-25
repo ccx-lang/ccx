@@ -118,6 +118,13 @@ class Watcher:
         since = earlier(state["since"], OVERLAP)
         seen = set(state["seen"])
         lines = []
+        reviews = {}
+
+        def reviews_of(number):
+            if number not in reviews:
+                reviews[number] = self.api(f"repos/{self.repo}/pulls/{number}/reviews?per_page=100")
+            return reviews[number]
+
         updated = self.api(f"repos/{self.repo}/issues?state=all&sort=updated&direction=asc&since={since}&per_page=100")
         for entry in updated:
             lines += self.item_events(entry, state["items"], since)
@@ -125,11 +132,18 @@ class Watcher:
                            (f"repos/{self.repo}/pulls/comments?since={since}&per_page=100", "review comment")):
             for comment in self.api(path):
                 url = comment.get("issue_url") or comment.get("pull_request_url") or ""
-                lines += self.comment_event(f"{what}:{comment['id']}", url.rsplit("/", 1)[-1], what, comment["body"],
-                                            comment["html_url"], seen, state["seen"])
+                number = url.rsplit("/", 1)[-1]
+                # The inline comments of a review are unsigned; the review body names the role.
+                review_signature = None
+                if comment.get("pull_request_review_id") and f"{what}:{comment['id']}" not in seen:
+                    for review in reviews_of(number):
+                        if review["id"] == comment["pull_request_review_id"]:
+                            review_signature = signed(review["body"])[0]
+                lines += self.comment_event(f"{what}:{comment['id']}", number, what, comment["body"],
+                                            comment["html_url"], seen, state["seen"], review_signature)
         for entry in updated:
             if kind(entry) == "pull" and entry["state"] == "open":
-                for review in self.api(f"repos/{self.repo}/pulls/{entry['number']}/reviews?per_page=100"):
+                for review in reviews_of(str(entry["number"])):
                     if review["body"] and (review.get("submitted_at") or "") >= since:
                         lines += self.comment_event(f"review:{review['id']}", str(entry["number"]), "review",
                                                     review["body"], review["html_url"], seen, state["seen"])
@@ -146,7 +160,7 @@ class Watcher:
         known = items.get(number)
         lines = []
         if known is None and item_kind == "pull" and entry["state"] == "open" and self.role.opened \
-                and entry["created_at"] >= since:
+                and entry["created_at"] >= since and not signed(entry.get("body"))[0].startswith(self.role.signatures):
             lines.append(f"#{number} pull request opened: {title}")
         # An item that the position does not know was opened or labeled since, or closed before the
         # baseline; only an open one can have gained a label the role still has to act on.
@@ -163,12 +177,16 @@ class Watcher:
             items[number] = {"labels": labels}
         return lines
 
-    def comment_event(self, key, number, what, body, url, seen, order):
+    def comment_event(self, key, number, what, body, url, seen, order, review_signature=None):
+        """Return the event for a comment unless it was reported already or the role signed it. A
+        comment's own signature line wins over the signature of the review that it belongs to."""
         if key in seen:
             return []
         seen.add(key)
         order.append(key)
         signature, text = signed(body)
+        if signature == "unsigned" and review_signature:
+            signature = review_signature
         if signature.startswith(self.role.signatures):
             return []
         return [f"#{number} {what} [{signature}] {text} {url}"]
