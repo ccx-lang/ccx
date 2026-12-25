@@ -32,10 +32,10 @@
 
 1. 维护者选定任务，主管写成 Issue，加 `status:ready` 以及 `type:`、`scope:` 标签。
 2. 实现者领取 Issue：标签改为 `status:in-progress`，评论写明分支名。一个 Issue 只由一个实现者领取，已经带 `status:in-progress` 的 Issue 不再领取。
-3. 实现者按 AGENTS.md 的「推送与 PR」开草稿 PR，正文写 `Closes #N`。CI 通过后标为可评审，并加 `status:review`。
+3. 实现者按 AGENTS.md 的「推送与 PR」开草稿 PR，正文写 `Closes #N`。Issue 带子任务列表时改写 `Refs #N`，并注明完成的是哪一项。CI 通过后标为可评审，并加 `status:review`。
 4. 主管派审核者审核。审核者在 PR 上留下行内意见和总结。
 5. 结论为需修改时，主管把标签改为 `status:changes`。实现者修正后改回 `status:review`，主管再派审核者复审。
-6. 结论为通过时，主管核对合并条件，加 `status:approved`。属于主管合并范围的 PR 由主管合并，其余告知维护者合并。合并后 GitHub 按 `Closes #N` 关闭 Issue。
+6. 结论为通过时，主管核对合并条件，加 `status:approved`。属于主管合并范围的 PR 由主管合并，其余告知维护者合并。合并后 GitHub 按 `Closes #N` 关闭 Issue。带子任务列表的 Issue 由主管勾选完成的一项并注明 PR 编号，全部完成后由主管关闭。
 7. 实现中发现 Issue 的范围或验收标准不对时，实现者在 Issue 中说明，由主管修改 Issue。实现者不自行扩大或缩小范围。
 
 ## 与 main 同步
