@@ -36,7 +36,7 @@
 
 ## 派审核
 
-PR 带上 `status:review` 后，派一个新的子 Agent 担任审核者。与 `main` 同步后只有上下文变化的情况除外，见[与 main 同步](README.md#与-main-同步)。提示中给出 PR 和 Issue 编号，要求它加载[审核者规则](reviewer.md)并按其执行。复审同样新派子 Agent，并附上一轮审核总结的链接。主管裁决为不需修改后，同样要再派一轮复审，结论为通过才满足合并条件。
+PR 带上 `status:review` 后，派一个新的子 Agent 担任审核者。与 `main` 同步后只有上下文变化的情况除外，见[与 main 同步](README.md#与-main-同步)。PR 不是草稿时，先用 `gh pr ready N --undo` 转为草稿再派。提示中给出 PR 和 Issue 编号，要求它加载[审核者规则](reviewer.md)并按其执行。复审同样新派子 Agent，并附上一轮审核总结的链接。主管裁决为不需修改后，同样要再派一轮复审，结论为通过才满足合并条件。
 
 ## 放行与合并
 
@@ -54,7 +54,7 @@ PR 带上 `status:review` 后，派一个新的子 Agent 担任审核者。与 `
 
 - 条件不全满足时，在 PR 中说明缺少哪一项，标签改为 `status:changes` 或 `status:blocked`。
 - PR 落后于 `main` 而不能合并时，按[与 main 同步](README.md#与-main-同步)处理。合并一个 PR 会让其他已放行的 PR 落后，所以有多个 PR 待合并时逐个同步、逐个合并。
-- 条件全部满足时，属于主管合并范围的 PR 由主管合并，按 AGENTS.md 选择 squash 或 merge commit，合并后用 `git push origin --delete BRANCH` 删除远端功能分支。其余 PR 在评论中告知维护者合并。
+- 条件全部满足时，属于主管合并范围的 PR 由主管合并，按 AGENTS.md 选择 squash 或 merge commit，合并后用 `git push origin --delete BRANCH` 删除远端功能分支。其余 PR 放行时就在评论中附上整理好的 squash 说明，去掉已经过时的内容，运行成功后告知维护者合并。
 
 ## 合并后发现问题
 

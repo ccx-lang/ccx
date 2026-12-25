@@ -39,7 +39,7 @@
 3. 实现者按 AGENTS.md 的「推送与 PR」开草稿 PR，正文写 `Closes #N`。Issue 带子任务列表时改写 `Refs #N`，并注明完成的是哪一项，提交说明中同样不写 `Closes #N`。Change record 通过后加 `status:review`，PR 保持草稿。
 4. 主管派审核者审核。审核者在 PR 上留下行内意见和总结。
 5. 结论为需修改时，主管把标签改为 `status:changes`。实现者修正后改回 `status:review`，主管再派审核者复审。
-6. 结论为通过时，主管把标签改为 `status:approved`，把 PR 标为可评审，由此运行一次完整 CI。CI 失败时主管把 PR 转回草稿，标签改为 `status:changes`。CI 通过后主管核对合并条件。属于主管合并范围的 PR 由主管合并，其余告知维护者合并。合并后 GitHub 按 `Closes #N` 关闭 Issue。带子任务列表的 Issue 由主管勾选完成的一项并注明 PR 编号，全部完成后由主管关闭。
+6. 结论为通过时，主管先核对合并条件中 CI 以外的各项，再把标签改为 `status:approved`，把 PR 标为可评审，由此运行一次完整 CI。CI 失败时主管把 PR 转回草稿，标签改为 `status:changes`。CI 通过后主管再确认一次合并条件。属于主管合并范围的 PR 由主管合并，其余告知维护者合并。合并后 GitHub 按 `Closes #N` 关闭 Issue。带子任务列表的 Issue 由主管勾选完成的一项并注明 PR 编号，全部完成后由主管关闭。
 7. 实现中发现 Issue 的范围或验收标准不对时，实现者在 Issue 中说明，由主管修改 Issue。实现者不自行扩大或缩小范围。
 
 ## 事件工具
