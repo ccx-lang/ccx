@@ -2,9 +2,10 @@
 """Report the GitHub events that a collaboration role acts on.
 
 The roles of docs/collaboration/ share one GitHub account, so the tool tells them apart by the status
-labels that each role sets and by the signature on the first line of a comment. A role hears the
-status labels that the other roles set, the pull requests opened (the lead only), merged or closed,
-the issues closed, and the comments and reviews that it did not sign itself.
+labels that each role sets and by the signature on the first line of a comment or pull request. A
+role hears the status labels that the other roles set, the pull requests that other roles open (the
+lead only), merges and closes, and the comments and reviews that it did not sign itself. The
+implementer follows only the pull requests that it signed.
 
 `wait` polls until at least one event arrives, prints the events and exits, so that an agent without
 background notifications runs it again after handling them. `watch` prints events as they arrive
@@ -13,7 +14,8 @@ when a session starts: an event that an earlier session received but did not han
 again.
 
 Each role keeps its position under the Git common directory, so a later run reports what happened
-in between and the worktrees of one repository share it. The first run only records the position."""
+in between and the worktrees of one repository share it. The first run only records the position,
+and nothing from before it is reported."""
 
 import argparse
 from dataclasses import dataclass
@@ -42,18 +44,18 @@ SIGNATURE = re.compile(r"^(角色：\S+|Role: \S+)")
 class Role:
     signatures: tuple
     labels: frozenset
-    opened: bool
+    own_pulls_only: bool
     pending: tuple
 
 
 ROLES = {
     "lead": Role(signatures=("角色：主管", "Role: lead"),
                  labels=frozenset({"status:in-progress", "status:review", "status:blocked"}),
-                 opened=True,
+                 own_pulls_only=False,
                  pending=(("status:review", "pull"), ("status:approved", "pull"), ("status:blocked", None))),
     "implementer": Role(signatures=("角色：实现", "Role: implementer"),
                         labels=frozenset({"status:ready", "status:changes", "status:approved", "status:blocked"}),
-                        opened=False,
+                        own_pulls_only=True,
                         pending=(("status:changes", "pull"), ("status:ready", "issue"), ("status:in-progress", "issue"),
                                  ("status:blocked", None))),
 }
@@ -95,6 +97,11 @@ def signed(body):
     return "unsigned", " ".join(lines)[:100]
 
 
+def foreign(role, entry):
+    """Whether `entry` is a pull request of another role that `role` does not follow."""
+    return role.own_pulls_only and kind(entry) == "pull" and not signed(entry.get("body"))[0].startswith(role.signatures)
+
+
 class Watcher:
     """Turns the changes of one repository since the saved position into a role's events."""
 
@@ -112,10 +119,10 @@ class Watcher:
         if not self.state_path.exists():
             items = {str(entry["number"]): {"labels": status_labels(entry)}
                      for entry in self.api(f"repos/{self.repo}/issues?state=open&per_page=100")}
-            self.save({"since": started, "items": items, "seen": []})
+            self.save({"since": started, "floor": started, "items": items, "seen": []})
             return []
         state = json.loads(self.state_path.read_text(encoding="utf-8"))
-        since = earlier(state["since"], OVERLAP)
+        since = max(earlier(state["since"], OVERLAP), state.get("floor", ""))
         seen = set(state["seen"])
         lines = []
         reviews = {}
@@ -126,13 +133,19 @@ class Watcher:
             return reviews[number]
 
         updated = self.api(f"repos/{self.repo}/issues?state=all&sort=updated&direction=asc&since={since}&per_page=100")
+        # A comment or review updates its pull request, so the pull requests that the role does not
+        # follow are all among the updated entries of this poll.
+        ignored = {str(entry["number"]) for entry in updated if foreign(self.role, entry)}
         for entry in updated:
-            lines += self.item_events(entry, state["items"], since)
+            if str(entry["number"]) not in ignored:
+                lines += self.item_events(entry, state["items"], since, seen, state["seen"])
         for path, what in ((f"repos/{self.repo}/issues/comments?since={since}&per_page=100", "comment"),
                            (f"repos/{self.repo}/pulls/comments?since={since}&per_page=100", "review comment")):
             for comment in self.api(path):
                 url = comment.get("issue_url") or comment.get("pull_request_url") or ""
                 number = url.rsplit("/", 1)[-1]
+                if number in ignored:
+                    continue
                 # The inline comments of a review are unsigned; the review body names the role.
                 review_signature = None
                 if comment.get("pull_request_review_id") and f"{what}:{comment['id']}" not in seen:
@@ -142,7 +155,7 @@ class Watcher:
                 lines += self.comment_event(f"{what}:{comment['id']}", number, what, comment["body"],
                                             comment["html_url"], seen, state["seen"], review_signature)
         for entry in updated:
-            if kind(entry) == "pull" and entry["state"] == "open":
+            if kind(entry) == "pull" and entry["state"] == "open" and str(entry["number"]) not in ignored:
                 for review in reviews_of(str(entry["number"])):
                     if review["body"] and (review.get("submitted_at") or "") >= since:
                         lines += self.comment_event(f"review:{review['id']}", str(entry["number"]), "review",
@@ -152,15 +165,16 @@ class Watcher:
         self.save(state)
         return lines
 
-    def item_events(self, entry, items, since):
+    def item_events(self, entry, items, since, seen, order):
         number = str(entry["number"])
         item_kind = kind(entry)
         title = f"{entry['title']} {entry['html_url']}"
         labels = status_labels(entry)
         known = items.get(number)
         lines = []
-        if known is None and item_kind == "pull" and entry["state"] == "open" and self.role.opened \
-                and entry["created_at"] >= since and not signed(entry.get("body"))[0].startswith(self.role.signatures):
+        # The implementer follows only its own pull requests, so only the lead hears one open.
+        if known is None and item_kind == "pull" and entry["state"] == "open" and entry["created_at"] >= since \
+                and not signed(entry.get("body"))[0].startswith(self.role.signatures):
             lines.append(f"#{number} pull request opened: {title}")
         # An item that the position does not know was opened or labeled since, or closed before the
         # baseline; only an open one can have gained a label the role still has to act on.
@@ -169,7 +183,12 @@ class Watcher:
             if label not in old and label in self.role.labels:
                 lines.append(f"#{number} {noun(item_kind)} labeled {label}: {title}")
         if entry["state"] == "closed":
-            if known is not None or (entry.get("closed_at") or "") >= since:
+            # The next poll overlaps this one and returns the item again, no longer known; the
+            # closing time tells a close already reported from a new one after reopening.
+            key = f"closed:{number}:{entry.get('closed_at')}"
+            if key not in seen and (known is not None or (entry.get("closed_at") or "") >= since):
+                seen.add(key)
+                order.append(key)
                 merged = item_kind == "pull" and entry["pull_request"].get("merged_at")
                 lines.append(f"#{number} {noun(item_kind)} {'merged' if merged else 'closed'}: {title}")
             items.pop(number, None)
@@ -249,7 +268,7 @@ def pending(role, repo, api, out=sys.stdout):
     entries = api(f"repos/{repo}/issues?state=open&per_page=100")
     for label, wanted in role.pending:
         for entry in entries:
-            if label in status_labels(entry) and wanted in (None, kind(entry)):
+            if label in status_labels(entry) and wanted in (None, kind(entry)) and not foreign(role, entry):
                 print(f"#{entry['number']} {noun(kind(entry))} {label}: {entry['title']} {entry['html_url']}", file=out)
 
 

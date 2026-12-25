@@ -50,14 +50,15 @@ python3 tools/collaboration_events.py ROLE watch     # 持续打印事件，直�
 
 | 角色 | 报告的事件 | `pending` 列出 |
 | --- | --- | --- |
-| 实现者 | 加上 `status:ready`、`status:changes`、`status:approved` 或 `status:blocked`；PR 合并或关闭；Issue 关闭；不带 `角色：实现` 或 `Role: implementer` 签名的评论和审核 | 带 `status:changes` 的 PR；带 `status:ready` 或 `status:in-progress` 的 Issue；带 `status:blocked` 的 Issue 和 PR |
+| 实现者 | 加上 `status:ready`、`status:changes`、`status:approved` 或 `status:blocked`；PR 合并或关闭；Issue 关闭；不带 `角色：实现` 或 `Role: implementer` 签名的评论和审核。PR 只限实现者自己开的，即正文第一行为 `Role: implementer` 的 PR | 自己的 PR 中带 `status:changes` 的；带 `status:ready` 或 `status:in-progress` 的 Issue；带 `status:blocked` 的 Issue 和自己的 PR |
 | 主管 | 加上 `status:in-progress`、`status:review` 或 `status:blocked`；其他角色新开的 PR；PR 合并或关闭；Issue 关闭；不带 `角色：主管` 或 `Role: lead` 签名的评论和审核 | 带 `status:review` 或 `status:approved` 的 PR；带 `status:blocked` 的 Issue 和 PR |
 
-- 每个角色只听其他角色设置的标签，自己的操作不会被报回来。`status:blocked` 两个角色都会设置，所以双方都会收到。去掉标签不算事件。
+- 每个角色只听通常由其他角色设置的标签，所以实现者领取和提交审核、主管排期和放行都不会报回给自己。主管在自己的 PR 上设置 `status:review` 或 `status:blocked` 时仍会收到。`status:blocked` 两个角色都会设置，所以双方都会收到。
+- 标签按相邻两次轮询的差别判断：去掉标签不算事件，一个轮询间隔内加上又去掉的标签也不会报告。
 - 评论按第一行的签名判断角色。审核的行内意见本身不带签名，按所属审核总结的签名判断；评论自己带签名时以评论为准，例如实现者在线程中的回复。
-- 工具把每个角色读到的位置记在 Git 公共目录下的 `ccx-collaboration/ROLE.json`，同一仓库的各工作树共用，下次运行时报告期间发生的事件。第一次运行只记录位置，不报告已有的状态。`wait` 报出的事件如果没处理完会话就中断了，下次不会再报。所以会话开始时先运行 `pending`。
+- 工具把每个角色读到的位置记在 Git 公共目录下的 `ccx-collaboration/ROLE.json`，同一仓库的各工作树共用，下次运行时报告期间发生的事件。第一次运行只记录位置，已有的状态和此前发生的事件都不报告。`wait` 报出的事件如果没处理完会话就中断了，下次不会再报。所以会话开始时先运行 `pending`。
 - `wait` 收到事件后以状态 0 退出。加 `--timeout SECONDS` 时，到时限仍没有事件就以状态 3 退出，再运行一次即可；运行命令的时长有限制时使用。连续 5 次查询 GitHub 失败时以状态 2 退出。`watch` 遇到连续 5 次失败时打印一行说明，然后继续重试。
-- 默认每 60 秒查询一次，可用 `--interval` 调整。
+- 默认每 60 秒查询一次，可用 `--interval` 调整。同一角色同时运行两个进程时，用 `--state FILE` 给每个进程指定不同的位置文件，否则它们会互相分走事件。`--repo OWNER/NAME` 指定仓库，默认取当前检出的仓库。
 
 ## 与 main 同步
 
