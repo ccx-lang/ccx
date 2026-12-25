@@ -16,6 +16,7 @@ import sys
 import tempfile
 
 import c_view
+import doc_links
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -96,6 +97,14 @@ def check_source_lengths(root=ROOT):
         listing = ", ".join(f"{path} ({lines} lines)" for path, lines in found)
         raise GateError(f"sources over {SOURCE_LIMIT} lines must first be split by responsibility "
                         f"(AGENTS.md, source organization): {listing}")
+
+
+def check_doc_links(root=ROOT):
+    problems = doc_links.check(doc_links.working_tree(root))
+    if problems:
+        listing = "\n".join(str(problem) for problem in problems)
+        raise GateError(f"{len(problems)} broken document link{'s' if len(problems) > 1 else ''} "
+                        f"(tools/doc_links.py):\n{listing}")
 
 
 def executable(program, llvm_bin=None):
@@ -1048,6 +1057,7 @@ def view_flags(views):
 
 def run(args, report):
     check_source_lengths()
+    check_doc_links()
     clang = executable("clang", args.llvm_bin)
     cov = executable("llvm-cov", args.llvm_bin)
     profdata = executable("llvm-profdata", args.llvm_bin)
@@ -1093,7 +1103,7 @@ def run(args, report):
     env = native_environment(env)
     command([unit], report / "unit.log", env)
     for test in ("tests/tools/bootstrap_linux_test.py", "tests/tools/output_corpus_test.py", "tests/tools/native_scope_test.py",
-                 "tests/tools/pre_commit_test.py", "tests/tools/pre_push_test.py",
+                 "tests/tools/doc_links_test.py", "tests/tools/pre_commit_test.py", "tests/tools/pre_push_test.py",
                  "tests/tools/changelog_test.py", "tests/tools/package_release_test.py",
                  "tests/tools/c_view_test.py", "tests/tools/host_view_parts_test.py", "tests/tools/quality_gate_test.py",
                  "tests/tools/benchmark_pair_test.py",

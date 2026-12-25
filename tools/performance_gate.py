@@ -11,7 +11,7 @@ comes from the spread of its per-layout means; slower and faster verdicts are re
 layouts. A comparison too noisy to judge is measured again in full once the host is quiet, and judged on
 the new data alone; a flagged environment control has every case measured again. Compile rounds are
 units too, and compile time and the compiler's own text size are judged as well. See
-tests/CI.md#本机性能门禁.
+docs/ci.md#本机性能门禁.
 """
 
 import argparse

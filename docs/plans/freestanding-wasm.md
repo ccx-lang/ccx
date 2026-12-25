@@ -1,8 +1,8 @@
 # 平台库、裸机与 WebAssembly 计划
 
-CCX 先将系统库导入迁出目标描述，再用同一套构建入口生成 RV64 裸机 ELF 和 `.wasm`。裸机首个验收环境是 QEMU 的 RV64 `virt`，WebAssembly 首个目标是无宿主导入的 Core 1.0 模块。实施顺序和完成状态见 [待办清单](TODO.md#平台库裸机与-webassembly)。
+CCX 先将系统库导入迁出目标描述，再用同一套构建入口生成 RV64 裸机 ELF 和 `.wasm`。裸机首个验收环境是 QEMU 的 RV64 `virt`，WebAssembly 首个目标是无宿主导入的 Core 1.0 模块。实施顺序和完成状态见 [待办清单](todo.md#平台库裸机与-webassembly)。
 
-静态 Linux 自举程序通过 Linux 进程接口运行，默认入口调用 `main`。RV64 裸机 ELF 可使用项目提供的入口或 CCX 生成的 `virt` 启动桩。`wasm32-none` 使用 32 位指针并输出 Core 1.0 模块。[Linux 自举](DESIGN.md#零依赖与自举) · [裸机 ELF](DESIGN.md#裸机-elf) · [WebAssembly](DESIGN.md#webassembly)
+静态 Linux 自举程序通过 Linux 进程接口运行，默认入口调用 `main`。RV64 裸机 ELF 可使用项目提供的入口或 CCX 生成的 `virt` 启动桩。`wasm32-none` 使用 32 位指针并输出 Core 1.0 模块。[Linux 自举](../design/compiler.md#零依赖与自举) · [裸机 ELF](../design/compiler.md#裸机-elf) · [WebAssembly](../design/compiler.md#webassembly)
 
 ## 配置边界
 
@@ -23,19 +23,19 @@ entry-symbol _start
 memory-layout boards/riscv64-virt.layout
 ```
 
-`runtime none` 关闭默认平台运行时与隐式系统库。平台无关的编译器辅助函数在需要时由仓库内的实现或项目显式提供。`startup rv64.virt` 选择仓库内的板级启动实现，`startup none` 时入口由项目的源码或链接输入对象提供。`entry-symbol` 指定链接产物的入口符号，现有的 `entry 模块名` 继续选择提供 `main` 的模块。裸机目标通过 `target.os == "none"` 接入现有 `#config`，可在扫描导入阶段选择平台模块。[CCX 构建清单与目标配置](LANGUAGE.md#目标配置) · [Rust 裸机目标](https://doc.rust-lang.org/rustc/platform-support.html)
+`runtime none` 关闭默认平台运行时与隐式系统库。平台无关的编译器辅助函数在需要时由仓库内的实现或项目显式提供。`startup rv64.virt` 选择仓库内的板级启动实现，`startup none` 时入口由项目的源码或链接输入对象提供。`entry-symbol` 指定链接产物的入口符号，现有的 `entry 模块名` 继续选择提供 `main` 的模块。裸机目标通过 `target.os == "none"` 接入现有 `#config`，可在扫描导入阶段选择平台模块。[CCX 构建清单与目标配置](../reference/language.md#目标配置) · [Rust 裸机目标](https://doc.rust-lang.org/rustc/platform-support.html)
 
 ## 1. 拆分平台导入与对象兼容性
 
-- 将两个 macOS 目标的 `libsystem` 符号合并到共享清单，迁入当前硬编码的库装载名。将 Windows 启动所需的 `KERNEL32.dll!ExitProcess` 作为默认启动依赖，其他 API 按运行时或项目需求选择。使用 `IsWindow` 的测试显式选择 USER32 清单。库清单由内置链接器直接读取，仓库输入包含锁定的版本。[Mach-O 导入](src/macho/resolve.ccx#L58) · [PE 启动导入](src/pe.ccx#L813)
+- 将两个 macOS 目标的 `libsystem` 符号合并到共享清单，迁入当前硬编码的库装载名。将 Windows 启动所需的 `KERNEL32.dll!ExitProcess` 作为默认启动依赖，其他 API 按运行时或项目需求选择。使用 `IsWindow` 的测试显式选择 USER32 清单。库清单由内置链接器直接读取，仓库输入包含锁定的版本。[Mach-O 导入（`libsystem_import`）](../../src/macho/resolve.ccx) · [PE 启动导入（`pe_image`）](../../src/pe.ccx)
 - 迁移期间读取旧目标中的导入条目。未指定新配置的构建沿用当前目标的默认库与启动路径。库按稳定顺序解析，重复或冲突的符号映射报告库名和声明位置。保留普通对象定义的解析优先级，以及覆盖率运行时直接绑定系统符号的约定。
-- 将对象兼容性和缓存摘要限定在影响编译结果的输入。迁移时保留可用于校验旧 Mach-O 对象的完整目标摘要。若只修改库清单，已有对象可复用，并以新清单重新链接。影响源码导入或 ABI 的改动继续使对应对象失效。[目标摘要实现](src/target/parse.ccx#L647) · [构建缓存设计](EVOLUTION.md#依赖分析与构建性能)
+- 将对象兼容性和缓存摘要限定在影响编译结果的输入。迁移时保留可用于校验旧 Mach-O 对象的完整目标摘要。若只修改库清单，已有对象可复用，并以新清单重新链接。影响源码导入或 ABI 的改动继续使对应对象失效。[目标摘要实现（`target_parse`）](../../src/target/parse.ccx) · [构建缓存设计](evolution.md#依赖分析与构建性能)
 
 **验收**。已有 Linux、macOS、Windows 的单源构建和清单构建均通过。核对 Mach-O 装载命令、签名和覆盖率运行时绑定，核对 PE 的 DLL 分组、IAT、普通调用及 `__imp_` 引用。移除实际使用的库映射时在链接阶段报告缺失符号。通过 `--stats` 和产物比较验证仅改库清单时复用对象，冷暖构建使用同一份新清单生成相同字节。
 
 ### 平台库拆分验收记录
 
-在两个 macOS 目标上对比冷暖构建，替换库装载名后仍命中对象缓存，重链产物写入新装载名。删除 `write` 映射后链接器报告未定义符号。旧种子生成的 Mach-O 对象可用原目标描述重新链接并运行。Windows 的 `--import-library` 和清单的 `import-library` 生成相同的测试 EXE，普通模块程序只导入 KERNEL32。Linux 三平台交叉生成的 PE 导入回归产物与既有运行验收产物字节一致。[Mach-O 回归](tests/macho.sh) · [PE 回归](tests/pe.sh)
+在两个 macOS 目标上对比冷暖构建，替换库装载名后仍命中对象缓存，重链产物写入新装载名。删除 `write` 映射后链接器报告未定义符号。旧种子生成的 Mach-O 对象可用原目标描述重新链接并运行。Windows 的 `--import-library` 和清单的 `import-library` 生成相同的测试 EXE，普通模块程序只导入 KERNEL32。Linux 三平台交叉生成的 PE 导入回归产物与既有运行验收产物字节一致。[Mach-O 回归](../../tests/macho.sh) · [PE 回归](../../tests/pe.sh)
 
 macOS 过渡种子使用当前编译器源码及 `c473151` 的目标描述。将该提交的 macOS 目标文件和对应 Linux 规则文件放在 `$legacy_dir`，令 `$profile` 为同架构目标 ID。Linux 旧种子沿用原目标描述，直接运行三代构建。
 
@@ -72,7 +72,7 @@ cmp "$out/ccx-stage2" "$out/ccx-stage3"
 
 ### 裸机 ELF 链接验收记录
 
-`riscv64-none-lp64` 目标通过 `runtime none`、`startup none`、`entry-symbol` 和 `memory-layout` 生成静态 ELF。该模式由调用者提供入口。板级启动代码和 QEMU 系统执行验收见第 3 阶段。[裸机构建](LANGUAGE.md#裸机构建) · [布局约定](DESIGN.md#裸机-elf)
+`riscv64-none-lp64` 目标通过 `runtime none`、`startup none`、`entry-symbol` 和 `memory-layout` 生成静态 ELF。该模式由调用者提供入口。板级启动代码和 QEMU 系统执行验收见第 3 阶段。[裸机构建](../reference/language.md#裸机构建) · [布局约定](../design/compiler.md#裸机-elf)
 
 - `sh tests/bare_elf.sh ./ccx` 校验 C、IR 和构建清单入口，检查入口地址、程序头、段权限、BSS 和栈顶符号及修补后的指令和指针。负例覆盖入口错误、地址重叠和越界、对齐及重定位溢出。模块缓存回归确认调整布局后复用对象。
 - `sh tests/elf_interop.sh ./ccx` 额外检查外部 RV64 汇编入口对栈顶和 CCX 函数的重定位。与第 1 阶段编译器对比，三个 Linux 目标的 C 直接链接、对象生成、对象链接和模块构建产物逐字节相同。
@@ -137,7 +137,7 @@ make check-rv64-virt
 | 改动镜像中的初始化数据 | `rv64 virt: failed` | 退出 7 |
 | 空 BSS 且 `ccx_boot` 返回 | `rv64 virt: returned` | 停驻，3 秒超时 |
 
-普通场景的超时为 10 秒。五项原生测试还核对生成的启动指令和修补后的地址，检出 12 个变异体中的 11 个。[原生测试](tests/native/bare_elf.ccx) · [系统执行测试](tests/virt/rv64_virt.py)
+普通场景的超时为 10 秒。五项原生测试还核对生成的启动指令和修补后的地址，检出 12 个变异体中的 11 个。[原生测试](../../tests/native/bare_elf.ccx) · [系统执行测试](../../tests/virt/rv64_virt.py)
 
 使用 `6c8c7d6` 验收的各目标 Stage 3 作为种子，沿用 [第 2 阶段的三代重建命令](#裸机-elf-链接验收记录)。分别用 Stage 2 和 Stage 3 执行 `ccx build tests/virt/boot.build -o virt.elf`。五个宿主生成的镜像字节一致，SHA-256 为 `336c09a6d3f162436b268c7036a3202ab68ee188c43f237afd2566cbd91ddc95`。
 
@@ -159,9 +159,9 @@ make check-rv64-virt
 
 ### Wasm 首版验收记录
 
-`make check-wasm` 使用 wasm-tools 1.246.2 的 Core 1.0 模式和 Node.js 24.10.0 执行。Clang 的 `wasm32-unknown-unknown` 目标接受同一份结构体布局断言。CCX 检查 4 字节指针重定位、32 位常量初始化和 64 位字段对齐，并拒绝不匹配的 IR 布局标识。C 直接编译和文本 IR 往返得到相同字节。测试还覆盖 64 位整数边界、循环中的并行参数赋值、限定名导出、未定义函数和需线性内存的代码。[Wasm 验收脚本](tests/wasm.sh)
+`make check-wasm` 使用 wasm-tools 1.246.2 的 Core 1.0 模式和 Node.js 24.10.0 执行。Clang 的 `wasm32-unknown-unknown` 目标接受同一份结构体布局断言。CCX 检查 4 字节指针重定位、32 位常量初始化和 64 位字段对齐，并拒绝不匹配的 IR 布局标识。C 直接编译和文本 IR 往返得到相同字节。测试还覆盖 64 位整数边界、循环中的并行参数赋值、限定名导出、未定义函数和需线性内存的代码。[Wasm 验收脚本](../../tests/wasm.sh)
 
-原生 Wasm 套件运行 9 项测试并到达全部 52 个变异体，检出 50 个。存活项分别改变缓冲区增长策略和输出尺寸上限检查，现有测试未构造超过 4 MiB 的输出。[原生测试](tests/native/wasm.ccx)
+原生 Wasm 套件运行 9 项测试并到达全部 52 个变异体，检出 50 个。存活项分别改变缓冲区增长策略和输出尺寸上限检查，现有测试未构造超过 4 MiB 的输出。[原生测试](../../tests/native/wasm.ccx)
 
 使用 `010e512` 验收的各目标 Stage 3 作为种子，沿用 [三代重建命令](#裸机-elf-链接验收记录)。分别用 Stage 2、Stage 3 运行 `sh tests/wasm.sh COMPILER --compile-only OUTPUT_DIR`，比较生成的模块。C 输入生成的 `core.wasm` 的 SHA-256 为 `c7f5dd6384509f2f70c5e370b4caf4ea8930ed506456696f0bb0c14511fd902e`，CCX 模块清单生成的 `module.wasm` 的 SHA-256 为 `f01757566022116e807e3ca4dc01948f887ba29e8eebf201524734f758ec22b3`。
 
@@ -182,9 +182,9 @@ make check-rv64-virt
 
 ### Wasm 线性内存与链接验收记录
 
-`make check-wasm` 用 wasm-tools 1.246.2 验证 Core 1.0 模块，用 Node.js 24.10.0 执行。两个 CCX 模块通过指针读写静态数据、BSS 和栈对象，验证宽度转换、递归及栈恢复。同一用例在 Linux RV64、AArch64 和 x86-64 上执行成功。回归还检查 Wasm 内存越界、栈耗尽、独立对象的私有符号和跨对象数据重定位，以及目标不匹配、签名冲突、重复和缺失定义的诊断。[Wasm 回归](tests/wasm.sh)
+`make check-wasm` 用 wasm-tools 1.246.2 验证 Core 1.0 模块，用 Node.js 24.10.0 执行。两个 CCX 模块通过指针读写静态数据、BSS 和栈对象，验证宽度转换、递归及栈恢复。同一用例在 Linux RV64、AArch64 和 x86-64 上执行成功。回归还检查 Wasm 内存越界、栈耗尽、独立对象的私有符号和跨对象数据重定位，以及目标不匹配、签名冲突、重复和缺失定义的诊断。[Wasm 回归](../../tests/wasm.sh)
 
-冷构建生成两个对象，暖构建复用两个对象，最终模块逐字节一致。修改静态初值时复用调用方对象，修改公开函数签名时重编调用方，改变目标的 `char` 符号规则时两个对象均重新生成。原生 Wasm 套件通过 18 个测试并到达全部 109 个变异体，检出 106 个。三个存活项分别改变缓冲区增长、超限保护和链接器文本缓冲区的分配长度。[原生测试](tests/native/wasm.ccx)
+冷构建生成两个对象，暖构建复用两个对象，最终模块逐字节一致。修改静态初值时复用调用方对象，修改公开函数签名时重编调用方，改变目标的 `char` 符号规则时两个对象均重新生成。原生 Wasm 套件通过 18 个测试并到达全部 109 个变异体，检出 106 个。三个存活项分别改变缓冲区增长、超限保护和链接器文本缓冲区的分配长度。[原生测试](../../tests/native/wasm.ccx)
 
 使用 `7be9691` 验收的 Stage 3 作为同架构种子，沿用 [三代重建命令](#裸机-elf-链接验收记录)。Stage 2 和 Stage 3 字节一致。两代编译器分别运行 `sh tests/wasm.sh COMPILER --compile-only OUTPUT_DIR`，生成的 Wasm 产物逐字节一致。`memory.wasm` 与 `objects.wasm` 在五种宿主上的 SHA-256 分别为 `c5cb811decd91d7f03ac5998a9856e61257e94ad9255ee8b3c39038e077e115c` 和 `772270ba92d5c65c693298604e882e6ff2aee783d93363522d8eb77662a18ae1`。
 
@@ -198,7 +198,7 @@ make check-rv64-virt
 
 ### 第 5 阶段终审修复
 
-回归覆盖旧清单显式导出私有函数、仅改变导出项时复用已有对象，以及另一个对象对该私有函数的引用仍然报未定义。约 18 MB 的 CCX 对象可独立链接，所得模块与直接编译字节一致。相同数据通过模块清单构建时，暖构建复用对象。另验证对象读取和写入会拒绝超出 64 MiB 的输入或产物。原生套件通过 24 项测试，检出 112/115 个变异体，三个既有存活项继续登记。[Wasm 回归](tests/wasm.sh) · [原生测试](tests/native/wasm.ccx)
+回归覆盖旧清单显式导出私有函数、仅改变导出项时复用已有对象，以及另一个对象对该私有函数的引用仍然报未定义。约 18 MB 的 CCX 对象可独立链接，所得模块与直接编译字节一致。相同数据通过模块清单构建时，暖构建复用对象。另验证对象读取和写入会拒绝超出 64 MiB 的输入或产物。原生套件通过 24 项测试，检出 112/115 个变异体，三个既有存活项继续登记。[Wasm 回归](../../tests/wasm.sh) · [原生测试](../../tests/native/wasm.ccx)
 
 用上表 `2b9795b` 的 Stage 3 作为种子，沿用同一三代重建命令和 `-O0` 冷构建。各目标的 Stage 2 和 Stage 3 逐字节一致。
 
@@ -212,7 +212,7 @@ make check-rv64-virt
 
 ### 裸机与 Wasm 审核回归
 
-裸机 ELF 的 12 项原生测试检出 33/34 个变异体，覆盖地址范围、布局对齐和程序头。Wasm 的 30 项原生测试检出 173/176 个变异体，覆盖比较指令选择、访存对齐、栈帧、函数签名和导出优先级。两套用例都到达了所有变异体，已有存活项继续登记。[裸机私有函数测试](tests/native/private/elf.ccx) · [Wasm 私有函数测试](tests/native/private/wasm.ccx)
+裸机 ELF 的 12 项原生测试检出 33/34 个变异体，覆盖地址范围、布局对齐和程序头。Wasm 的 30 项原生测试检出 173/176 个变异体，覆盖比较指令选择、访存对齐、栈帧、函数签名和导出优先级。两套用例都到达了所有变异体，已有存活项继续登记。[裸机私有函数测试](../../tests/native/private/elf.ccx) · [Wasm 私有函数测试](../../tests/native/private/wasm.ccx)
 
 命令行回归检查裸机入口、启动配置和保留符号，以及 Wasm 导出选项、对象读取、对象写出和模块尺寸上限。PR #3 在 `3c3f986` 上的 Linux 作业已使用 WABT 1.0.34 校验并用 Node.js 22.23.5 执行 Wasm 用例。[GitHub CI 记录](https://github.com/chinayangxiaowei/ccx/actions/runs/47628696218)
 
@@ -228,6 +228,6 @@ make check-rv64-virt
 
 ## 提交与自举验收
 
-每个阶段形成可独立评审的提交，并在提交前运行完整 `make quality`。新增解析、布局、重定位和指令编码逻辑用原生单测及变异测试覆盖。测试随修改模块补齐正反例，执行回归分别用 QEMU 系统模拟和独立 Wasm 运行器。CCX 直接读取仓库输入，完成 ELF 与 Wasm 的编译和链接。[提交门禁](AGENTS.md#提交门禁)
+每个阶段形成可独立评审的提交，并在提交前运行完整 `make quality`。新增解析、布局、重定位和指令编码逻辑用原生单测及变异测试覆盖。测试随修改模块补齐正反例，执行回归分别用 QEMU 系统模拟和独立 Wasm 运行器。CCX 直接读取仓库输入，完成 ELF 与 Wasm 的编译和链接。[提交门禁](../../AGENTS.md#提交门禁)
 
-改动共用后端、数据布局或构建驱动时，保留已有目标回归和已验收 Linux、macOS 的三代自举，记录 Stage 2 与 Stage 3 字节比较和 SHA-256。旧种子读不懂新语法或新目标配置时，先建立并记录过渡种子。再用重建的编译器交叉生成裸机 ELF 和 Wasm，比较两代的生成结果，并在各自的运行环境复核语义。[自举流程](AGENTS.md#自举流程与迁移验收)
+改动共用后端、数据布局或构建驱动时，保留已有目标回归和已验收 Linux、macOS 的三代自举，记录 Stage 2 与 Stage 3 字节比较和 SHA-256。旧种子读不懂新语法或新目标配置时，先建立并记录过渡种子。再用重建的编译器交叉生成裸机 ELF 和 Wasm，比较两代的生成结果，并在各自的运行环境复核语义。[自举流程](../../AGENTS.md#自举流程与迁移验收)

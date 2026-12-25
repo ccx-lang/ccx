@@ -1,6 +1,27 @@
 # CCX 语言参考
 
-CCX 以 C 的声明、类型、表达式和语句为基础，加入模块、结构体方法和目标配置。本文描述当前编译器接受的模块源码。CCX 不编译 C 源码，C 编译器生成的对象可按[与 C 对象链接](#与-c-对象链接)的约定与 CCX 产物链接。项目按自身源码与运行时的需求实现语言特性，未以完整 C99 或 C11 为验收目标。编译流程和运行时见 [DESIGN.md](DESIGN.md)。
+CCX 以 C 的声明、类型、表达式和语句为基础，加入模块、结构体方法和目标配置。本文描述当前编译器接受的模块源码。CCX 不编译 C 源码，C 编译器生成的对象可按[与 C 对象链接](#与-c-对象链接)的约定与 CCX 产物链接。项目按自身源码与运行时的需求实现语言特性，未以完整 C99 或 C11 为验收目标。编译流程和运行时见 [docs/design/compiler.md](../design/compiler.md)。
+
+## 目录
+
+- [命令行版本与目标查找](#命令行版本与目标查找)
+- [第一个模块程序](#第一个模块程序)
+  - [单个模块文件](#单个模块文件)
+- [源文件与词法](#源文件与词法)
+- [模块与名称](#模块与名称)
+  - [私有定义的引用检查](#私有定义的引用检查)
+  - [目标配置](#目标配置)
+- [类型、声明与初始化](#类型声明与初始化)
+- [函数与结构体方法](#函数与结构体方法)
+  - [`impl` 块](#impl-块)
+  - [结构体内声明与 `Tag::name`](#结构体内声明与-tagname)
+  - [受管堆与借用](#受管堆与借用)
+- [表达式与语句](#表达式与语句)
+- [与 C 对象链接](#与-c-对象链接)
+  - [裸机构建](#裸机构建)
+  - [WebAssembly](#webassembly)
+- [原生单元测试](#原生单元测试)
+  - [IR 变异测试](#ir-变异测试)
 
 ## 命令行版本与目标查找
 
@@ -141,9 +162,9 @@ qualified-name      = identifier [ "::" identifier ] ;
 
 `module-part` 供把超长的模块源码按职能拆成几个文件。模块源码之后按清单顺序接上各分片，整体与拼接成的单个文件相同：私有名称、`typedef`、结构体和 `impl` 在分片之间可见，先声明后使用按拼接顺序判定，生成的产物逐字节相同。分片以同名的 `module` 声明开头，不写导入，使用模块源码中的导入。同一文件只能登记一次。诊断按分片自己的路径和行号报告。模块的 `test-source` 文件在全部分片之后解析。这条指令以后会收紧，或由语言层面的多文件模块取代。
 
-产物路径以及 `--stats`、`--coverage-map` 的输出不能与清单、目标描述、库导入清单、登记的源码或彼此相同。构建在写出任何文件前检查这些路径。`--stats=FILE` 的 `capacity <name> <used> <limit>` 行给出源码分析结束时各表的用量和上限。[输出写入与路径检查](DESIGN.md#零依赖与自举)
+产物路径以及 `--stats`、`--coverage-map` 的输出不能与清单、目标描述、库导入清单、登记的源码或彼此相同。构建在写出任何文件前检查这些路径。`--stats=FILE` 的 `capacity <name> <used> <limit>` 行给出源码分析结束时各表的用量和上限。[输出写入与路径检查](../design/compiler.md#零依赖与自举)
 
-单文件和对象链接使用 `--import-library=FILE` 添加相同格式的导入清单。模块构建及测试通过 `import-library` 登记路径。目标默认清单的路径相对于 `.target`，显式选择的清单路径相对于工作目录。生成对象时可保留尚未解析的外部符号，只在最终链接时读取库符号。[库导入格式](DESIGN.md#平台库导入清单)
+单文件和对象链接使用 `--import-library=FILE` 添加相同格式的导入清单。模块构建及测试通过 `import-library` 登记路径。目标默认清单的路径相对于 `.target`，显式选择的清单路径相对于工作目录。生成对象时可保留尚未解析的外部符号，只在最终链接时读取库符号。[库导入格式](../design/compiler.md#平台库导入清单)
 
 ### 私有定义的引用检查
 
@@ -217,7 +238,7 @@ parameter          = type-specifiers [ declarator ] ;
 
 `true` 和 `false` 是 `bool` 类型的常量，分别表示 1 和 0。与其他整型操作数一起运算时，适用通常的整型提升。`bool`、`true` 和 `false` 是保留关键字。旧的类型拼写 `_Bool` 会报错，请改用 `bool`。已有名为 `_Bool` 的标识符需要改名。宿主 C11 输出使用 `_Bool`。将布尔值隐式或显式转换为指针会报类型错误。
 
-`nullptr` 是空指针字面量，可隐式或显式转换为对象或函数的空指针。只有写成 `(bool)nullptr` 才能得到布尔值 `false`。条件、`!`、`&&` 和 `||` 的操作数，以及对 `bool` 对象的初始化、赋值、传参和返回都不接受 `nullptr`。`sizeof(nullptr)` 等于目标的指针大小。它可与指针或空指针常量做 `==`、`!=` 比较。条件表达式的一支是指针、另一支是 `nullptr` 时，结果采用指针类型。两支都是 `nullptr` 的条件表达式和结果为 `nullptr` 的逗号表达式会报错。将 `nullptr` 显式转换为目标指针类型即可保留其余操作数的求值，例如 `(++calls, (Callback)nullptr)`。算术和顺序比较拒绝直接使用该字面量。指针目前仍可接收非布尔的整数零常量。`(int)(bool)nullptr`、`(++calls, 0)` 和 `(calls = 0)` 即使求值为零，也不能用作空指针常量。整数零转换将按[语言演进计划](LANGUAGE_PLAN.md#4-指针转换)移除，空指针请写 `nullptr`。
+`nullptr` 是空指针字面量，可隐式或显式转换为对象或函数的空指针。只有写成 `(bool)nullptr` 才能得到布尔值 `false`。条件、`!`、`&&` 和 `||` 的操作数，以及对 `bool` 对象的初始化、赋值、传参和返回都不接受 `nullptr`。`sizeof(nullptr)` 等于目标的指针大小。它可与指针或空指针常量做 `==`、`!=` 比较。条件表达式的一支是指针、另一支是 `nullptr` 时，结果采用指针类型。两支都是 `nullptr` 的条件表达式和结果为 `nullptr` 的逗号表达式会报错。将 `nullptr` 显式转换为目标指针类型即可保留其余操作数的求值，例如 `(++calls, (Callback)nullptr)`。算术和顺序比较拒绝直接使用该字面量。指针目前仍可接收非布尔的整数零常量。`(int)(bool)nullptr`、`(++calls, 0)` 和 `(calls = 0)` 即使求值为零，也不能用作空指针常量。整数零转换将按[语言演进计划](../plans/language.md#4-指针转换)移除，空指针请写 `nullptr`。
 
 `nullptr` 是保留关键字，无需头文件。`nullptr_t` 可作用户定义的标识符。受管句柄和 `span` 沿用各自的空值规则。宿主 C11 输出将 `nullptr` 写成 `((void *)0)`。
 
@@ -289,9 +310,9 @@ heap int owner = observer;     // 分配仍存活时取得拥有型引用，否�
 
 赋值遵循同样的规则，先取得右侧引用，再释放左侧旧引用。弱引用可用条件表达式检查存活状态，访问元素前须取得拥有型引用并检查其是否为空。`heap` 与 `weak heap` 句柄都占 8 字节。
 
-`heap int data[3] = {1, 2};` 使用普通数组的花括号初始化规则，长度须是正的整数常量表达式。分配成功后直接写入初值，省略项补零，初值过多报错。分配失败时句柄为空，初值表达式跳过求值。堆分配按构建清单链接运行时。macOS 可选用仓库提供的宿主分配器，其他原生目标由清单提供符合接口约定的分配器。[macOS 清单](tests/language/managed_heap_macos.build) · [自定义分配器示例](tests/language/managed_heap_allocator.build)
+`heap int data[3] = {1, 2};` 使用普通数组的花括号初始化规则，长度须是正的整数常量表达式。分配成功后直接写入初值，省略项补零，初值过多报错。分配失败时句柄为空，初值表达式跳过求值。堆分配按构建清单链接运行时。macOS 可选用仓库提供的宿主分配器，其他原生目标由清单提供符合接口约定的分配器。[macOS 清单](../../tests/language/managed_heap_macos.build) · [自定义分配器示例](../../tests/language/managed_heap_allocator.build)
 
-`span T` 可作自动变量或函数形参。它借用命名数组、堆所有者和其他视图，支持受检查的下标、`span_size` 与 `span_sub`。通过裸指针访问的数组没有可用于绑定 `span` 的长度保证。数组视图可以单文件编译。结构体可以包含受管句柄，按声明逆序清理字段，也可以通过 CCX 函数返回转交。含受管字段的结构体在初值中引用自身会报错。使用受管类型的清单可用 `--emit=host-c` 将已选模块投影为同一个 C 编译单元。[语法设计](MEMORY_PRIMITIVES_DESIGN.md)
+`span T` 可作自动变量或函数形参。它借用命名数组、堆所有者和其他视图，支持受检查的下标、`span_size` 与 `span_sub`。通过裸指针访问的数组没有可用于绑定 `span` 的长度保证。数组视图可以单文件编译。结构体可以包含受管句柄，按声明逆序清理字段，也可以通过 CCX 函数返回转交。含受管字段的结构体在初值中引用自身会报错。使用受管类型的清单可用 `--emit=host-c` 将已选模块投影为同一个 C 编译单元。[语法设计](../design/managed-heap.md)
 
 `foreach (item in items)` 从前向后遍历 `span` 或强堆所有者。范围表达式进入循环时求值一次，空范围跳过循环体。`item` 借用当前元素，作用域限于本轮，写入可修改的元素会更新原存储。`foreach (i, item in items)` 同时绑定从零开始的只读 `unsigned long long` 下标。迭代期间必须保持源对象存活。
 
@@ -360,7 +381,7 @@ export int next(int value) {
 }
 ```
 
-`increment` 可由同一清单中的另一个模块用 `extern "C"` 定义。也可由目标平台的 C 编译器生成实现对象，再和 CCX 生成的对象一起交给 `ccx --input=obj --emit=exe`。跨对象调用的符号、类型布局及调用约定须匹配。可接受的 ELF 和 Mach-O 对象及重定位范围见 [对象与链接设计](DESIGN.md#从机器码到可执行文件)。
+`increment` 可由同一清单中的另一个模块用 `extern "C"` 定义。也可由目标平台的 C 编译器生成实现对象，再和 CCX 生成的对象一起交给 `ccx --input=obj --emit=exe`。跨对象调用的符号、类型布局及调用约定须匹配。可接受的 ELF 和 Mach-O 对象及重定位范围见 [对象与链接设计](../design/compiler.md#从机器码到可执行文件)。
 
 ### 裸机构建
 
@@ -384,7 +405,7 @@ memory-layout tests/targets/bare_elf.layout
 module app app.ccx
 ```
 
-使用入口代码时可声明 `extern "C" char __bss_start, __bss_end, __stack_top;`，取各符号的地址作为边界。选择 `startup none` 时由调用者提供入口。原生测试执行和覆盖率插桩要求宿主目标。[裸机 ELF 布局](DESIGN.md#裸机-elf)
+使用入口代码时可声明 `extern "C" char __bss_start, __bss_end, __stack_top;`，取各符号的地址作为边界。选择 `startup none` 时由调用者提供入口。原生测试执行和覆盖率插桩要求宿主目标。[裸机 ELF 布局](../design/compiler.md#裸机-elf)
 
 构建 QEMU RV64 `virt` 程序时，可在清单中使用 `startup rv64.virt`，将 `entry-symbol` 设为 `_start`。CCX 生成这个入口，并在初始化栈和 BSS 后调用应用的 `extern "C" void ccx_boot(void)`。单文件模块或文本 IR 也可用 `--startup=rv64.virt`。以下命令使用仓库内的板级布局及测试运行时。
 
@@ -393,7 +414,7 @@ module app app.ccx
 make check-rv64-virt
 ```
 
-应用可通过自己的运行时结束执行。若 `ccx_boot` 返回，启动桩会原地停驻。[RV64 virt 验收记录](FREESTANDING_WASM_PLAN.md#rv64-virt-启动验收记录)
+应用可通过自己的运行时结束执行。若 `ccx_boot` 返回，启动桩会原地停驻。[RV64 virt 验收记录](../plans/freestanding-wasm.md#rv64-virt-启动验收记录)
 
 ### WebAssembly
 
@@ -406,7 +427,7 @@ make check-rv64-virt
 
 选项 `--wasm-export=NAME=SYMBOL` 和清单指令 `wasm-export NAME SYMBOL` 都可重复。用 `app.math::answer` 指定 CCX 模块中的函数，用 `@memory` 显式导出线性内存。Wasm 导出可显式选择私有函数，源码中的 `export` 控制 CCX 模块间可见性。链接多个对象时，导出表优先选择同名公开定义，其次选择唯一的同名私有定义。
 
-以 `--emit=obj` 从单文件模块、文本 IR 或构建清单生成 CCX Wasm 对象，再用 `--target=wasm32-none --emit=exe` 链接并指定导出项。每个对象携带目标、布局和符号类型，可用 CCX 链接其他采用同一布局的 CCX Wasm 对象。模块清单生成可执行文件时可用 `--cache-dir` 保存每个模块的对象与接口。[构建清单示例](tests/wasm/memory.build) · [Wasm 后端设计](DESIGN.md#webassembly)
+以 `--emit=obj` 从单文件模块、文本 IR 或构建清单生成 CCX Wasm 对象，再用 `--target=wasm32-none --emit=exe` 链接并指定导出项。每个对象携带目标、布局和符号类型，可用 CCX 链接其他采用同一布局的 CCX Wasm 对象。模块清单生成可执行文件时可用 `--cache-dir` 保存每个模块的对象与接口。[构建清单示例](../../tests/wasm/memory.build) · [Wasm 后端设计](../design/compiler.md#webassembly)
 
 ```sh
 ./ccx --target=wasm32-none --emit=obj provider.ccx -o build/provider.o
@@ -414,7 +435,7 @@ make check-rv64-virt
 ./ccx --target=wasm32-none --emit=exe --wasm-export=run=run build/consumer.o build/provider.o -o build/app.wasm
 ```
 
-间接调用、函数指针、聚合按值调用 ABI、标准 Wasm 可重定位对象互操作和 WASI 留待后续阶段。[WebAssembly 计划](FREESTANDING_WASM_PLAN.md#5-补齐-wasm-线性内存和跨模块链接)
+间接调用、函数指针、聚合按值调用 ABI、标准 Wasm 可重定位对象互操作和 WASI 留待后续阶段。[WebAssembly 计划](../plans/freestanding-wasm.md#5-补齐-wasm-线性内存和跨模块链接)
 
 ## 原生单元测试
 
@@ -451,7 +472,7 @@ void rejects_unterminated_comment(void) {
 }
 ```
 
-用 `ccx test MANIFEST` 编译并运行，测试构建使用模块源码。`--list` 列出测试全名。`--timeout-ms=N` 设置单个测试的运行时限，从测试程序写下启动记录、开始执行该测试时算起，默认 10000 毫秒。`--start-timeout-ms=N` 另行限制从创建进程到写下启动记录的时间，默认 10000 毫秒，超出时报告框架错误 `the test program did not start: timeout`，驱动在启动时限之后才看到的启动记录也按未启动处理。进程创建、装载、macOS 首次运行新程序时的签名检查和运行器自身的启动因此只计入启动时限。变异运行另按原逻辑耗时缩短运行时限，见下文。`--target-file=FILE` 可覆盖目标描述，交叉执行时可通过 `--runner=PROGRAM` 指定运行器，运行器收到测试程序及其参数。普通测试可用 `--coverage-map=FILE` 生成覆盖率映射，并在测试目录为各工作进程生成独立计数文件。[原生覆盖率](DESIGN.md#ccx-原生覆盖率)
+用 `ccx test MANIFEST` 编译并运行，测试构建使用模块源码。`--list` 列出测试全名。`--timeout-ms=N` 设置单个测试的运行时限，从测试程序写下启动记录、开始执行该测试时算起，默认 10000 毫秒。`--start-timeout-ms=N` 另行限制从创建进程到写下启动记录的时间，默认 10000 毫秒，超出时报告框架错误 `the test program did not start: timeout`，驱动在启动时限之后才看到的启动记录也按未启动处理。进程创建、装载、macOS 首次运行新程序时的签名检查和运行器自身的启动因此只计入启动时限。变异运行另按原逻辑耗时缩短运行时限，见下文。`--target-file=FILE` 可覆盖目标描述，交叉执行时可通过 `--runner=PROGRAM` 指定运行器，运行器收到测试程序及其参数。普通测试可用 `--coverage-map=FILE` 生成覆盖率映射，并在测试目录为各工作进程生成独立计数文件。[原生覆盖率](../design/compiler.md#ccx-原生覆盖率)
 
 普通单测可用 `ccx test MANIFEST -O1` 验证优化后的行为，沿用 `ccx build -O1` 的 IR 优化序列。默认使用 `-O0`。带 `--list`、`--mutate` 或 `--coverage-map` 的测试命令只接受 `-O0`，与 `-O1` 同用时报错。
 
@@ -473,7 +494,7 @@ void rejects_unterminated_comment(void) {
 | 1 | 有测试失败，或者检出率低于 `--min-mutation-score`。 |
 | 2 | 用法、清单、编译或链接错误，或者测试框架故障。 |
 
-[仓库原生测试示例](tests/native/bytes.build)
+[仓库原生测试示例](../../tests/native/bytes.build)
 
 ### IR 变异测试
 
@@ -554,6 +575,6 @@ void compares_different_bytes(void) {
 
 变异运行的时限由原逻辑推导。每个测试取它在原逻辑运行中耗时的 K 倍，至少 200 毫秒，至多 `--timeout-ms`。原逻辑耗时包含测量当时的主机争用。变异体较多时，实际并行数可能高于原逻辑运行。K 由 `--timeout-multiplier=K` 指定，默认 10，为 0 时变异运行也使用 `--timeout-ms`。超过推导时限的运行以四倍时限复核一次，仍不超过 `--timeout-ms`，复核启动后也超时才记为 `timeout` 检出，此时是否到达变异位置以首次运行为准，因为繁忙主机上的复核可能还没执行到该位置。复核未在启动时限内启动时不能说明变异体的行为，记为 `ERROR`。若首次运行在到达变异位置前就已超时，复核使用完整的 `--timeout-ms`。复核降低负载波动造成误判的概率。复核运行的结果记录和输出写入 `result-测试编号-变异编号.retry` 及其 `.stdout`、`.stderr`。复核的次数和其中按时结束的次数随主机负载变化，只统计判定用到的运行，与进程数和提前运行而未用到的运行次数一起只写在 `mutation.log` 的 `Time:` 行。原逻辑耗时与运行时限一样从启动记录算起，不含进程启动，各次运行的启动都受 `--start-timeout-ms` 限制。
 
-IR 的块数、操作数或 SSA 定义达到容量前会自动拆批。字符串替换还按全局对象数和只读数据段的剩余空间拆批。单个替换超出剩余空间时，诊断指出该字面量的位置。`--mutation-batch-size=N` 可设置每个测试二进制包含的变异数上限，`--min-mutation-score=PERCENT` 可为检出率设置门槛。[仓库字节模块测试](tests/native/bytes.ccx) · [算子组示例](tests/native/operators.ccx) · [按需算子组示例](tests/native/operators_batch1.ccx) · [第 2 批算子组示例](tests/native/operators_batch2.ccx) · [第 3 批算子组示例](tests/native/operators_batch3.ccx) · [变异测试设计](TESTING_PLAN.md)
+IR 的块数、操作数或 SSA 定义达到容量前会自动拆批。字符串替换还按全局对象数和只读数据段的剩余空间拆批。单个替换超出剩余空间时，诊断指出该字面量的位置。`--mutation-batch-size=N` 可设置每个测试二进制包含的变异数上限，`--min-mutation-score=PERCENT` 可为检出率设置门槛。[仓库字节模块测试](../../tests/native/bytes.ccx) · [算子组示例](../../tests/native/operators.ccx) · [按需算子组示例](../../tests/native/operators_batch1.ccx) · [第 2 批算子组示例](../../tests/native/operators_batch2.ccx) · [第 3 批算子组示例](../../tests/native/operators_batch3.ccx) · [变异测试设计](../design/native-tests.md)
 
 变异编号按清单中全部 `#mutate` 范围统一枚举，与 `--filter` 和批次大小无关。相同的编译器、源码和目标输入下，同一编号始终指向同一处变异。`--filter` 只决定运行哪些测试，不含所选测试变异体的批次不编译。报告为每个批次记录编号区间和对应的测试程序，例如 `Mutation batch 2: IDs 6-10 (batch-2/suite)`。测试程序拒绝不属于本批次的编号，以退出状态 `125` 报告启动错误。

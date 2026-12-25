@@ -86,6 +86,8 @@ build/unit: $(UNIT_VIEWS) $(CORE_SOURCES) $(addsuffix .deps.h,$(UNIT_VIEWS) $(CO
 
 check: ccx build/unit
 	./build/unit
+	$(PYTHON) tests/tools/doc_links_test.py
+	$(PYTHON) tools/doc_links.py
 	$(PYTHON) tests/tools/benchmark_pair_test.py
 	$(PYTHON) tests/tools/performance_verdict_test.py
 	$(PYTHON) tests/tools/performance_build_test.py

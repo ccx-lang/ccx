@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Checks that tools/hooks/pre-commit accepts a recorded tree or a change to Markdown files only, whose
-staged change fragments it checks, and that a staged code change carries its performance record."""
+staged document links and change fragments it checks, and that a staged code change carries its
+performance record."""
 
 import json
 import os
@@ -13,7 +14,8 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 HOOK = ROOT / "tools" / "hooks" / "pre-commit"
-TOOLS = ("performance_records.py", "performance_build.py", "performance_verdict.py", "benchmark_bootstrap.py")
+TOOLS = ("performance_records.py", "performance_build.py", "performance_verdict.py", "benchmark_bootstrap.py",
+         "doc_links.py")
 sys.path.insert(0, str(ROOT / "tools"))
 from performance_records import measured_tree
 sys.path.insert(0, str(ROOT / "tests" / "tools"))
@@ -185,6 +187,28 @@ class PreCommitTest(HookRepository):
         result = subprocess.run(["sh", str(HOOK)], cwd=self.repo, env=self.env, capture_output=True, text=True)
         self.assertEqual(result.returncode, 1)
         self.assertEqual(self.hook(), 0)
+
+    def test_checks_staged_document_links(self):
+        self.commit()
+        self.write("docs/guide.md", "[缺失](missing.md)\n")
+        self.git("add", "-A")
+        result = self.staged_hook()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("docs/guide.md:1: missing file: missing.md", result.stderr)
+        # The staged document counts, not the one in the working tree.
+        self.write("docs/guide.md", "[说明](../README.md)\n")
+        self.assertEqual(self.staged_hook().returncode, 1)
+        self.assertEqual(self.hook(), 0)
+
+    def test_checks_links_into_a_deleted_document(self):
+        self.write("docs/guide.md", "# 用法\n")
+        self.write("README.md", "[用法](docs/guide.md#用法)\n")
+        self.commit()
+        (self.repo / "docs" / "guide.md").unlink()
+        self.git("add", "-A")
+        result = self.staged_hook()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("README.md:1: missing file: docs/guide.md#用法", result.stderr)
 
 
 class QualityRecordTest(HookRepository):

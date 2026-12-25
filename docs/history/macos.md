@@ -1,6 +1,6 @@
 # macOS ARM64 原生输出与自举计划
 
-本文保留 macOS ARM64 的实现计划与验收记录。当前 ARM64 和 x86-64 macOS 目标均可从 CCX 种子重建。重建产物可直接把 C、CCX 模块和文本 IR 编译成 macOS 可执行文件。[当前自举流程](DESIGN.md#macos-自举) · [对象与链接设计](DESIGN.md#从机器码到可执行文件)
+本文保留 macOS ARM64 的实现计划与验收记录。当前 ARM64 和 x86-64 macOS 目标均可从 CCX 种子重建。重建产物可直接把 C、CCX 模块和文本 IR 编译成 macOS 可执行文件。[当前自举流程](../design/compiler.md#macos-自举) · [对象与链接设计](../design/compiler.md#从机器码到可执行文件)
 
 ## 完成条件
 
@@ -26,7 +26,7 @@
 
 ## 3. 用 CCX 实现 Darwin 运行时
 
-- 复用 [宿主运行时](runtime/host.ccx) 的诊断和缓存策略。用版本化绑定描述 `libSystem` 所需符号、系统类型布局和常量，通过 CCX 的 `extern "C"` 调用。先覆盖内存分配、文件读写、目录及权限、原子缓存发布、单调时钟、可执行路径和退出。
+- 复用 [宿主运行时](../../runtime/host.ccx) 的诊断和缓存策略。用版本化绑定描述 `libSystem` 所需符号、系统类型布局和常量，通过 CCX 的 `extern "C"` 调用。先覆盖内存分配、文件读写、目录及权限、原子缓存发布、单调时钟、可执行路径和退出。
 - 在 macOS 的自举清单中链接 Darwin 运行时。入口按 Darwin 装载约定传递 `argc` 和 `argv`，并从 `main` 返回退出状态。用系统链接器验证运行时对象和完整的编译器模块集合。
 - 用同一套绑定支持宿主测试时，迁移 `host_platform.c` 剩余的平台包装。用 macOS 与 Linux 的宿主 `make check` 核对诊断、权限、缓存和路径行为后，再删除该文件。
 
@@ -48,7 +48,7 @@
 
 ## 提交与验证
 
-每个可独立验证的阶段分别提交，机械重构、目标实现、对应测试和设计更新按范围组织。每次提交前对拟提交内容运行完整的 `make quality`，同时运行该阶段新增的 macOS 验收。LLVM 和 Apple 工具链用于开发门禁与对拍。现有 Linux 原生覆盖率继续回归，macOS 原生计数输出按 [待办清单](TODO.md#原生覆盖率) 跟踪。[门禁规则](AGENTS.md#提交门禁)
+每个可独立验证的阶段分别提交，机械重构、目标实现、对应测试和设计更新按范围组织。每次提交前对拟提交内容运行完整的 `make quality`，同时运行该阶段新增的 macOS 验收。LLVM 和 Apple 工具链用于开发门禁与对拍。现有 Linux 原生覆盖率继续回归，macOS 原生计数输出按 [待办清单](../plans/todo.md#原生覆盖率) 跟踪。[门禁规则](../../AGENTS.md#提交门禁)
 
 参考环境已验证 macOS 15.7.2、SDK 26.1 和 Apple Silicon 上的对象链接与签名检查。用 `xcrun clang -arch arm64` 编译参考对象，再用 `xcrun ld` 链接，产物运行返回 42，`otool` 显示 `MH_EXECUTE` 和系统 `libSystem` 依赖，`codesign --verify --strict` 通过。该记录用于第 2 阶段对拍。
 
@@ -57,4 +57,4 @@
 - `40403f6` 完成对象格式选择、AArch64 规则复用、Darwin ABI 与 Mach-O 对象输出。固定用例的三个 Linux ELF 与迁移前字节一致。原生 Mac 上由 Apple `ld` 验证跨对象地址和双向 ABI 调用。
 - `ddac5bc` 将 Linux 宿主与 Darwin 绑定迁到 CCX，接通 macOS 自举清单。由 CCX 生成完整编译器对象，再由 Apple `ld` 链接的编译器通过 macOS 本机回归。
 - `2eff4b3` 将函数容量从 512 增至 1024。Linux 的过渡种子由 `40403f6` 已验收的 AArch64 Stage 3 用该版本源码分别交叉构建。
-- 内置 Mach-O 链接在 macOS 15.7.2 完成三阶段自举，两代后续产物字节一致并通过签名与运行回归。验证工具通过 Darwin 进程事件核对每轮重建，目标运行时依赖为系统 `dyld` 与 `libSystem`。Linux 静态与 Mach-O 目标继续由同一个 CCX 二进制生成。[验证命令](DESIGN.md#macos-自举)
+- 内置 Mach-O 链接在 macOS 15.7.2 完成三阶段自举，两代后续产物字节一致并通过签名与运行回归。验证工具通过 Darwin 进程事件核对每轮重建，目标运行时依赖为系统 `dyld` 与 `libSystem`。Linux 静态与 Mach-O 目标继续由同一个 CCX 二进制生成。[验证命令](../design/compiler.md#macos-自举)

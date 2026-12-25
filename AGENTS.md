@@ -2,11 +2,11 @@
 
 ## 项目目标与当前状态
 
-本项目设计可自举的 CCX 语言及其编译器。CCX 沿用 C 的声明、类型、表达式和语句，加入模块与结构体方法。CCX 模块和文本 IR 共用后端，后端按目标描述直接生成机器码，并通过内置链接器生成 Linux 静态 ELF 或 macOS Mach-O。C 源码由 C 编译器编译，其对象可与 CCX 产物链接。[LANGUAGE.md](LANGUAGE.md) 描述当前源码语法与语义。[DESIGN.md](DESIGN.md) 定义 IR、目标描述和自举路线。修改语义或接口时，同步更新相关文档和验收用例。
+本项目设计可自举的 CCX 语言及其编译器。CCX 沿用 C 的声明、类型、表达式和语句，加入模块与结构体方法。CCX 模块和文本 IR 共用后端，后端按目标描述直接生成机器码，并通过内置链接器生成 Linux 静态 ELF 或 macOS Mach-O。C 源码由 C 编译器编译，其对象可与 CCX 产物链接。[docs/reference/language.md](docs/reference/language.md) 描述当前源码语法与语义。[docs/design/compiler.md](docs/design/compiler.md) 定义 IR、目标描述和自举路线。修改语义或接口时，同步更新相关文档和验收用例。
 
 小端 Linux 上的 RV64IM/LP64、AArch64/AAPCS64 和 x86-64/SysV 均已通过静态自举验收。运行 `python3 tools/bootstrap_linux.py SEED OUTPUT_DIR --target TARGET` 在对应 Linux 环境验证三代重建、进程边界、静态产物与两代语义，RV64 可经 binfmt_misc 注册的 QEMU 运行。宿主版可用 `make` 构建。`make check` 验证机器码和静态 ELF，在对应 Linux 宿主直接运行生成程序，也可用 `QEMU_RISCV64`、`QEMU_AARCH64` 或 `QEMU_X86_64` 指定运行器。其余 CLI 以本仓库当前实现为准。
 
-macOS ARM64 与 x86-64 目标使用 [bootstrap-macos.ccx](bootstrap-macos.ccx) 自举。运行 `python3 tools/bootstrap_macos.py SEED OUTPUT_DIR` 验证 ARM64 三代重建、进程边界、签名与语义。验证 x86-64 时使用对应架构的种子并加 `--target x86-64-macos-lp64`，Apple Silicon 上经 Rosetta 运行。`make check` 包含两个 Mach-O 目标的交叉生成回归，并在支持相应架构的 macOS 上执行产物。[macOS 自举流程](DESIGN.md#macos-自举)
+macOS ARM64 与 x86-64 目标使用 [bootstrap-macos.ccx](bootstrap-macos.ccx) 自举。运行 `python3 tools/bootstrap_macos.py SEED OUTPUT_DIR` 验证 ARM64 三代重建、进程边界、签名与语义。验证 x86-64 时使用对应架构的种子并加 `--target x86-64-macos-lp64`，Apple Silicon 上经 Rosetta 运行。`make check` 包含两个 Mach-O 目标的交叉生成回归，并在支持相应架构的 macOS 上执行产物。[macOS 自举流程](docs/design/compiler.md#macos-自举)
 
 ## 实现约束
 
@@ -26,9 +26,60 @@ macOS ARM64 与 x86-64 目标使用 [bootstrap-macos.ccx](bootstrap-macos.ccx) �
 | 超过 1000 行 | 新增的职能放进新的分片，不再扩充原文件。 |
 | 超过 1500 行 | 先按职能拆分，再加入新功能。`make quality` 拒绝这样的文件。 |
 
-拆分只在现有的连续边界处切开，分片按清单顺序拼接后与原文件相同。用同一编译器构建拆分前后的源码，五个目标的产物应逐字节相同。少量夹在别处的函数先原地保留，在 PR 中注明；确实需要挪动的代码单独提交，改为按函数比对优化后的 IR 并运行性能门禁。拆分 PR 每次处理一个文件，列出各分片的职能，同步列出该模块的全部清单、[DESIGN.md](DESIGN.md) 的分片说明和指向原文件的文档链接。
+拆分只在现有的连续边界处切开，分片按清单顺序拼接后与原文件相同。用同一编译器构建拆分前后的源码，五个目标的产物应逐字节相同。少量夹在别处的函数先原地保留，在 PR 中注明；确实需要挪动的代码单独提交，改为按函数比对优化后的 IR 并运行性能门禁。拆分 PR 每次处理一个文件，列出各分片的职能，同步列出该模块的全部清单、[docs/design/compiler.md](docs/design/compiler.md) 的分片说明和指向原文件的文档链接。
 
 模块内的新职能用 `module-part` 分片。主文件保留模块头、导入和公共状态，分片放在与主文件同名的目录。分片共享模块的私有名称，不能用来绕开模块边界。一项职能有独立的接口、其他模块只经导出声明使用它、且导入不形成环时，才新建模块，并登记进引用它的全部清单。
+
+## 文档
+
+### 存放位置
+
+根目录只保留 `README.md`、`LICENSE`、`CHANGELOG.md` 和 `AGENTS.md` 四份文档，变更片段放在 `changes/`，其余文档都放在 `docs/` 下。按文档的性质选择位置：
+
+| 位置 | 内容 |
+| --- | --- |
+| `docs/reference/` | 现状和用法，例如语言参考 |
+| `docs/design/` | 原理和契约 |
+| `docs/plans/` | 尚未完成的工作 |
+| `docs/history/` | 已完成的计划和记录，只存档 |
+| `docs/` | 发布、CI 等协作流程 |
+
+一份文档只有一种性质。文件名用小写英文，单词之间用连字符。超过约 60 KB 的文档不再加入新主题，新主题另建文件，现存超限的文档在后续整理中按主题拆分。
+
+### 索引与目录
+
+- `docs/` 下的每份文档都登记在最近的索引中，即所在目录或上级目录的 `README.md`。[文档索引](docs/README.md)是总索引，每份文档一行，写明性质和内容。
+- 一个主题拆成多份文档，或者一个目录下的文档多到总索引难以浏览时，在该目录建 `README.md` 作为这一组的索引，并把它登记到上级索引。
+- 超过 30 KB 的文档在第一个二级标题之前放「目录」一节，列出全部二级标题，三级标题按需列出。`docs/history/` 中的文档除外。
+
+### 何时更新
+
+改变文档描述的行为、接口或流程时，在同一个提交里更新文档，与代码和测试一起评审。按改动找到描述它的文档：
+
+| 改动 | 更新 |
+| --- | --- |
+| 语言语法、语义和诊断 | [语言参考](docs/reference/language.md)。不兼容的改动在 `changes/` 片段中写明迁移方式 |
+| 命令行、构建清单、目标描述等用户直接使用的接口 | 描述该接口的参考或设计文档，以及 `README.md` 中受影响的示例 |
+| IR、优化、代码生成、对象与链接、运行时和构建驱动的契约 | `docs/design/` 中对应的章节 |
+| 门禁和 CI 检查的增删或移动 | [CI 测试矩阵](docs/ci.md)和[开发门禁](docs/design/compiler.md#开发门禁)。协作规则随之变化时同时改 `AGENTS.md` |
+| 版本与发布流程 | [发布文档](docs/release.md) |
+| 计划或待办中的事项完成、取消或改变范围 | 对应的计划文档：勾选、删除或改写该项。仍然有效的约定并入参考或设计文档 |
+| 发现需要以后处理的工作 | [待办清单](docs/plans/todo.md)或对应的计划 |
+
+整份计划完成时，在同一个 PR 里把仍然有效的约定并入参考或设计文档，再把计划移到 `docs/history/`。发现文档与实现不一致时，先确认哪一方是对的：实现正确就修正文档，实现有误就按缺陷修复，并在同一个提交里更新文档。
+
+### 怎样更新
+
+- 原地改写描述过时行为的段落，删除不再成立的内容，不在末尾追加“现在改为……”。参考和设计文档读起来始终是当前状态。
+- 改动的原因、经过和验证结果写在提交说明和 PR 正文里，面向用户的变化写进 `changes/` 片段。文档不记录实施进度。
+- 增删或改名二级标题时，同步更新文档开头的目录。新增、移动或删除文档时，同步更新所在的索引。
+- `docs/history/` 中的文档不再修改，只在文件移动后修正链接路径。
+- 修改文档中的示例或命令时，按[契约与回归防护](#契约与回归防护)用当前编译器执行受影响的整条命令链，并检查产物。
+- 正文用中文，代码、命令、路径和标识符放在反引号里。
+
+### 链接
+
+用相对链接指向文件或标题，不用行号链接。要指向某个函数时，链接到它所在的文件，并在链接文字中写出函数名。代码、脚本和工作流注释引用文档时，写从仓库根开始的路径。移动文件或修改被链接的标题时，同步更新所有引用。`make check`、`make quality` 和提交钩子运行[链接检查](tools/doc_links.py)，拒绝失效的链接。
 
 ## 优化链路的跨层规则
 
@@ -42,7 +93,7 @@ meta 事实只用于证明运行时检查冗余和改进诊断。消费者要明
 
 接入新消费者前，先沿现有种类、锚点和变换通知验证该信息的传播契约。现有机制能表达契约时，在相关层补接入。现有机制缺少所需的身份、失效、查询、序列化或降低能力时，补足对应的公共机制，并在首次跨越的边界验收。完善范围由这项真实需求决定。
 
-在改动所跨越的边界核对源对象、复制或移动后的归属及失效行为。对事实和提示，按受影响的目标与优化档比较编译期接受和拒绝、程序结果及必要检查的陷入。经过缓存、内联或产物链接时，核对相应的冷暖行为、编号重映射和实际地址。纯重构继续按既有契约对拍字节与变异结果。[meta 架构与实施边界](META_DESIGN.md#当前实现边界) · [迁移验收](OPTIMIZATION_PLAN.md#meta-迁移验收)
+在改动所跨越的边界核对源对象、复制或移动后的归属及失效行为。对事实和提示，按受影响的目标与优化档比较编译期接受和拒绝、程序结果及必要检查的陷入。经过缓存、内联或产物链接时，核对相应的冷暖行为、编号重映射和实际地址。纯重构继续按既有契约对拍字节与变异结果。[meta 架构与实施边界](docs/design/meta.md#当前实现边界) · [迁移验收](docs/plans/optimization.md#meta-迁移验收)
 
 ## 实现顺序与验收
 
@@ -83,7 +134,7 @@ meta 事实只用于证明运行时检查冗余和改进诊断。消费者要明
 
 `ccx` 的编译速度以冻结基准为准，不得变慢。`-O0` 和 `-O1` 的编译时间没有例外，会拖慢编译或用体积换速度的变换不得放进 `-O1`，`-O1` 对齐 clang `-O1`。拆分出 `-O2` 后，只有提升 `-O2` 产物速度的改动可以拖慢 `-O2` 的编译：单次不超过 +2%，累计不超过 +5%，累计额度用完后先把编译速度提回来。PR 按档位列出单次和累计两项编译时间变化。
 
-门禁记录随改动提交进仓库，历史最快版本由工具从这些记录推出。未通过的尝试也随后续提交入库，不得修改或删除已提交的记录。优化 PR 不修改门禁参数、用例列表或规模，这类改动单独提 PR。不自行编写计时脚本代替门禁结论，也不手动反复重跑、挑选结果，复测由工具执行。规则、记录格式和运行方法见[本机性能门禁](tests/CI.md#本机性能门禁)。
+门禁记录随改动提交进仓库，历史最快版本由工具从这些记录推出。未通过的尝试也随后续提交入库，不得修改或删除已提交的记录。优化 PR 不修改门禁参数、用例列表或规模，这类改动单独提 PR。不自行编写计时脚本代替门禁结论，也不手动反复重跑、挑选结果，复测由工具执行。规则、记录格式和运行方法见[本机性能门禁](docs/ci.md#本机性能门禁)。
 
 修改堆引用规则时，用分配器记录实际释放次数，覆盖复制后源仍可用、唯一所有者存活时提升、观察引用失效、槽位复用和自赋值。用跨目标的分配器夹具覆盖这些生命周期。
 
@@ -132,9 +183,9 @@ meta 事实只用于证明运行时检查冗余和改进诊断。消费者要明
 ## 自举流程与迁移验收
 
 1. 在源码根目录固定提交、架构、种子 SHA-256、目标包及其引用文件、运行时清单和构建参数。选用能接受该版本源码与目标描述的已验收种子。新增语法、目标 DSL 或对象约定跨越种子能力时，先用旧种子可处理的源码构建过渡种子。记录每一跳的提交、命令和摘要。
-2. 以干净输出目录从种子生成 Stage 1，用 Stage 1 生成 Stage 2，再用 Stage 2 生成 Stage 3。三个阶段使用相同的源码、清单、目标包和构建参数，独立重建验收使用冷构建。Linux 默认清单是 [bootstrap.ccx](bootstrap.ccx)，在对应 Linux 环境运行，或用对应 QEMU 用户态运行器启动种子和各代编译器。[自举命令](DESIGN.md#零依赖与自举)
+2. 以干净输出目录从种子生成 Stage 1，用 Stage 1 生成 Stage 2，再用 Stage 2 生成 Stage 3。三个阶段使用相同的源码、清单、目标包和构建参数，独立重建验收使用冷构建。Linux 默认清单是 [bootstrap.ccx](bootstrap.ccx)，在对应 Linux 环境运行，或用对应 QEMU 用户态运行器启动种子和各代编译器。[自举命令](docs/design/compiler.md#零依赖与自举)
 3. 用 `cmp` 比较 Stage 2 和 Stage 3 的原始字节，记录两代 SHA-256。用两代分别执行单文件模块、模块清单和文本 IR 的正反例，覆盖同目标运行与跨目标生成。运行时改动另测启动参数、退出状态、文件读写、内存和缓存。缓存改动单独验证冷暖构建产物一致及目标或接口改变时失效。
-4. 对独立重建记录进程追踪，核对构建未调用编译器、汇编器、链接器、签名器或宿主 C 投影等外部构建步骤。Linux 用 ELF 程序头和动态段验证产物无动态解释器和共享库依赖。macOS 按计划验证 Mach-O 装载、签名及系统 `dyld`、`libSystem` 依赖。[macOS 自举验收](MACOS_PLAN.md#5-验收-macos-自举)
+4. 对独立重建记录进程追踪，核对构建未调用编译器、汇编器、链接器、签名器或宿主 C 投影等外部构建步骤。Linux 用 ELF 程序头和动态段验证产物无动态解释器和共享库依赖。macOS 按计划验证 Mach-O 装载、签名及系统 `dyld`、`libSystem` 依赖。[macOS 自举验收](docs/history/macos.md#5-验收-macos-自举)
 
 迁移时随实现一起检查这些输入和验收入口。
 
@@ -182,9 +233,9 @@ meta 事实只用于证明运行时检查冗余和改进诊断。消费者要明
 
 ## 提交门禁
 
-- 每次创建 Git 提交前，必须对拟提交内容运行完整的 `make quality` 并通过。门禁按被测内容的 git tree 记录通过结果，启用 `git config core.hooksPath tools/hooks` 后，没有通过记录的暂存内容无法提交。相对 HEAD 只改动 Markdown 文件的提交不需要运行门禁。门禁只读取其中 `changes/` 下的变更片段，这类提交改动片段时，钩子用 `python3 tools/changelog.py check --tree` 校验暂存的片段。完整门禁包括 `src/` 与 `runtime/` 的源码行数上限、CCX 单元测试、CCX 原生单元测试与 IR 变异测试、RV64 Linux 执行回归、RV64 `virt` 的 QEMU 系统执行回归、Wasm 独立验证与执行回归、IR 指令回归、Clang 结构体布局对拍、LLVM 行与分支覆盖率、libFuzzer 与 ASan/UBSan 的默认 20,000 次输入，以及预定义的源码变异测试。`make check` 用于日常验证，原生单测默认不含变异得分。
+- 每次创建 Git 提交前，必须对拟提交内容运行完整的 `make quality` 并通过。门禁按被测内容的 git tree 记录通过结果，启用 `git config core.hooksPath tools/hooks` 后，没有通过记录的暂存内容无法提交。相对 HEAD 只改动 Markdown 文件的提交不需要运行门禁。门禁中读取这些文件的只有文档链接检查和 `changes/` 下的变更片段，所以钩子对这类提交用 `python3 tools/doc_links.py --tree` 检查暂存内容的文档链接，改动片段时再用 `python3 tools/changelog.py check --tree` 校验暂存的片段。完整门禁包括 `src/` 与 `runtime/` 的源码行数上限、Markdown 文档的相对链接与锚点、CCX 单元测试、CCX 原生单元测试与 IR 变异测试、RV64 Linux 执行回归、RV64 `virt` 的 QEMU 系统执行回归、Wasm 独立验证与执行回归、IR 指令回归、Clang 结构体布局对拍、LLVM 行与分支覆盖率、libFuzzer 与 ASan/UBSan 的默认 20,000 次输入，以及预定义的源码变异测试。`make check` 用于日常验证，原生单测默认不含变异得分。
 - 改动 `src/`、`targets/` 或 `runtime/` 的提交还要带上性能记录。运行 `make performance`，把它写入 `performance/records/` 的记录与改动放在同一个提交里。`make quality` 按被测 tree（提交 tree 去掉顶层 `performance/` 目录）登记通过结果，所以加入记录不影响已有的通过记录。提交钩子检查记录与暂存的改动是否相符、结论是否符合分支类型。运行性能门禁期间不要同时启动自己的其他重负载任务，例如 `make quality`。宿主上已有其他程序运行时照常运行门禁，不另设负载门槛等待：门禁按空闲 CPU 少开测量单元或暂停，受负载影响的配对、噪声超限的比较和编译计时在宿主空闲时重测。共用的 1 小时期限到期，或安静宿主上的重测达到次数上限仍不能确定时，判为 `unreliable`。只在判为 `unreliable` 时等宿主空闲后重跑，不结束或暂停其他程序。
-- 本地缺少 LLVM、QEMU 或 Wasm 验证与运行工具时，先补齐验证环境或在具备工具的环境中验证同一份改动。门禁失败或缺项时先保留改动，完成验证后再提交。提交前如有修改，重新运行门禁。实际命令和报告目录见 [DESIGN.md](DESIGN.md#开发门禁)。
+- 本地缺少 LLVM、QEMU 或 Wasm 验证与运行工具时，先补齐验证环境或在具备工具的环境中验证同一份改动。门禁失败或缺项时先保留改动，完成验证后再提交。提交前如有修改，重新运行门禁。实际命令和报告目录见 [docs/design/compiler.md](docs/design/compiler.md#开发门禁)。
 - 在隔离环境运行门禁时，从拟提交的 Git tree 导出到干净目录，并在运行前核对两端的树哈希。覆盖复制源码会遗漏删除操作，使重命名前的文件继续参与测试。
 - 并行验证宿主版与自举产物时，为各自的回归导出独立目录。`ccx test` 在当前目录下写入 `build/test`，`native_test.sh` 会清理旧报告，可能删除另一条验证仍在使用的测试程序。
 - 门禁工具属于开发验证环境。自举仍须按设计独立运行，门禁可检查自举产物并运行语义测试。LLVM 覆盖率报告记录插桩宿主版的执行情况。
@@ -192,11 +243,11 @@ meta 事实只用于证明运行时检查冗余和改进诊断。消费者要明
 
 ## 推送与 PR
 
-每项改动在功能分支上进行，经 PR 合入 `main`。普通 PR 在 `changes/` 新增一个 Markdown 变更片段，按 `- 部分 | 类型 | 内容` 记录改动，并保留目标分支已有的所有片段。合并日期和 PR 编号由发布工具取得。仓库及 `main` 的 Ruleset 只允许 GitHub merge commit 和 squash merge，合并时保留提交标题中的 PR 编号。提交前可用 `python3 tools/changelog.py check --base origin/main` 检查。发布分支 `release/vX.Y.Z` 或 `release/vX.Y.Z-rc.N` 按[发布规则](RELEASE.md#变更记录)验证，免加片段。预发布保留已有片段，正式发布将片段汇总进版本小节后移除。每次推送后，CI 验证分支最新提交与 `main` 合并后的结果。macOS 任务和发布演练不在 PR 中运行，每周六对 `main` 运行一次。改动 Mach-O、Darwin 运行时、`bootstrap-macos.ccx` 或 macOS 任务时，合并前用 `gh workflow run ci.yml --ref BRANCH` 手动运行完整 CI。各任务的平台、内容、超时和产物见 [CI 测试矩阵](tests/CI.md)。新增、移动或删除检查时，按[检查分类与放置](tests/CI.md#检查分类与放置)确定它在本地门禁和 CI 中的位置，不得减少原有覆盖。
+每项改动在功能分支上进行，经 PR 合入 `main`。普通 PR 在 `changes/` 新增一个 Markdown 变更片段，按 `- 部分 | 类型 | 内容` 记录改动，并保留目标分支已有的所有片段。合并日期和 PR 编号由发布工具取得。仓库及 `main` 的 Ruleset 只允许 GitHub merge commit 和 squash merge，合并时保留提交标题中的 PR 编号。提交前可用 `python3 tools/changelog.py check --base origin/main` 检查。发布分支 `release/vX.Y.Z` 或 `release/vX.Y.Z-rc.N` 按[发布规则](docs/release.md#变更记录)验证，免加片段。预发布保留已有片段，正式发布将片段汇总进版本小节后移除。每次推送后，CI 验证分支最新提交与 `main` 合并后的结果。macOS 任务和发布演练不在 PR 中运行，每周六对 `main` 运行一次。改动 Mach-O、Darwin 运行时、`bootstrap-macos.ccx` 或 macOS 任务时，合并前用 `gh workflow run ci.yml --ref BRANCH` 手动运行完整 CI。各任务的平台、内容、超时和产物见 [CI 测试矩阵](docs/ci.md)。新增、移动或删除检查时，按[检查分类与放置](docs/ci.md#检查分类与放置)确定它在本地门禁和 CI 中的位置，不得减少原有覆盖。
 
 推送钩子 `tools/hooks/pre-push` 检查推送分支从与 `origin/main` 的分叉点起的每个提交：改动代码的提交须带有相符的性能记录，结论符合分支类型，`perf` 类型提交的结论须为 `faster`、`compile_faster` 或 `size_o1`，分支头提交的记录包含历史对比。钩子拒绝推送 `size-opt/` 分支、合并提交，以及同时改动代码和负载或门禁工具（`benchmarks/`、基准清单引用的测试模块、`tools/performance_*`、`tools/benchmark_pair.py`、`tools/benchmark_loops.py`、`tools/benchmark_bootstrap.py` 和 `tools/hooks/`）的分支。CI 的 Change record 任务用 PR 基线修订版中的检查工具运行同样的检查，`--no-verify` 只能跳过本地钩子。
 
-PR 标题遵循[提交标题格式](#提交格式与规范)，只写一个主范围。Squash 合并时采用 PR 标题并保留 GitHub 追加的 `(#N)`。PR 正文使用英文，说明改动内容、原因和实际验证结果。`changes/` 下的变更片段仍按[发布规则](RELEASE.md#变更记录)用中文书写。
+PR 标题遵循[提交标题格式](#提交格式与规范)，只写一个主范围。Squash 合并时采用 PR 标题并保留 GitHub 追加的 `(#N)`。PR 正文使用英文，说明改动内容、原因和实际验证结果。`changes/` 下的变更片段仍按[发布规则](docs/release.md#变更记录)用中文书写。
 
 `type:<type>` 标签与提交规范中的类型同名，用于筛选 Issue 和 PR。给 PR 添加类型标签时，按标题选择一个主类型。给 Issue 添加类型标签时，按事项性质选择，例如用 `type:fix` 标记错误报告，用 `type:feat` 标记功能请求。`scope:<scope>` 标签用于按模块筛选和分流评审，涉及多个需要评审的模块时可以添加多个范围标签。例如，`refactor(cli)` 的 PR 可标记 `type:refactor` 和 `scope:cli`，同时调整公共运行时接口时可加 `scope:runtime`。[仓库标签](https://github.com/chinayangxiaowei/ccx/labels)
 
@@ -219,4 +270,4 @@ CI 的自举使用宿主版交叉生成的种子，验证当前源码能够自�
 
 ## 发布
 
-版本号、tag、发布步骤和仓库设置见 [RELEASE.md](RELEASE.md)。AI 工具可以准备发布 PR：从最新的 `main` 创建 `release/vX.Y.Z` 或 `release/vX.Y.Z-rc.N` 分支，用 `python3 tools/changelog.py release VERSION` 生成改动，正式版本按需在小节开头手写概述，通过门禁后推送并创建 PR。发布 PR 不加变更片段，也不含其他改动。合并发布 PR、创建和推送 tag 由维护者完成，AI 工具不创建或推送 `v*` tag，不修改 Release。正式版本发布后，下一个合入 `main` 的 PR 顺带把版本常量改为下一个 MINOR 加 `-dev`。
+版本号、tag、发布步骤和仓库设置见 [docs/release.md](docs/release.md)。AI 工具可以准备发布 PR：从最新的 `main` 创建 `release/vX.Y.Z` 或 `release/vX.Y.Z-rc.N` 分支，用 `python3 tools/changelog.py release VERSION` 生成改动，正式版本按需在小节开头手写概述，通过门禁后推送并创建 PR。发布 PR 不加变更片段，也不含其他改动。合并发布 PR、创建和推送 tag 由维护者完成，AI 工具不创建或推送 `v*` tag，不修改 Release。正式版本发布后，下一个合入 `main` 的 PR 顺带把版本常量改为下一个 MINOR 加 `-dev`。

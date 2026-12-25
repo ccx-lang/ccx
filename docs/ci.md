@@ -8,6 +8,13 @@
 
 加上 `-f x86-allocation-platform=windows` 会用同一份 CCX 交叉生成三档 Win64 COFF 和 PE，并在 Windows x64 上执行。各档核对 `-O0` 对象字节，用 Win64 调用和 `RtlVirtualUnwind` 探针验证保存寄存器、栈指针与返回地址，候选与基准双向互链。九个整数负载先与 `-O0` 校验值对照，再做三组直接配对，记录线程 CPU、进程 CPU、墙钟和峰值工作集。Windows 采样记录宿主 CPU 空闲比例和物理内存用量，剔除内存用量达到 90% 或缺少 CPU 计时的配对。[交叉构建](../tools/build_win64_allocation.sh) · [原生评估](../tools/benchmark_win64_allocation.py)
 
+## 目录
+
+- [本机性能门禁](#本机性能门禁)
+- [测试目录](#测试目录)
+- [检查分类与放置](#检查分类与放置)
+- [当前任务矩阵](#当前任务矩阵)
+
 ## 本机性能门禁
 
 `make performance` 从 git 修订号构建编译器，逐个用例判定候选相对基线的速度，并测量编译时间和编译器自身的代码体积。候选默认取工作区内容（按 `git add -A` 的结果），基线默认取 `HEAD`；工作区与 `HEAD` 相同时基线取 `HEAD^`。每份记录衡量一个提交相对其父提交的变化。
@@ -99,6 +106,7 @@ Shell 回归入口及共用的 `runner.sh` 位于 `tests/` 根目录。回归输
 | 类别 | 依赖 | 检查 | CI 中的位置 | 本地门禁 |
 | --- | --- | --- | --- | --- |
 | 测试质量 | 源码与测试 | `src/` 与 `runtime/` 的源码行数上限、LLVM 行与分支覆盖率（排除测试源码及其 C 视图）、libFuzzer 与 ASan/UBSan、Clang 结构体布局对拍、预定义源码变异、自举与门禁工具的单元测试 | Linux quality | 运行 |
+| 文档链接 | 文档与源码 | Markdown 文档的相对链接与标题锚点，拒绝行号链接 | Linux quality | `make check` 和门禁运行。只改 Markdown 的提交由提交钩子检查暂存内容的链接 |
 | 变更记录 | 源码与 PR 基线 | 变更片段的格式、保留已有片段及分支新增要求。汇总工具的测试使用临时 Git 仓库 | Change record 校验 PR，Linux quality 运行汇总、打包和安装工具测试 | 校验片段格式并运行工具测试。只改 Markdown 的提交由提交钩子校验暂存的片段 |
 | 性能记录 | 源码与 PR 基线 | 改动代码的提交是否带有相符的性能记录、结论是否符合分支和提交类型、记录只增不改，以及代码与门禁改动分开 | Change record 校验 PR 的每个提交 | 提交钩子检查暂存的改动，推送钩子检查推送的分支。性能门禁本身在本机运行，不在 CI 中运行 |
 | 编译器回归 | 被测编译器二进制 | `make check` 的回归脚本，以及 RV64 `virt` 和 Wasm 回归。脚本为全部目标生成产物，核对黄金字节、诊断和运行结果，并在仓库外验证已安装编译器的目标查找 | 每种宿主版各一次：Linux quality 用 Linux 宿主版，macOS check 用 macOS 宿主版。每个 macOS 自举任务用各自的 Stage 3 运行 `make check` 中除 `build/unit` 外的脚本，x86-64 的 Stage 3 经 Rosetta 运行 | 本机宿主版 |
@@ -111,22 +119,22 @@ Shell 回归入口及共用的 `runner.sh` 位于 `tests/` 根目录。回归输
 
 每个编译器二进制都为全部目标交叉生成产物。编译器回归核对这些产物是否正确，输出一致检查证明各平台生成的字节相同。因此产物正确性只需核对一处，执行交给对应的目标平台。自举任务中只用于生成种子和语料基准的宿主版，由输出一致检查覆盖。
 
-命令行兼容性用例随 `tests/check.sh` 验证各个编译器二进制。通用参数解析器的原生单测随 `native_test.sh` 运行，完整范围同时要求检出全部比较及分支变异。[参数解析用例](native/support/args.ccx)
+命令行兼容性用例随 `tests/check.sh` 验证各个编译器二进制。通用参数解析器的原生单测随 `native_test.sh` 运行，完整范围同时要求检出全部比较及分支变异。[参数解析用例](../tests/native/support/args.ccx)
 
 macOS 的 `check.sh` 在可用的 ARM64 和 x86-64 运行架构上执行受管堆用例。每个架构对拍 CCX 原生程序与 Clang 编译的宿主 C，包括清理顺序、十万节点释放、越界信号、C 聚合 ABI 和函数地址。x86-64 同时核对整型除零信号。该脚本通过原有的 Clang 检查选项使用同一宿主编译器。
 
 三个 Linux 目标在 `check.sh` 执行自定义分配器夹具。Linux 宿主也检查受管堆诊断的位置和 `foreach` 的地址解析，并用 Clang 执行共用的 C 聚合 ABI、函数地址、分配器及十万节点释放的宿主 C 投影。可运行 x86-64 产物时核对整型除零信号。Windows x64 PE 和 RV64 `virt` 使用同一夹具。WebAssembly 目标检查数组视图的 32 位布局与越界陷入。
 
-AArch64 Linux 的叶函数和跨调用寄存器回归由 `check.sh` 调用。它们用 Clang 生成独立的 ELF 调用方和探针，在 AArch64 Linux 宿主或 QEMU 中执行，并核对两档优化的结果、传统对象互链及缓存。[叶函数回归](leaf_registers.sh) · [跨调用回归](call_registers.sh)
+AArch64 Linux 的叶函数和跨调用寄存器回归由 `check.sh` 调用。它们用 Clang 生成独立的 ELF 调用方和探针，在 AArch64 Linux 宿主或 QEMU 中执行，并核对两档优化的结果、传统对象互链及缓存。[叶函数回归](../tests/leaf_registers.sh) · [跨调用回归](../tests/call_registers.sh)
 
-`check.sh` 还在 AArch64 Linux 上执行条件跳转夹具，通过 LLVM 反汇编验证使用 NZCV 的短跳，以及大于短跳范围时生成的跳转组合。[条件跳转回归](compare_branches.sh)
+`check.sh` 还在 AArch64 Linux 上执行条件跳转夹具，通过 LLVM 反汇编验证使用 NZCV 的短跳，以及大于短跳范围时生成的跳转组合。[条件跳转回归](../tests/compare_branches.sh)
 
 x86-64 macOS 的自举、回归和原生单测都在 Apple 芯片上经 Rosetta 运行。GitHub 的 `macos-15-intel` 是最后一个 x86-64 macOS 镜像，预计 2027 年 8 月退役，CI 已提前停用它：Rosetta 上运行正确的 x86-64 程序在 Intel 处理器上同样正确，原生 Intel 任务只能额外发现 Rosetta 转译本身的问题。手动运行的 x86-64 寄存器池评估仍可选用 Intel macOS，见上文。
 
 新增或调整检查时遵循以下规则：
 
 1. 先确定检查依赖什么，再放进对应类别的脚本或任务。不依赖平台的检查放进 `make check` 或 `make quality` 调用的脚本，本地门禁随之运行。
-2. 需要特定平台执行的检查用 [runner.sh](runner.sh) 选择运行器。本地缺少运行器时跳过，CI 对应任务用 `CCX_REQUIRE_RUNNERS` 要求运行。
+2. 需要特定平台执行的检查用 [runner.sh](../tests/runner.sh) 选择运行器。本地缺少运行器时跳过，CI 对应任务用 `CCX_REQUIRE_RUNNERS` 要求运行。
 3. 新增目标或输出格式时，加入输出一致语料，并为该目标指定完整原生单测和程序执行的位置。新增自举目标时，加入 Bootstrap 矩阵和汇总。
 4. 同一编译器二进制的同一检查只放在一个任务中。在另一个二进制、系统或平台上重复运行时，按上表说明它依赖的对象。
 5. 移动、合并或删除检查时，在提交说明中写明原有效果由哪项检查承接。
