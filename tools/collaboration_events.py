@@ -62,11 +62,11 @@ ROLES = {
 
 
 def gh_api(path):
-    """Return the entries of every page of a GitHub REST list."""
+    """Return the entries of every page of a GitHub REST list, or a single object as a list of one."""
     result = subprocess.run(["gh", "api", "--paginate", "--slurp", path], capture_output=True, text=True, timeout=120)
     if result.returncode:
         raise RuntimeError(f"gh api {path}: {result.stderr.strip()[:300]}")
-    return [entry for page in json.loads(result.stdout) for entry in page]
+    return [entry for page in json.loads(result.stdout) for entry in (page if isinstance(page, list) else [page])]
 
 
 def utc_now():
@@ -133,18 +133,27 @@ class Watcher:
             return reviews[number]
 
         updated = self.api(f"repos/{self.repo}/issues?state=all&sort=updated&direction=asc&since={since}&per_page=100")
-        # A comment or review updates its pull request, so the pull requests that the role does not
-        # follow are all among the updated entries of this poll.
-        ignored = {str(entry["number"]) for entry in updated if foreign(self.role, entry)}
+        entries = {str(entry["number"]): entry for entry in updated}
+
+        def ignored(number):
+            """Whether item `number` is a pull request that the role does not follow. A comment that
+            arrived after the updated items were listed, or an edit that left its item as it was, names
+            an item outside the list; one request finds that item."""
+            if not self.role.own_pulls_only:
+                return False
+            if number not in entries:
+                entries[number] = self.api(f"repos/{self.repo}/issues/{number}")[0]
+            return foreign(self.role, entries[number])
+
         for entry in updated:
-            if str(entry["number"]) not in ignored:
+            if not ignored(str(entry["number"])):
                 lines += self.item_events(entry, state["items"], since, seen, state["seen"])
         for path, what in ((f"repos/{self.repo}/issues/comments?since={since}&per_page=100", "comment"),
                            (f"repos/{self.repo}/pulls/comments?since={since}&per_page=100", "review comment")):
             for comment in self.api(path):
                 url = comment.get("issue_url") or comment.get("pull_request_url") or ""
                 number = url.rsplit("/", 1)[-1]
-                if number in ignored:
+                if ignored(number):
                     continue
                 # The inline comments of a review are unsigned; the review body names the role.
                 review_signature = None
@@ -155,7 +164,7 @@ class Watcher:
                 lines += self.comment_event(f"{what}:{comment['id']}", number, what, comment["body"],
                                             comment["html_url"], seen, state["seen"], review_signature)
         for entry in updated:
-            if kind(entry) == "pull" and entry["state"] == "open" and str(entry["number"]) not in ignored:
+            if kind(entry) == "pull" and entry["state"] == "open" and not ignored(str(entry["number"])):
                 for review in reviews_of(str(entry["number"])):
                     if review["body"] and (review.get("submitted_at") or "") >= since:
                         lines += self.comment_event(f"review:{review['id']}", str(entry["number"]), "review",

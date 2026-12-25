@@ -6,9 +6,11 @@ runs; and that `wait`, `watch` and `pending` behave as docs/collaboration/README
 
 from io import StringIO
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 import collaboration_events as events
@@ -53,6 +55,7 @@ class FakeGitHub:
         self.comments = []
         self.review_comments = []
         self.reviews = {}
+        self.items = {}
         self.requests = []
 
     def __call__(self, path):
@@ -67,7 +70,22 @@ class FakeGitHub:
             return self.review_comments
         if path.startswith(f"repos/{REPO}/pulls/") and "/reviews" in path:
             return self.reviews.get(path.split("/")[4], [])
+        if path.startswith(f"repos/{REPO}/issues/") and path.split("/")[4].isdigit():
+            number = path.split("/")[4]
+            return [self.items.get(number) or issue(int(number))]
         raise AssertionError(f"unexpected request {path}")
+
+
+class GitHubApiTest(unittest.TestCase):
+    def test_pages_are_joined_and_an_object_is_a_list_of_one(self):
+        # `gh api --paginate --slurp` wraps the pages of a list in one array, and an object in an array of one.
+        outputs = {"list": '[[{"number": 1}], [{"number": 2}]]', "object": '[{"number": 3}]'}
+
+        def run(command, **_):
+            return subprocess.CompletedProcess(command, 0, stdout=outputs[command[-1]], stderr="")
+        with mock.patch.object(events.subprocess, "run", run):
+            self.assertEqual(events.gh_api("list"), [{"number": 1}, {"number": 2}])
+            self.assertEqual(events.gh_api("object"), [{"number": 3}])
 
 
 class Clock:
@@ -186,6 +204,10 @@ class StateChangeTest(Events):
                 watcher = self.started(role, [lead_pull(["status:review"])])
                 self.github.updated = [lead_pull(["status:changes"])]
                 self.github.comments = [comment(1, 20, "角色：审核\n结论：需修改")]
+                self.github.reviews["20"] = [
+                    {"id": 4, "body": "角色：审核\n结论：需修改", "submitted_at": "2026-12-25T08:00:50Z", "html_url": "r4"}]
+                if role == "lead":
+                    expected[0].append("#20 review [角色：审核] 结论：需修改 r4")
                 self.assertEqual(watcher.poll(), expected[0])
                 self.github.comments = []
                 self.clock.time = "2026-12-25T08:02:00Z"
@@ -218,6 +240,32 @@ class CommentTest(Events):
                 reported = watcher.poll()
                 self.assertEqual([line.split(" ", 2)[2].rsplit(" ", 1)[0] for line in reported], expected[role])
                 self.assertTrue(all(line.startswith("#7 comment ") for line in reported))
+
+    def test_a_comment_on_an_item_missing_from_the_updated_list_is_filtered_by_its_item(self):
+        # A comment that arrives after the poll listed the updated items, or an edited comment, names an
+        # item that the list does not hold; the implementer must still skip the lead's pull request.
+        self.github.items = {"20": issue(20, pull=True, body="Role: lead\n\nWhy"),
+                             "9": issue(9, pull=True), "7": issue(7)}
+        for role, expected in (("implementer", ["#9", "#7"]), ("lead", ["#9", "#7", "#20"])):
+            with self.subTest(role=role):
+                watcher = self.started(role)
+                self.github.comments = [comment(1, 20, "角色：主管\n\n已修正。"), comment(2, 9, "角色：审核\n\n看过了。"),
+                                        comment(3, 7, "角色：审核\n\n补充。")]
+                self.github.review_comments = [comment(5, 20, "这里漏了诊断。", "pull_request_url", review=6)]
+                self.github.reviews["20"] = [{"id": 6, "body": "角色：审核\n结论：需修改", "submitted_at": "x",
+                                              "html_url": "r6"}]
+                self.assertEqual([line.split()[0] for line in watcher.poll()], expected)
+
+    def test_the_position_keeps_the_newest_reported_ids(self):
+        # The overlap returns the latest comments again, so the ids kept must be the newest ones.
+        original = events.SEEN
+        events.SEEN = 2
+        self.addCleanup(setattr, events, "SEEN", original)
+        watcher = self.started("lead")
+        self.github.comments = [comment(n, 7, f"角色：实现\n\n第 {n} 条。") for n in (1, 2, 3)]
+        self.assertEqual(len(watcher.poll()), 3)
+        self.github.comments = [comment(n, 7, f"角色：实现\n\n第 {n} 条。") for n in (2, 3, 4)]
+        self.assertEqual([line.split()[4] for line in watcher.poll()], ["4"])
 
     def test_a_comment_seen_in_an_overlapping_window_is_reported_once(self):
         # Each poll asks a little before the previous one ended, so the same comment comes back.
@@ -328,16 +376,22 @@ class CommandTest(Events):
         self.assertEqual(status, 0)
         self.assertEqual(out, f"#9 pull request labeled status:changes: Task https://github.com/{REPO}/issues/9\n")
 
+    def polls(self):
+        return sum(request.startswith(f"repos/{REPO}/issues?state=all") for request in self.github.requests)
+
     def test_wait_gives_up_at_its_timeout(self):
+        # With a 60-second interval, a 120-second timeout polls at 0, 60 and 120 seconds.
         self.started("implementer")
+        before = self.polls()
         status, out, _ = self.run_wait("implementer", [lambda: None] * 3, timeout=120)
-        self.assertEqual((status, out), (events.TIMED_OUT, ""))
+        self.assertEqual((status, out, self.polls() - before), (events.TIMED_OUT, "", 3))
 
     def test_wait_stops_after_repeated_failures(self):
         self.started("implementer")
         self.github.comments = None
+        before = self.polls()
         status, out, err = self.run_wait("implementer", [lambda: None] * events.FAILURES)
-        self.assertEqual((status, out), (events.FAILED, ""))
+        self.assertEqual((status, out, self.polls() - before), (events.FAILED, "", events.FAILURES))
         self.assertIn(f"{events.FAILURES} polls in a row failed", err)
 
     def test_wait_counts_only_failures_in_a_row(self):
@@ -358,10 +412,10 @@ class CommandTest(Events):
         self.assertEqual(out.getvalue().count("labeled status:changes"), 1)
         # A listener that heard nothing could not tell a broken connection from a quiet repository.
         self.github.comments = None
-        out = StringIO()
-        events.watch(self.watcher("implementer"), 60, sleep=lambda _: None, out=out, err=err,
-                     polls=events.FAILURES + 2)
-        self.assertEqual(out.getvalue().count(f"{events.FAILURES} polls in a row failed"), 1)
+        for polls, reports in ((events.FAILURES - 1, 0), (events.FAILURES, 1), (events.FAILURES + 2, 1)):
+            out = StringIO()
+            events.watch(self.watcher("implementer"), 60, sleep=lambda _: None, out=out, err=err, polls=polls)
+            self.assertEqual(out.getvalue().count(f"{events.FAILURES} polls in a row failed"), reports)
 
     def test_watch_counts_only_failures_in_a_row(self):
         self.started("implementer")
