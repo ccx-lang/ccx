@@ -117,7 +117,7 @@ Shell 回归入口及共用的 `runner.sh` 位于 `tests/` 根目录。回归输
 
 表中的 macOS check、macOS 的自举和原生单测任务以及发布演练只在每周运行和手动运行中执行，PR 的 Compare outputs 只汇总三个 Linux 自举任务的语料。
 
-草稿 PR 还在审核，只运行 Change record：它校验文档链接、变更片段、分支提交和性能记录，其余任务都跳过。审核通过后标为可评审，`ready_for_review` 事件触发一次完整 CI。草稿期间跳过整个 Bootstrap 调用，三个 Linux 自举任务和 Compare outputs 的必需检查因此没有上报，标为可评审后要等完整 CI 上报它们，GitHub 才允许合并。Linux quality 和 Windows 执行仍上报跳过，跳过算作通过，所以合并前要等那次运行全部结束。是否为草稿在运行时向 GitHub 查询，重跑草稿期间开始的运行也按 PR 当前的状态执行，查询失败时按已标为可评审处理。
+草稿 PR 还在审核，只运行 Change record：它校验文档链接、变更片段、分支提交和性能记录，其余任务都跳过。审核通过后标为可评审，`ready_for_review` 事件触发一次完整 CI。草稿期间跳过整个 Bootstrap 调用，三个 Linux 自举任务和 Compare outputs 的必需检查因此没有上报，标为可评审后要等完整 CI 上报它们，GitHub 才允许合并。是否为草稿在运行时向 GitHub 查询，重跑草稿期间开始的运行也按 PR 当前的状态执行，查询失败时按已标为可评审处理。
 
 已标为可评审的 PR 只改 Markdown 时，Change record 校验同样的内容，其余任务只上报、不执行。判断以 PR 基线提交和 CI 实际检出的被测提交为准，按原路径和新路径分别计入改名，删除也按原路径计入。基线缺少判断脚本或无法比较时，运行完整 CI。纯 Markdown 路径保留必需检查名称。Linux 自举矩阵逐项上报成功，Linux quality、Windows 执行和 Compare outputs 上报跳过。合并队列、每周运行、手动运行和包含其他文件改动的 PR 沿用完整检查。
 
