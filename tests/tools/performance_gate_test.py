@@ -376,11 +376,13 @@ class SamplerTest(unittest.TestCase):
 
     def test_paused_gate_waits_until_a_unit_would_leave_enough_idle(self):
         # Other programs leave 35% of the 10 CPUs idle: above the 30% a reading needs, but one unit would
-        # take it to 25%. The first pair, 60 ms long, is excluded, and the gate measures nothing more.
-        timing = ConcurrentTiming(delay={0: .03})
+        # take it to 25%. Start already paused so the test exercises resumption with no room for a unit.
+        timing = ConcurrentTiming()
+        pace = Pace(1, 10, .3, quiet_seconds=0)
+        pace.allowed = 0
         with self.assertRaises(HostBusy):
-            self.run_units(LoadedMachine(timing, .35), timing, pace=Pace(1, 10, .3, quiet_seconds=0))
-        self.assertEqual(len(timing.calls), 2)
+            self.run_units(LoadedMachine(timing, .35), timing, pace=pace)
+        self.assertEqual(timing.calls, [])
 
     def test_pair_off_the_cpu_is_measured_again(self):
         pairs = self.run_units(FakeMachine(), Timing(stalled={("candidate", "vm")}, stalled_calls=1), rounds=2)
@@ -761,10 +763,43 @@ class CompileTimingTest(unittest.TestCase):
         self.assertEqual(workspace.shared, [])
 
     def test_compile_round_built_on_a_busy_host_is_built_again(self):
+        workspace = ConcurrentCompiles()
+        machine = FakeMachine()
+        build = workspace.compile_sample
+        read_cpu = machine.cpu
+        build_started = threading.Event()
+        busy_sampled = threading.Event()
         kept = []
-        times = self.measure(ConcurrentCompiles(), jobs=2, machine=FakeMachine(busy=range(2, 30)), kept=kept)
-        self.assertIn(["CPU availability"], [pair["excluded"] for pair in kept])
-        self.assertEqual(len([pair for pair in kept if not pair["excluded"]]), 2 * COMPILE_ROUNDS)
+        busy_reads = 0
+        reads_after_a_round = 0
+
+        def compile_sample(*args):
+            build_started.set()
+            self.assertTrue(busy_sampled.wait(5), "the sampler did not read the busy host")
+            return build(*args)
+
+        def sample_cpu():
+            nonlocal busy_reads, reads_after_a_round
+            # Report a busy host only after a worker starts. Keep reporting it past the first round's end
+            # so the reading used to judge it is busy even if a read is already in progress at the end.
+            if build_started.is_set() and reads_after_a_round < 2:
+                machine.busy_next(1)
+                busy_reads += 1
+                reads_after_a_round += bool(kept)
+            ticks = read_cpu()
+            if busy_reads == 3:
+                busy_sampled.set()
+            return ticks
+
+        with mock.patch.object(workspace, "compile_sample", side_effect=compile_sample), \
+                mock.patch.object(machine, "cpu", side_effect=sample_cpu):
+            times = self.measure(workspace, jobs=2, machine=machine, kept=kept)
+        rejected = [pair for pair in kept if pair["excluded"] == ["CPU availability"]]
+        accepted = [pair for pair in kept if not pair["excluded"]]
+        self.assertTrue(rejected, "no compile round was rejected for running on the busy host")
+        self.assertIn((rejected[0]["unit"], rejected[0]["order"]),
+                      [(pair["unit"], pair["order"]) for pair in accepted])
+        self.assertEqual(len(accepted), 2 * COMPILE_ROUNDS)
         self.assertNotIn(None, [value for level in times.values() for series in level.values() for value in series])
 
     def test_compile_round_built_off_the_cpu_is_built_again(self):
