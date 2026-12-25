@@ -211,6 +211,56 @@ class PreCommitTest(HookRepository):
         self.assertIn("README.md:1: missing file: docs/guide.md#用法", result.stderr)
 
 
+class MarkdownOnlyCheckTest(HookRepository):
+    """CI uses the same path rule as the hook, against two committed trees."""
+
+    def check_changes(self, expected, base="HEAD"):
+        baseline = self.git("rev-parse", base).strip()
+        self.commit()
+        script = ROOT / ".github" / "scripts" / "markdown-only.sh"
+        result = subprocess.run(["sh", str(script), baseline, "HEAD"],
+                                cwd=self.repo, env=self.env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, expected, result.stderr)
+
+    def test_accepts_root_and_nested_markdown_changes(self):
+        self.commit()
+        self.write("README.md", "changed\n")
+        self.write("docs/guide.md", "guide\n")
+        self.check_changes(0)
+
+    def test_rejects_mixed_changes(self):
+        # Looking for any Markdown change would accept this PR.
+        self.commit()
+        self.write("README.md", "changed\n")
+        self.write("src/main.c", "int main(void) { return 1; }\n")
+        self.check_changes(1)
+
+    def test_rejects_a_source_renamed_to_markdown(self):
+        # Inspecting only the destination of a detected rename would accept this PR.
+        self.commit()
+        self.git("mv", "src/main.c", "docs.md")
+        self.check_changes(1)
+
+    def test_rejects_a_deleted_source(self):
+        # Inspecting only files present in the tested tree would miss this change.
+        self.commit()
+        (self.repo / "src" / "main.c").unlink()
+        self.check_changes(1)
+
+    def test_accepts_a_deleted_markdown_file(self):
+        # Treating all deletions as code changes would reject this Markdown-only PR.
+        self.commit()
+        (self.repo / "README.md").unlink()
+        self.check_changes(0)
+
+    def test_uses_the_supplied_base_and_not_the_last_parent(self):
+        self.commit()
+        self.write("src/main.c", "int main(void) { return 1; }\n")
+        self.commit()
+        self.write("README.md", "changed\n")
+        self.check_changes(1, base="HEAD^")
+
+
 class QualityRecordTest(HookRepository):
     """The gate records the tree that the hook looks up."""
 
