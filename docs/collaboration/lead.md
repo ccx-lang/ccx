@@ -41,9 +41,9 @@ PR 带上 `status:review` 后，派一个新的子 Agent 担任审核者。与 `
 审核结论为通过后：
 
 1. PR 落后于 `main` 时，先按[与 main 同步](README.md#与-main-同步)处理。草稿上同步不运行完整 CI。
-2. 标签改为 `status:approved`，用 `gh pr ready N` 把 PR 标为可评审，由此运行完整 CI，再用 `gh pr checks N --watch` 等它结束。在审核通过到 CI 结束之间，标签不再停在 `status:review`，免得被当成还在审核。新一轮检查启动前，同一提交上仍挂着草稿期间跳过的结果，要确认 Linux quality 等任务确实运行过。
-3. CI 失败时，用 `gh pr ready N --undo` 转回草稿，在 PR 中写明失败的任务，标签改为 `status:changes`。
-4. CI 通过后读审核总结，核对 AGENTS.md 列出的合并条件。
+2. 标签改为 `status:approved`，用 `gh pr ready N` 把 PR 标为可评审，由此运行完整 CI。在审核通过到 CI 结束之间，标签不再停在 `status:review`，免得被当成还在审核。新运行的各项检查要等前置任务结束才出现，在此之前同一提交上仍是草稿期间只上报的结果，跳过算作通过，`gh pr checks` 也会报告通过。所以要等这次运行本身：用 `gh run list --workflow ci.yml --commit HEAD_SHA --event pull_request` 找到标为可评审之后开始的运行，再用 `gh run watch RUN_ID --exit-status` 等它结束。
+3. CI 失败时，用 `gh pr ready N --undo` 转回草稿，在 PR 中写明失败的任务，标签改为 `status:changes`。失败确属偶发时，例如挂在已登记的不稳定测试上，可以用 `gh run rerun RUN_ID --failed` 重跑失败的任务，不转回草稿。
+4. 这次运行成功后读审核总结，核对 AGENTS.md 列出的合并条件。
 
 - 条件不全满足时，在 PR 中说明缺少哪一项，标签改为 `status:changes` 或 `status:blocked`。
 - PR 落后于 `main` 而不能合并时，按[与 main 同步](README.md#与-main-同步)处理。合并一个 PR 会让其他已放行的 PR 落后，所以有多个 PR 待合并时逐个同步、逐个合并。

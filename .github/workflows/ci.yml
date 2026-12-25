@@ -45,10 +45,15 @@ jobs:
         id: changes
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
-          DRAFT: ${{ github.event.pull_request.draft }}
+          GH_TOKEN: ${{ github.token }}
+          PULL: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
         run: |
           report_only=false
-          if [ "$DRAFT" = true ]; then
+          # Ask GitHub for the current state: a rerun of a run that began on a draft must not skip
+          # the full CI once the pull request is ready. A failed query runs the full CI.
+          draft=$(gh api "repos/$REPO/pulls/$PULL" --jq .draft 2>/dev/null) || draft=false
+          if [ "$draft" = true ]; then
             report_only=true
           else
             # A PR changing the classifier must still be judged by the base revision.
