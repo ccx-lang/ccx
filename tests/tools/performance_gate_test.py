@@ -381,7 +381,7 @@ class SamplerTest(unittest.TestCase):
         pace = Pace(1, 10, .3, quiet_seconds=0)
         pace.allowed = 0
         with self.assertRaises(HostBusy):
-            self.run_units(LoadedMachine(timing, .35), timing, pace=pace)
+            self.run_units(LoadedMachine(.35), timing, pace=pace)
         self.assertEqual(timing.calls, [])
 
     def test_pair_off_the_cpu_is_measured_again(self):
@@ -511,10 +511,17 @@ class PaceTest(unittest.TestCase):
     def test_wait_for_quiet_needs_a_quiet_stretch_with_room_for_every_job(self):
         # Reads 1 to 5 see a busy host. A window that still holds one of them leaves room for fewer than four
         # units, so the wait ends only once a whole stretch of quiet readings lies behind it.
+        now = 0
+
+        def sleep(seconds):
+            nonlocal now
+            now += seconds
+
         machine = FakeMachine(busy=range(1, 6))
-        pace = Pace(4, 10, 5)
+        pace = Pace(4, 10, 5, clock=lambda: now)
         pace.allowed = 1
-        pace.wait_for_quiet(machine, .02, 1, lambda: "advice")
+        with mock.patch("performance_gate.time.sleep", side_effect=sleep):
+            pace.wait_for_quiet(machine, .02, 1, lambda: "advice")
         self.assertGreater(machine.reads, 6)
         self.assertEqual(pace.allowed, 4)
         self.assertIsNotNone(pace.deadline)
@@ -535,25 +542,44 @@ class PaceTest(unittest.TestCase):
 
 
 class LoadedMachine(FakeMachine):
-    """A host of 10 CPUs whose other programs leave OTHERS_IDLE of them idle; the samples of TIMING take one
-    CPU each, for as long as they run."""
+    """A host of 10 CPUs whose other programs leave OTHERS_IDLE of them idle; each measurement unit
+    uses one CPU from its opening memory read through its closing memory read."""
 
-    def __init__(self, timing, others_idle):
+    def __init__(self, others_idle):
         super().__init__()
-        self.timing = timing
         self.others_idle = others_idle
-        self.last = time.monotonic()
+        self.workers = set()
+        self.unit_time = 0
+        self.last = self.changed = time.monotonic()
+
+    def account(self, now):
+        self.unit_time += len(self.workers) * (now - self.changed)
+        self.changed = now
+
+    def memory(self):
+        worker = threading.get_ident()
+        with self.lock:
+            opening = worker not in self.workers
+            if opening:
+                self.account(time.monotonic())
+                self.workers.add(worker)
+        memory = super().memory()
+        if not opening:
+            with self.lock:
+                self.account(time.monotonic())
+                self.workers.remove(worker)
+        return memory
 
     def cpu(self):
-        self.reads += 1
-        with self.timing.lock:
+        with self.lock:
+            self.reads += 1
             now = time.monotonic()
-            self.timing.account(now)
-            running = self.timing.unit_time / (now - self.last) if now > self.last else self.timing.active
-            self.timing.unit_time, self.last = 0, now
-        idle = max(0, round(100 * (self.others_idle - running / 10)))
-        self.ticks = [self.ticks[0] + 100 - idle, self.ticks[1], self.ticks[2] + idle, self.ticks[3]]
-        return list(self.ticks)
+            self.account(now)
+            running = self.unit_time / (now - self.last) if now > self.last else len(self.workers)
+            self.unit_time, self.last = 0, now
+            idle = max(0, round(100 * (self.others_idle - running / 10)))
+            self.ticks = [self.ticks[0] + 100 - idle, self.ticks[1], self.ticks[2] + idle, self.ticks[3]]
+            return list(self.ticks)
 
 
 class ConcurrentTiming(Timing):
@@ -566,20 +592,12 @@ class ConcurrentTiming(Timing):
         self.lock = threading.Lock()
         self.active = 0
         self.peak = 0
-        self.unit_time = 0
-        self.changed = time.monotonic()
         self.running = []
         self.by_thread = {}
-
-    def account(self, now):
-        """Add the time since the number of running samples last changed, weighted by that number."""
-        self.unit_time += self.active * (now - self.changed)
-        self.changed = now
 
     def __call__(self, command, machine, args, metrics):
         name = Path(command[0]).name
         with self.lock:
-            self.account(time.monotonic())
             self.active += 1
             self.peak = max(self.peak, self.active)
             self.running.append(self.active)
@@ -593,7 +611,6 @@ class ConcurrentTiming(Timing):
                 return super().__call__(command, machine, args, metrics)
         finally:
             with self.lock:
-                self.account(time.monotonic())
                 self.active -= 1
 
 
@@ -614,7 +631,7 @@ class ParallelTest(unittest.TestCase):
         # leave 25%. The gate settles on two at once without pausing and gives every unit its valid pairs.
         timing = ConcurrentTiming()
         log = []
-        results = self.run_units(timing, jobs=4, cases=("vm", "sort"), machine=LoadedMachine(timing, .55),
+        results = self.run_units(timing, jobs=4, cases=("vm", "sort"), machine=LoadedMachine(.55),
                                  pace=Pace(4, 10, 5, quiet_seconds=0, log=log.append))
         self.assertEqual(log, [])
         self.assertEqual({sum(not pair["excluded"] for pair in pairs) for pairs in results.values()}, {2})
@@ -832,6 +849,41 @@ class GateTest(unittest.TestCase):
         report = json.loads(reports[-1].read_text()) if reports else None
         return code, report
 
+    def run_gate_with_disturbed_unit(self, timing, phase, *argv, busy_sample=None):
+        machine = FakeMachine()
+        read_cpu = machine.cpu
+        measurement = None
+        reads_after_completion = 0
+        busy = threading.Event()
+        if busy_sample is not None:
+            timing.on_sample[busy_sample] = busy.set
+
+        def sample_cpu():
+            nonlocal reads_after_completion
+            if measurement is not None and reads_after_completion < 2:
+                pairs, start_count = measurement
+                reads_after_completion += len(pairs) > start_count
+                if busy.is_set():
+                    machine.busy_next(1)
+                else:
+                    machine.freeze_next(1)
+            return read_cpu()
+
+        def measure_units_with_disturbance(units, images, rounds, rng, measure, machine, args,
+                                           checksums=None, sample_ms=None, kept=None, *options, **kwargs):
+            nonlocal measurement
+            # The sampler may read before the worker starts or while it is finishing the unit.
+            # Hold the readings through the first completed pair and one further reading.
+            if measurement is None and rounds == 1 and units and units[0][0][0] == phase:
+                measurement = (kept, len(kept))
+            return measure_units(units, images, rounds, rng, measure, machine, args, checksums,
+                                 sample_ms, kept, *options, **kwargs)
+
+        with mock.patch.object(self.workspace, "machine", return_value=machine), \
+                mock.patch.object(machine, "cpu", side_effect=sample_cpu), \
+                mock.patch("performance_gate.measure_units", side_effect=measure_units_with_disturbance):
+            return self.run_gate(timing, *argv)
+
     def records(self):
         return sorted((self.workspace.root / "performance" / "records").glob("*.json"))
 
@@ -958,10 +1010,8 @@ class GateTest(unittest.TestCase):
         self.assertIn("the host has room again", self.log)
 
     def test_warmup_pairs_without_new_cpu_ticks_are_measured_again(self):
-        # Darwin updates CPU ticks once a second; readings without new ticks cannot judge a pair. The 48 reads
-        # from the first warm-up sample on see none.
-        timing = Timing(on_call={1: lambda: (self.workspace.made.freeze_next(48), time.sleep(.01))})
-        code, report = self.run_gate(timing, "--case", "vm", "--case", "sort")
+        # Darwin can report unchanged CPU ticks throughout a pair. The first warm-up pair sees none.
+        code, report = self.run_gate_with_disturbed_unit(Timing(), "warmup", "--case", "vm", "--case", "sort")
         self.assertEqual((code, report["verdict"]), (3, "neutral"))
         warmup = report["samples"]["warmup"]
         self.assertEqual(warmup[0]["excluded"], ["too few CPU ticks"])
@@ -1145,10 +1195,9 @@ class GateTest(unittest.TestCase):
 
     def test_outlier_pair_measured_on_a_busy_host_is_measured_again(self):
         # The host turns busy as the outlier's unit is measured again, so that pair is measured once more.
-        timing = Timing(spikes={("candidate", "vm", 3): [.15]},
-                        on_sample={("candidate", "vm", 3, ROUNDS): lambda: (self.workspace.made.busy_next(20),
-                                                                            time.sleep(.01))})
-        code, report = self.run_gate(timing, "--case", "vm")
+        timing = Timing(spikes={("candidate", "vm", 3): [.15]})
+        code, report = self.run_gate_with_disturbed_unit(timing, "main", "--case", "vm",
+                                                        busy_sample=("candidate", "vm", 3, ROUNDS))
         self.assertEqual((code, report["verdict"]), (3, "neutral"))
         again = [pair for pair in report["samples"]["main"] if pair["unit"] == ["main", "vm", 3]][ROUNDS:]
         self.assertIn("CPU availability", again[0]["excluded"])
