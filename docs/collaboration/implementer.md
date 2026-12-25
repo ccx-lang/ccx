@@ -4,7 +4,7 @@
 
 ## 领取
 
-1. 会话开始时先运行 `python3 tools/collaboration_events.py implementer pending`。有带 `status:changes` 的 PR 先按「处理审核意见」处理。有带 `status:in-progress` 的 Issue 时，还没开 PR 就接着实现，PR 已在审核中就按「提交之后」等待。都没有时再领取。没有可领取的 Issue 时，按[事件工具](README.md#事件工具)运行 `implementer wait` 等待，收到事件后按事件处理。
+1. 会话开始时先运行 `python3 tools/collaboration_events.py implementer pending`。标题为 `revert(…)` 的 Issue 用来撤销挡住 `main` 的合并，最先领取，已领取的最先完成。有带 `status:changes` 的 PR 先按「处理审核意见」处理。有带 `status:in-progress` 的 Issue 时，还没开 PR 就接着实现，PR 已在审核中就按「提交之后」等待。都没有时再领取。没有可领取的 Issue 时，按[事件工具](README.md#事件工具)运行 `implementer wait` 等待，收到事件后按事件处理。
 2. 只领取带 `status:ready` 的 Issue。带子任务列表、处于 `status:in-progress` 的 Issue，从第一个未勾选且没有开放 PR 的子任务接着做。领取前读 Issue、AGENTS.md 和 Issue 参考中的文档。
 3. 验收标准不清楚时，先在 Issue 中提问，不按猜测实现。
 4. 领取时把标签改为 `status:in-progress`，评论写明分支名。
@@ -13,7 +13,7 @@
 ## 实现与提交
 
 1. 从最新的 `main` 建分支，分支名用 `<type>/<主题>`，例如 `perf/target-rule-index`。
-2. 按 AGENTS.md 实现、测试、运行门禁，带上性能记录、变更片段和文档。
+2. 按 AGENTS.md 实现、测试、运行门禁，带上性能记录、变更片段和文档。每次启动门禁前先运行一次 `implementer pending`，出现回退 Issue 时先做回退。
 3. PR 标题沿用 Issue 标题，子任务的 PR 按该项内容另拟标题。正文第一行写 `Role: implementer`，并写明 `Closes #N`（子任务写 `Refs #N` 和完成的是哪一项，提交说明中也不写 `Closes #N`）、逐条对应验收标准的验证命令与结果（子任务对应本项列出的验收标准）、性能结论，以及没有在本机验证的项目。
 4. 按 AGENTS.md 的「推送与 PR」开草稿 PR，Change record 通过后加 `status:review`。PR 保持草稿，审核通过后由主管标为可评审并运行完整 CI。
 
@@ -25,7 +25,7 @@
    - 加上 `status:blocked`：读评论中写明的原因，需要实现者处理的就处理，否则继续等待。
    - 评论：回复主管或维护者的提问和要求。审核意见等主管把标签改为 `status:changes` 后再处理。
    - PR 合并或关闭：删除自己的工作树和本地分支。Issue 还有未完成的子任务时接着做下一项，否则回到「领取」。
-   - `status:ready`：当前任务完成后再领取。
+   - `status:ready`：标题为 `revert(…)` 的立即领取，其余的等当前任务完成后再领取。
 
 ## 处理审核意见
 
