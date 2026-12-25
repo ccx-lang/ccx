@@ -5,6 +5,8 @@ on:
   # tree that the pull request tested. docs/ci.md explains when to restore a push trigger.
   pull_request:
     branches: [main]
+    # A draft is still under review and runs only Change record. Marking it ready runs the full CI.
+    types: [opened, synchronize, reopened, ready_for_review]
   merge_group:
     types: [checks_requested]
   # macOS runners are scarce, so pull requests leave the macOS jobs and the release rehearsal
@@ -27,7 +29,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
-      markdown-only: ${{ steps.changes.outputs.markdown-only }}
+      report-only: ${{ steps.changes.outputs.report-only }}
     permissions:
       contents: read
       # The release tool looks up a merged PR whose number its merge title lacks.
@@ -38,20 +40,25 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Detect Markdown-only changes
+      - name: Detect drafts and Markdown-only changes
         if: github.event_name == 'pull_request'
         id: changes
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
+          DRAFT: ${{ github.event.pull_request.draft }}
         run: |
-          markdown_only=false
-          # A PR changing the classifier must still be judged by the base revision.
-          classifier="$RUNNER_TEMP/markdown-only.sh"
-          if git show "$BASE:.github/scripts/markdown-only.sh" > "$classifier" 2>/dev/null &&
-             sh "$classifier" "$BASE" HEAD; then
-            markdown_only=true
+          report_only=false
+          if [ "$DRAFT" = true ]; then
+            report_only=true
+          else
+            # A PR changing the classifier must still be judged by the base revision.
+            classifier="$RUNNER_TEMP/markdown-only.sh"
+            if git show "$BASE:.github/scripts/markdown-only.sh" > "$classifier" 2>/dev/null &&
+               sh "$classifier" "$BASE" HEAD; then
+              report_only=true
+            fi
           fi
-          echo "markdown-only=$markdown_only" >> "$GITHUB_OUTPUT"
+          echo "report-only=$report_only" >> "$GITHUB_OUTPUT"
       - name: Check change fragments
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
@@ -87,13 +94,13 @@ jobs:
           fi
           python3 "$tools/performance_records.py" check-range --base "$BASE" --head "$HEAD" --branch "$HEAD_BRANCH"
       - name: Check documentation links
-        if: ${{ !cancelled() && steps.changes.outputs.markdown-only == 'true' }}
+        if: ${{ !cancelled() && steps.changes.outputs.report-only == 'true' }}
         run: python3 tools/doc_links.py
 
   linux:
     name: Linux quality
     needs: change-record
-    if: ${{ !cancelled() && needs.change-record.outputs.markdown-only != 'true' }}
+    if: ${{ !cancelled() && needs.change-record.outputs.report-only != 'true' }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     steps:
@@ -192,7 +199,7 @@ jobs:
     uses: ./.github/workflows/bootstrap.yml
     with:
       ref: ${{ github.sha }}
-      markdown-only: ${{ needs.change-record.outputs.markdown-only == 'true' }}
+      report-only: ${{ needs.change-record.outputs.report-only == 'true' }}
       release-artifacts: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
       macos: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
 
