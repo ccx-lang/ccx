@@ -32,6 +32,24 @@ CASES = (
      "2:56: called pointer does not point to a function"),
     ("multibyte_character_literal", MODULE + "int main(void) { return 'é'; }\n",
      "2:25: multi-byte character constants are not supported"),
+    ("raw_escape", MODULE.encode() + b"int '\x1B' = 1;\n",
+     r"2:5: expected identifier: '\x1B'"),
+    ("invalid_utf8_detail", MODULE.encode() + b"int '\xE2' = 1;\n",
+     r"2:5: expected identifier: '\xE2'"),
+    ("assertion_newline", MODULE + r'static_assert(0, "first\nsecond");' + "\n",
+     r"2:1: static assertion failed: first\nsecond"),
+    ("c1_control", MODULE + 'static_assert(0, "\u0085");\n',
+     r"2:1: static assertion failed: \u0085"),
+    ("bidi_control", MODULE + 'static_assert(0, "\u202E");\n',
+     r"2:1: static assertion failed: \u202E"),
+    ("del", MODULE + 'static_assert(0, "\x7F");\n',
+     r"2:1: static assertion failed: \x7F"),
+    ("literal_backslash", MODULE + r'static_assert(0, "中文\tname\\n\r");' + "\n",
+     r"2:1: static assertion failed: 中文\tname\n\x0D"),
+    ("malformed_detail", MODULE + r'static_assert(0, "\xED\xA0\x80\xF0\x9F");' + "\n",
+     r"2:1: static assertion failed: \xED\xA0\x80\xF0\x9F"),
+    ("long_detail", MODULE + 'static_assert(0, "' + r"中文🙂\t\x1B" * 512 + '");\n',
+     "2:1: static assertion failed: " + r"中文🙂\t\x1B" * 512),
 )
 
 VALID = r"""module diagnostics;
@@ -57,7 +75,7 @@ def main(compiler):
         for label, source, diagnostic in CASES:
             path = root / f"{label}.ccx"
             output = path.with_suffix(".ir")
-            path.write_bytes(source.encode("utf-8"))
+            path.write_bytes(source.encode("utf-8") if isinstance(source, str) else source)
             result = compile_module(compiler, path, output)
             expected = f"{path}:{diagnostic}\n".encode()
             if result.returncode != 1 or result.stderr != expected or output.exists():

@@ -317,7 +317,7 @@ check_host_projection()
     fi
     sed '/^test /d; /^test-source /d; /^module tests\./d' tests/native/ir/optimize.build > "$tmp/project.build"
     case "$host_target" in
-        *-linux-*) printf 'link runtime.linux\nlink runtime.string\nlink runtime.bytes\n' >> "$tmp/project.build" ;;
+        *-linux-*) printf 'link runtime.linux\nlink runtime.string\n' >> "$tmp/project.build" ;;
         *-macos-*) printf 'link runtime.host\nlink runtime.host_platform\nlink runtime.host_darwin\n' >> "$tmp/project.build" ;;
     esac
     printf 'module audit.project %s/project.ccx\nentry audit.project\n' "$tmp" >> "$tmp/project.build"

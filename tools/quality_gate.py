@@ -24,12 +24,12 @@ CORE = tuple(ROOT / "src" / f"{name}.ccx" for name in
              ("parse", "digest", "ir_write", "target", "ir", "ir_attributes", "optimize", "mutate", "code", "wasm", "elf", "macho", "coff", "pe", "pdb", "object", "c", "build"))
 HOST_OS = "darwin" if platform.system() == "Darwin" else "linux"
 HOST_STREAMS = ROOT / "runtime/host_platform.ccx"
-HOST_RUNTIME = (ROOT / "runtime/host.ccx", HOST_STREAMS, ROOT / "runtime" / f"host_{HOST_OS}.ccx")
+BYTE_MODULE = ROOT / "runtime/bytes.ccx"
+HOST_RUNTIME = (ROOT / "runtime/host.ccx", HOST_STREAMS, BYTE_MODULE, ROOT / "runtime" / f"host_{HOST_OS}.ccx")
 HOST_MODULES = (*CORE, *HOST_RUNTIME, ROOT / "runtime/args.ccx", ROOT / "src/cli.ccx",
                 ROOT / "src/version.ccx", ROOT / "src/main.ccx")
 UNIT_MODULES = tuple(ROOT / "tests/unit" / f"{name}.ccx" for name in ("unit", "lexer_unit", "encoding_unit", "data_unit"))
 UNIT_SOURCES = (*UNIT_MODULES, *CORE, *HOST_RUNTIME)
-BYTE_MODULE = ROOT / "runtime/bytes.ccx"
 BYTE_CHECK_SOURCE = Path("tests/modules/bytes_check.ccx")
 NATIVE_COVERAGE_FIXTURE = Path("tests/coverage/native_coverage.ccx")
 COVERAGE_PROCESS_SOURCE = Path("tests/coverage/native_coverage_process.ccx")

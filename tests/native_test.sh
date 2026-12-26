@@ -232,7 +232,10 @@ expect_text "PASS tests.lexer::recognizes_offsetof_keyword"
 expect_text "PASS tests.lexer::recognizes_unreachable_keyword"
 expect_text "PASS tests.lexer::rejects_truncated_utf8"
 expect_text "PASS tests.lexer::reports_a_stray_backslash"
-expect_text "Result: 32 passed, 0 failed, 0 errors"
+expect_text "PASS tests.lexer::reports_a_stray_backtick"
+expect_text "PASS tests.lexer::reports_the_codepoint_before_utf8_surrogates"
+expect_text "PASS tests.lexer::reports_the_codepoint_after_utf8_surrogates"
+expect_text "Result: 35 passed, 0 failed, 0 errors"
 run_tests tests/native/lexer.build --mutate --min-mutation-score=100
 result=$(run_tests tests/native/bytes.build --mutate --min-mutation-score=75)
 case "$result" in

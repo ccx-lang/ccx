@@ -75,6 +75,15 @@ static void diagnostic(const char *text)
     write_all(2, text, strlen(text));
 }
 
+static void diagnostic_detail(const char *text)
+{
+    char buffer[256];
+    while (*text) {
+        unsigned length = source::ccx_diagnostic_detail_chunk(&text, buffer, sizeof buffer);
+        write_all(2, buffer, length);
+    }
+}
+
 static char *decimal_digits(unsigned value, char *end)
 {
     char *begin = end;
@@ -110,7 +119,7 @@ extern "C" void host_diagnostic(Location loc, const char *message, const char *d
     diagnostic(message);
     if (detail) {
         diagnostic(": ");
-        diagnostic(detail);
+        diagnostic_detail(detail);
     }
     diagnostic("\n");
 }

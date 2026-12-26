@@ -187,6 +187,12 @@ void reports_a_stray_backslash(void)
     scan_module_character("\\");
 }
 
+#test[exit=1, stderr="source.ccx:1:1: unexpected character: `\n"]
+void reports_a_stray_backtick(void)
+{
+    scan_module_character("`");
+}
+
 #test[exit=1, stderr="source.ccx:1:1: invalid UTF-8 byte: 0x80"]
 void rejects_a_lone_utf8_continuation(void)
 {
@@ -233,6 +239,18 @@ void rejects_utf8_surrogates(void)
 void rejects_the_largest_utf8_surrogate(void)
 {
     scan_module_character("\xED\xBF\xBF");
+}
+
+#test[exit=1, stderr="source.ccx:1:1: unexpected character: U+D7FF\n"]
+void reports_the_codepoint_before_utf8_surrogates(void)
+{
+    scan_module_character("\xED\x9F\xBF");
+}
+
+#test[exit=1, stderr="source.ccx:1:1: unexpected character: U+E000\n"]
+void reports_the_codepoint_after_utf8_surrogates(void)
+{
+    scan_module_character("\xEE\x80\x80");
 }
 
 #test[exit=1, stderr="source.ccx:1:1: invalid UTF-8 byte: 0xF4"]

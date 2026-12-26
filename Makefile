@@ -4,7 +4,7 @@ CPPFLAGS ?=
 WARNINGS = -std=c11 -Wall -Wextra -Wpedantic
 # The hosted CCX runtime binds these libc functions through an opaque stream type.
 HOST_LIBC = -fno-builtin-fopen -fno-builtin-fread -fno-builtin-fwrite
-HOST_RUNTIME = build/host.c build/host_platform.c
+HOST_RUNTIME = build/host.c build/host_platform.c build/bytes.c
 ifeq ($(shell uname -s),Darwin)
 HOST_RUNTIME += build/host_darwin.c
 else
