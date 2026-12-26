@@ -18,6 +18,76 @@ static const int64_t max_i64 = 9223372036854775807L;
 static const int64_t min_i64 = -9223372036854775807L - 1;
 static const unsigned max_u32 = 4294967295U;
 enum { max_i32 = 2147483647 };
+enum { c_tokens = 1, module_tokens = 2 };
+
+/* Single-character punctuation by byte. Non-ASCII masks are zero. Quotes are literals. */
+static const uint64_t module_punctuation[4] = {
+    (1ULL << '!') | (1ULL << '#') | (1ULL << '%') | (1ULL << '&') |
+    (1ULL << '(') | (1ULL << ')') | (1ULL << '*') | (1ULL << '+') |
+    (1ULL << ',') | (1ULL << '-') | (1ULL << '.') | (1ULL << '/') |
+    (1ULL << ':') | (1ULL << ';') | (1ULL << '<') | (1ULL << '=') |
+    (1ULL << '>') | (1ULL << '?'),
+    (1ULL << ('[' - 64)) | (1ULL << (']' - 64)) | (1ULL << ('^' - 64)) |
+    (1ULL << ('{' - 64)) | (1ULL << ('|' - 64)) | (1ULL << ('}' - 64)) | (1ULL << ('~' - 64))
+};
+
+static int source_codepoint(const unsigned char *text)
+{
+    unsigned code = text[0], length, minimum;
+    if (code < 0x80)
+        return (int)code;
+    if (code >= 0xC2 && code <= 0xDF) {
+        code &= 0x1F;
+        length = 2;
+        minimum = 0x80;
+    } else if (code >= 0xE0 && code <= 0xEF) {
+        code &= 0x0F;
+        length = 3;
+        minimum = 0x800;
+    } else if (code >= 0xF0 && code <= 0xF4) {
+        code &= 7;
+        length = 4;
+        minimum = 0x10000;
+    } else {
+        return -1;
+    }
+    for (unsigned i = 1; i < length; ++i) {
+        unsigned byte = text[i];
+        /* A NUL terminator is also a non-continuation. Stop before reading beyond it. */
+        if ((byte & 0xC0) != 0x80)
+            return -1;
+        code = (code << 6) | (byte & 0x3F);
+    }
+    if (code < minimum || (code >= 0xD800 && code <= 0xDFFF) || code > 0x10FFFF)
+        return -1;
+    return (int)code;
+}
+
+#attr[noreturn]
+static void unexpected_source_character(Location loc, const char *at)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    unsigned byte = (unsigned char)at[0];
+    char detail[9] = {0};
+    if (byte >= '!' && byte <= '~') {
+        detail[0] = (char)byte;
+        abi::fail(loc, "unexpected character", detail);
+    }
+    int code = source_codepoint((const unsigned char *)at);
+    if (code < 0) {
+        detail[0] = '0';
+        detail[1] = 'x';
+        detail[2] = hex[byte >> 4];
+        detail[3] = hex[byte & 15];
+        abi::fail(loc, "invalid UTF-8 byte", detail);
+    }
+    unsigned width = code > 0xFFFFF ? 6 : code > 0xFFFF ? 5 : 4;
+    detail[0] = 'U';
+    detail[1] = '+';
+    for (unsigned i = 0; i < width; ++i)
+        detail[1 + width - i] = hex[((unsigned)code >> (4 * i)) & 15];
+    abi::fail(loc, "unexpected character", detail);
+}
 
 static int letter(char c)
 {
@@ -118,6 +188,10 @@ extern "C" void next(Parser *p)
                (!p->c_mode && (*p->cursor == '.' ||
                 (*p->cursor == '-' && p->cursor[1] != '>'))))
             advance(p);
+    } else if (p->c_mode == module_tokens) {
+        unsigned byte = (unsigned char)*start;
+        if (!((module_punctuation[byte >> 6] >> (byte & 63)) & 1))
+            unexpected_source_character(p->loc, start);
     }
     size = (size_t)(p->cursor - start);
     p->token_size = size;
@@ -132,7 +206,7 @@ extern "C" void next(Parser *p)
     p->text[size] = '\0';
 }
 
-static void init(Parser *p, const char *path, const char *source, const CSource *mapped)
+static void init(Parser *p, const char *path, const char *source, const CSource *mapped, int mode)
 {
     p->loc.path = path;
     p->path = path;
@@ -141,7 +215,7 @@ static void init(Parser *p, const char *path, const char *source, const CSource 
     p->cursor = source;
     p->line = 1;
     p->column = 1;
-    p->c_mode = mapped != nullptr;
+    p->c_mode = mode;
     p->track_ranges = 0;
     p->previous_end = (Location){0};
     next(p);
@@ -149,12 +223,17 @@ static void init(Parser *p, const char *path, const char *source, const CSource 
 
 extern "C" void parser_init(Parser *p, const char *path, const char *source)
 {
-    init(p, path, source, nullptr);
+    init(p, path, source, nullptr, 0);
 }
 
 extern "C" void c_parser_init(Parser *p, const char *path, const CSource *source)
 {
-    init(p, path, source->text, source);
+    init(p, path, source->text, source, c_tokens);
+}
+
+extern "C" void module_parser_init(Parser *p, const char *path, const CSource *source)
+{
+    init(p, path, source->text, source, module_tokens);
 }
 
 extern "C" int take(Parser *p, const char *text)
@@ -173,8 +252,11 @@ extern "C" void expect(Parser *p, const char *text)
 
 extern "C" void name(Parser *p, char out[types::NAME_SIZE])
 {
-    if (!letter(p->text[0]))
+    if (!letter(p->text[0])) {
+        if (p->c_mode == module_tokens && !p->text[0])
+            abi::fail(p->loc, "unexpected end of file", nullptr);
         abi::fail(p->loc, "expected identifier", p->text);
+    }
     abi::strcpy(out, p->text);
     next(p);
 }
