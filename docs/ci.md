@@ -1,6 +1,6 @@
 # CI 测试矩阵
 
-目标为 `main` 的 Pull Request 和合并队列会触发 [CI](../.github/workflows/ci.yml)。CI 每周六 09:00 UTC 还对 `main` 完整运行一次，也可用 `gh workflow run ci.yml --ref BRANCH` 对任意分支手动运行。GitHub 的 macOS arm64 runner 容量不足，PR 的 macOS 任务常常排队数小时，最后因拿不到 runner 被取消，PR 因此无法合并。2026-12-22 起，PR 和合并队列不运行 macOS check、macOS 的自举和原生单测任务以及发布演练，这些任务只在每周运行和手动运行中执行。macOS 特有的问题最晚在当周的运行中发现，不再逐个 PR 拦截。改动 Mach-O、Darwin 运行时、`bootstrap-macos.ccx` 或 macOS 任务时，审核通过后、合并前由主管手动运行一次。每周运行失败时，GitHub 通知最后修改定时设置的人，修复另提 PR。Change record 只在 PR 和合并队列中运行。推送到 `main` 不触发 CI：Ruleset 要求分支与 `main` 同步后才能合并，且没有绕过者，合并后的树就是 PR 中测试过的树。关闭这项要求或增加绕过者时，恢复 `push` 触发。同一分支有新推送时，CI 取消旧的运行。CI 调用可复用的 [Bootstrap](../.github/workflows/bootstrap.yml) 工作流重建被测提交。[Bootstrap each commit](../.github/workflows/bootstrap-commits.yml) 需要手动运行 `gh workflow run bootstrap-commits.yml --ref BRANCH -f head=BRANCH`，`--ref` 让它使用分支上的工作流。它对分支相对 `main` 新增的 1 到 20 个提交逐一运行 Bootstrap 的五个任务。修改工作流、开发门禁或自举验证工具时，同步更新本文件。
+目标为 `main` 的 Pull Request 和合并队列会触发 [CI](../.github/workflows/ci.yml)。CI 每周六 09:00 UTC 还对 `main` 完整运行一次，也可用 `gh workflow run ci.yml --ref BRANCH` 对任意分支手动运行。GitHub 的 macOS arm64 runner 容量不足，PR 的 macOS 任务常常排队数小时，最后因拿不到 runner 被取消，PR 因此无法合并。2026-12-22 起，PR 和合并队列不运行 macOS check、macOS 的自举和原生单测任务以及发布演练，这些任务只在每周运行和手动运行中执行。macOS 上的问题在本机开发和审核时解决：实现者提交前运行 macOS check，PR 改动 Mach-O、macOS 使用的运行时或 `bootstrap-macos.ccx` 时，审核者运行 macOS 自举和 x86-64 完整原生单测，见[在本机验证 macOS](design/compiler.md#在本机验证-macos)。每周运行在 GitHub 的环境中复查 `main`，对 CI 的 macOS 任务本身的改动也由它验证。没有 Mac 可用时才手动运行。每周运行失败时，GitHub 通知最后修改定时设置的人，修复另提 PR。Change record 只在 PR 和合并队列中运行。推送到 `main` 不触发 CI：Ruleset 要求分支与 `main` 同步后才能合并，且没有绕过者，合并后的树就是 PR 中测试过的树。关闭这项要求或增加绕过者时，恢复 `push` 触发。同一分支有新推送时，CI 取消旧的运行。CI 调用可复用的 [Bootstrap](../.github/workflows/bootstrap.yml) 工作流重建被测提交。[Bootstrap each commit](../.github/workflows/bootstrap-commits.yml) 需要手动运行 `gh workflow run bootstrap-commits.yml --ref BRANCH -f head=BRANCH`，`--ref` 让它使用分支上的工作流。它对分支相对 `main` 新增的 1 到 20 个提交逐一运行 Bootstrap 的五个任务。修改工作流、开发门禁或自举验证工具时，同步更新本文件。
 
 `gh workflow run bootstrap-commits.yml --ref BRANCH -f head=BRANCH -f x86-allocation=true` 只运行原生 x86-64 Linux 的分配评估，以 `--ref` 对应的提交为固定输入。该入口用同一份源码和宿主编译器对照无分配、R13/R14 分配及附带目标专用直接复制规则的三档。它执行 SysV 互链与各档的 `-O1` 三代自举，分别对相邻的两档配置做整数负载配对计时，并上传代码节大小、原始样本与筛选理由。 [评估脚本](../tools/benchmark_x86_allocation.sh)
 
@@ -143,7 +143,7 @@ x86-64 macOS 的自举、回归和原生单测都在 Apple 芯片上经 Rosetta 
 4. 同一编译器二进制的同一检查只放在一个任务中。在另一个二进制、系统或平台上重复运行时，按上表说明它依赖的对象。
 5. 移动、合并或删除检查时，在提交说明中写明原有效果由哪项检查承接。
 
-提交前运行的 `make quality` 覆盖测试质量、本机宿主版的编译器回归、本机系统行为，以及本机运行器可执行的目标。CI 补齐其他宿主系统、其他目标平台、自举和输出一致，其中 macOS 部分在每周运行和手动运行中补齐。日常的 `make check` 运行同样的回归脚本，原生单测只运行基线、测试框架行为和变异冒烟，设置 `CCX_NATIVE_SCOPE=full` 时也运行变异得分。`make quality` 不受 shell 中 `CCX_NATIVE_SCOPE` 和 `CCX_NATIVE_TARGET` 的影响，总是在宿主目标上运行完整范围。
+提交前运行的 `make quality` 覆盖测试质量、本机宿主版的编译器回归、本机系统行为，以及本机运行器可执行的目标。CI 补齐其他宿主系统、其他目标平台、自举和输出一致。macOS 的部分[在本机补齐](design/compiler.md#在本机验证-macos)，每周运行再复查 `main`。日常的 `make check` 运行同样的回归脚本，原生单测只运行基线、测试框架行为和变异冒烟，设置 `CCX_NATIVE_SCOPE=full` 时也运行变异得分。`make quality` 不受 shell 中 `CCX_NATIVE_SCOPE` 和 `CCX_NATIVE_TARGET` 的影响，总是在宿主目标上运行完整范围。
 
 ## 当前任务矩阵
 

@@ -583,7 +583,7 @@ cmp "$out/ccx-stage2" "$out/ccx-stage3"
 
 命令行与 `ccx build` 的每个输出先写入同一目录下的临时文件，设置最终权限后改名替换目标路径。可执行文件的权限为 0755，其他输出为 0666 去掉当前 umask，模块缓存记录为 0600。创建、写入、设权或改名失败时删除临时文件，原有输出保持不变。替换后的产物是新文件，macOS 按文件缓存代码签名，因此运行过的旧可执行文件不会让新产物在启动时被系统终止。目标路径是符号链接时替换链接本身，`/dev/` 下的设备路径（例如 `/dev/null`）直接写入。
 
-文件打开、读写、输出设权和缓存目录创建发生系统错误时，诊断包含失败操作和原因。宿主版及 Linux 静态版为共有的常见错误号使用相同的英文说明，其余错误号显示为 `system error N`。关闭和删除临时文件时保留原操作的错误号。缓存记录的读写失败仍可回退到正常构建，输出目录须预先存在。
+文件打开、读写、输出设权和缓存目录创建发生系统错误时，诊断包含失败操作和原因。宿主版、macOS 自举版和 Linux 静态版为共有的常见错误号使用相同的英文说明，其余错误号显示为 `system error N`。关闭和删除临时文件时保留原操作的错误号。缓存记录的读写失败仍可回退到正常构建，输出目录须预先存在。
 
 `runtime.args` 根据应用提供的表逐个读取 `argv`，无需分配内存。常规模式接受 `-vq` 短开关组合、`-farchive`、`-f archive`、`--file=archive` 和 `--file archive`。`-` 是普通操作数，`--` 结束选项解析。结果包含原始参数、选项编号和值。应用可用同一个编号定义长短别名，并决定哪些选项可重复、如何处理未知选项和缺失值。CCX 由 `ccx.cli` 选择子命令、检查选项并生成驱动参数。它使用字面匹配模式保留 `--target=ID`、`-O1` 和 `-o OUTPUT` 的现有形式。[通用接口](../../runtime/args_api.ccx) · [CCX 参数规则](../../src/cli.ccx)
 
@@ -616,7 +616,7 @@ cmp build/bootstrap/ccx-stage2 build/bootstrap/ccx-stage3
 
 三个 Linux 目标均已通过 Stage 2 与 Stage 3 字节比较、语义回归和静态产物检查。为种子和各阶段加上 `--target-file=targets/aarch64-linux-lp64.target` 或 `--target-file=targets/x86-64-linux-lp64.target` 可使用同一份清单自举另外两个目标。
 
-自举验证工具在对应 Linux 环境执行上述三代构建。每代以空 `PATH` 运行，`strace` 记录执行的程序，只允许出现该代编译器本身。Docker Desktop 的 Rosetta 在同一进程中重复执行 x86-64 映像，因此同一编译器可出现多次。随后检查各代 ELF 的机器类型和程序头，确认没有动态解释器和动态段，并比较 Stage 2 与 Stage 3。两代编译器分别构建并运行单文件模块、文本 IR 和模块清单示例，核对三类非法输入的诊断位置与原因，并比较两代生成的裸机 ELF 和 Wasm 模块。`--compare-with` 要求 Stage 2 与指定编译器字节一致，CI 用它比较宿主版交叉生成的种子。`bootstrap.log` 记录平台、种子与各输入文件的 SHA-256、所在提交、本地改动和各代摘要。[Linux 自举验证工具](../../tools/bootstrap_linux.py)
+自举验证工具在对应 Linux 环境执行上述三代构建。每代以空 `PATH` 运行，`strace` 记录执行的程序，只允许出现该代编译器本身。Docker Desktop 的 Rosetta 在同一进程中重复执行 x86-64 映像，因此同一编译器可出现多次。随后检查各代 ELF 的机器类型和程序头，确认没有动态解释器和动态段，并比较 Stage 2 与 Stage 3。两代编译器分别构建并运行单文件模块、文本 IR 和模块清单示例，核对三类非法输入的诊断位置与原因，以及文件读写失败的诊断，并比较两代生成的裸机 ELF 和 Wasm 模块。`--compare-with` 要求 Stage 2 与指定编译器字节一致，CI 用它比较宿主版交叉生成的种子。`bootstrap.log` 记录平台、种子与各输入文件的 SHA-256、所在提交、本地改动和各代摘要。[Linux 自举验证工具](../../tools/bootstrap_linux.py)
 
 ```sh
 python3 tools/bootstrap_linux.py build/bootstrap/ccx-seed build/bootstrap/rv64
@@ -865,9 +865,9 @@ LDFLAGS=-Wl,-ld_classic make quality \
 
 ### GitHub 合并门禁
 
-贡献者向 `main` 提交 Pull Request，按[合作模式](../../AGENTS.md#合作模式)审核与合并。所有角色共用一个 GitHub 账号，该账号不能批准自己的 PR，所以 Ruleset 不要求批准，而是要求评审线程全部解决、分支与 `main` 同步，并要求 **Change record**、**Linux quality**、**Windows x64 PE execution** 和 **Bootstrap** 下 PR 运行的检查通过。草稿 PR 只运行 **Change record**，审核通过、标为可评审后才运行其余检查。GitHub 的 macOS arm64 runner 容量不足，**macOS check**、macOS 的自举和原生单测任务以及发布演练不在 PR 中运行，改为每周对 `main` 运行一次，也可对任意分支手动运行。**Bootstrap / Compare outputs** 要求本次运行的全部自举任务成功，包括不单独设为必需检查的 RV64 原生单测任务，以及每周和手动运行中的 x86-64 macOS 原生单测任务。[CI 工作流](../../.github/workflows/ci.yml)
+贡献者向 `main` 提交 Pull Request，按[合作模式](../../AGENTS.md#合作模式)审核与合并。所有角色共用一个 GitHub 账号，该账号不能批准自己的 PR，所以 Ruleset 不要求批准，而是要求评审线程全部解决、分支与 `main` 同步，并要求 **Change record**、**Linux quality**、**Windows x64 PE execution** 和 **Bootstrap** 下 PR 运行的检查通过。草稿 PR 只运行 **Change record**，审核通过、标为可评审后才运行其余检查。GitHub 的 macOS arm64 runner 容量不足，**macOS check**、macOS 的自举和原生单测任务以及发布演练不在 PR 中运行，改为每周对 `main` 运行一次，PR 的 macOS 检查[在本机进行](#在本机验证-macos)。**Bootstrap / Compare outputs** 要求本次运行的全部自举任务成功，包括不单独设为必需检查的 RV64 原生单测任务，以及每周和手动运行中的 x86-64 macOS 原生单测任务。[CI 工作流](../../.github/workflows/ci.yml)
 
-Linux 任务在 AArch64 Ubuntu 上运行完整的 `make quality`。AArch64 ELF 本机运行，RV64 和 x86-64 ELF 由 QEMU 用户态运行器执行。macOS 任务在每周和手动运行中以完整的原生单测范围执行 `make check`，要求两个 Mach-O 架构都实际运行，x86-64 经 Rosetta 执行。两个任务均要求 Clang 对象互操作检查，日志可从 Actions 的运行详情下载。[CI 测试矩阵](../ci.md)
+Linux 任务在 AArch64 Ubuntu 上运行完整的 `make quality`。AArch64 ELF 本机运行，RV64 和 x86-64 ELF 由 QEMU 用户态运行器执行。macOS 任务在每周运行中以完整的原生单测范围执行 `make check`，要求两个 Mach-O 架构都实际运行，x86-64 经 Rosetta 执行。两个任务均要求 Clang 对象互操作检查，日志可从 Actions 的运行详情下载。[CI 测试矩阵](../ci.md)
 
 Bootstrap 调用可复用的自举工作流。三个 Linux 目标、macOS 的 aarch64 目标，以及在 Apple 芯片上经 Rosetta 运行的 x86-64 macOS 目标各自从种子三代重建，RV64 与 x86-64 macOS 的原生单测各在另一个任务中并行运行。Linux 任务由宿主版交叉生成种子，运行 Linux 自举验证工具，并要求 Stage 2 与种子一致。Linux 任务用 GCC 构建宿主版，macOS 任务和本地 macOS 开发环境用 Clang，两者对函数实参的求值顺序可能不同。生成 IR 的调用不能同时出现在同一次调用的多个实参中，否则宿主版的输出取决于构建它的 C 编译器。[聚合复制顺序回归](../../tests/copy_order.sh)每个自举任务用 [输出语料工具](../../tools/output_corpus.py) 让宿主版和 Stage 3 为全部八个目标编译同一组单文件模块、文本 IR 和模块清单，生成 Wasm 可执行模块与 RV64 `virt` 镜像，并构建五个自举目标的编译器，两者的产物和诊断须逐字节一致。**Compare outputs** 汇总各任务的语料，要求它们完全相同，且各任务的 Stage 3 等于语料中该目标的编译器。因此每种宿主版和每个 Stage 3 都证明自己为全部目标生成的字节相同，产物是否正确只需由 Linux quality 和 macOS check 的回归核对。x86-64 Linux 由 Stage 3 执行完整原生单测。AArch64 Linux 的 Stage 3 只运行基线范围，完整范围由 Linux quality 运行。RV64 在 AArch64 Ubuntu 上经 binfmt_misc 注册的 QEMU 运行各代编译器。模拟运行的编译器执行全部原生单测耗时过长，因此由宿主版生成 RV64 测试程序并经 QEMU 执行。macOS 任务为各自架构生成种子，运行 macOS 自举验证工具。x86-64 的 Rosetta 自举任务运行基线范围，完整原生单测由宿主版在并行任务中经 Rosetta 执行，见 [CI 测试矩阵](../ci.md#检查分类与放置)。各代摘要写入运行概要，`bootstrap.log`、进程追踪和语料清单作为产物上传。
 
@@ -932,11 +932,43 @@ printf 'leak:StartRssThread\n' > /tmp/ccx-lsan.supp
 LSAN_OPTIONS=suppressions=/tmp/ccx-lsan.supp make quality
 ```
 
-退出容器后，可将门禁报告复制回 macOS。Mach-O 的本机运行与自举见 [macOS 验收流程](../history/macos.md#5-验收-macos-自举)。
+容器中的门禁不检查 macOS 的部分，运行前先做下一节的 macOS check。退出容器后，可将门禁报告复制回 macOS。Mach-O 的自举验收见 [macOS 验收流程](../history/macos.md#5-验收-macos-自举)。
 
 ```sh
 mkdir -p build/quality
 docker cp ccx-qemu:/work/ccx/build/quality/. build/quality/
+```
+
+#### 在本机验证 macOS
+
+GitHub 的 macOS runner 很难分配到，macOS 上的问题要在本机开发和审核时解决。下面的命令与 CI 的 macOS 任务内容相同，在 Apple 芯片的 Mac 上运行，x86-64 经 Rosetta 执行。先设置环境，缺少 Rosetta 或 Clang 时命令失败，不跳过检查：
+
+```sh
+llvm="$(brew --prefix llvm)/bin"
+export CCX_TEST_CLANG="$llvm/clang" CCX_MACHO_CLANG="$llvm/clang" CCX_LLVM_OBJDUMP="$llvm/llvm-objdump"
+export CCX_REQUIRE_RUNNERS='macos-arm64 macos-x86_64 clang'
+```
+
+**macOS check。** 容器或 Linux 虚拟机中的门禁只交叉生成 Mach-O 产物，不执行它们，也不检查宿主版在 macOS 上的行为和 macOS 自举清单的余量。运行这样的门禁之前，实现者先对同一份内容运行：
+
+```sh
+CCX_NATIVE_SCOPE=full make check
+```
+
+直接在 macOS 上运行 `make quality` 已经包含这些检查，不用另外运行。
+
+**macOS 自举和 x86-64 完整原生单测。** PR 改动 Mach-O、macOS 使用的运行时或 `bootstrap-macos.ccx`，或者读代码不能确定 macOS 上的结果时，审核者在自己的工作树中对头提交运行：
+
+```sh
+make ccx
+for target in aarch64-macos-lp64 x86-64-macos-lp64; do
+  ./ccx build bootstrap-macos.ccx --target-file=targets/$target.target -o build/seed-$target
+  CCX_NATIVE_TARGET=$target CCX_NATIVE_SCOPE=baseline \
+    python3 tools/bootstrap_macos.py build/seed-$target build/bootstrap-$target --target $target
+  python3 tools/output_corpus.py job ./ccx build/bootstrap-$target/ccx-stage3 $target build/corpus-$target
+  sh tests/installed_targets.sh build/bootstrap-$target/ccx-stage3
+done
+CCX_NATIVE_TARGET=x86-64-macos-lp64 CCX_NATIVE_SCOPE=full sh tests/native_test.sh ./ccx
 ```
 
 ## 版本与发布
