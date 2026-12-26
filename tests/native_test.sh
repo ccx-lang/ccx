@@ -765,6 +765,40 @@ expect_run 1 "$work/suite.build" --filter='tests.runner::e*' --jobs=5
 expect_run 1 "$work/suite.build" --filter=tests.runner::crashes
 expect_text "FAIL tests.runner::crashes (signal "
 
+case "$target" in
+    *-linux-*.target)
+        # These tests need explicit core limits, so keep the manifest out of the common suite.
+        cat > "$work/core-dumps.build" <<'MANIFEST'
+module tests.core_dumps tests/native/core_dumps.ccx
+test tests.core_dumps
+MANIFEST
+        (
+            ulimit -S -c 0
+            expect_run 0 "$work/core-dumps.build" --filter=tests.core_dumps::disabled
+            expect_text "PASS tests.core_dumps::disabled"
+            ulimit -H -c 0
+            expect_run 0 "$work/core-dumps.build" --filter=tests.core_dumps::disabled
+            expect_text "PASS tests.core_dumps::disabled"
+        )
+        core_hard_limit=$(ulimit -H -c)
+        if [ "$core_hard_limit" != 0 ]; then
+            (
+                ulimit -S -c "$core_hard_limit"
+                expect_run 0 "$work/core-dumps.build" --filter=tests.core_dumps::enabled
+                expect_text "PASS tests.core_dumps::enabled"
+            )
+        fi
+        for optional_syscall in SYS_PRCTL SYS_PRLIMIT64; do
+            (
+                sed "/^syscall $optional_syscall /d" "$target" > "$work/without-$optional_syscall.target"
+                target=$work/without-$optional_syscall.target
+                expect_run 0 tests/native/bytes.build --filter=tests.bytes::compares_bytes
+                expect_text "PASS tests.bytes::compares_bytes"
+            )
+        done
+        ;;
+esac
+
 # An assertion in a helper function reports its own location and ends the test.
 expect_run 1 "$work/suite.build" --filter=tests.runner::fails_in_helper
 expect_text "assertion failed: value > 0"

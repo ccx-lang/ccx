@@ -17,6 +17,13 @@ static void test_runtime_module(const types::Target *target, types::Module *modu
 {
     static const char path[] = "<test runtime>";
     unsigned i;
+    int prlimit64 = -1;
+    int prctl = -1;
+    if (target->format == types::OBJECT_ELF && !abi::strcmp(target->os, "linux")) {
+        prlimit64 = linux_syscall_number(target, "SYS_PRLIMIT64", nullptr);
+        prctl = linux_syscall_number(target, "SYS_PRCTL", nullptr);
+    }
+    int set_core_policy = prlimit64 >= 0 && prctl >= 0;
 
     /* The test writes its outcome while it runs: a start record, the first hit of each mutation
        site, a failed assertion and the return of the test function. Each record is one
@@ -114,9 +121,23 @@ static void test_runtime_module(const types::Target *target, types::Module *modu
                        "  for (; *text >= '0' && *text <= '9' && id <= max; ++text)\n"
                        "    id = id * 10 + (unsigned)(*text - '0');\n"
                        "  return *text || id > max ? max + 1 : id;\n"
-                       "}\n"
-                       "int main(int argc, char **argv) {\n"
-                       "  unsigned count = sizeof cases / sizeof cases[0];\n");
+                       "}\n");
+    if (set_core_policy) {
+        test_literal(text, "enum { core_resource = 4, set_dumpable = 4, nr_prlimit64 = ");
+        text->decimal((unsigned)prlimit64);
+        test_literal(text, ", nr_prctl = ");
+        text->decimal((unsigned)prctl);
+        test_literal(text, " };\n");
+    }
+    test_literal(text, "int main(int argc, char **argv) {\n");
+    if (set_core_policy) {
+        /* A pipe handler ignores RLIMIT_CORE. Honor a zero soft limit in the test process. */
+        test_literal(text, "  unsigned long long core_limits[2];\n"
+                           "  if (__ccx_syscall6(0,core_resource,0,(long)core_limits,0,0,nr_prlimit64) == 0 &&\n"
+                           "      core_limits[0] == 0)\n"
+                           "    __ccx_syscall6(set_dumpable,0,0,0,0,0,nr_prctl);\n");
+    }
+    test_literal(text, "  unsigned count = sizeof cases / sizeof cases[0];\n");
     test_literal(text, suite->mutate ? "  if (argc != 4) return 125;\n" : "  if (argc != 3) return 125;\n");
     test_literal(text, "  unsigned id = read_id(argv[1], count);\n"
                        "  if (!id || id > count) return 125;\n");
