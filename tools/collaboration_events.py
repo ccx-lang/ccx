@@ -42,7 +42,8 @@ TIMED_OUT = 3
 SIGNATURE = re.compile(r"^(角色：\S+|Role: \S+)")
 LABEL_KINDS = {"status:ready": "issue", "status:in-progress": "issue", "status:changes": "pull",
                "status:review": "pull", "status:approved": "pull"}
-EVENT_BLOCK = re.compile(r"^<!-- event: ([a-z-]+(?: [a-z-]+)*) -->\n(.*?)^<!-- /event -->$", re.MULTILINE | re.DOTALL)
+STEP_START = re.compile(r"<!-- steps: ([a-z-]+) -->")
+STEP_END = "<!-- /steps -->"
 
 
 @dataclass(frozen=True)
@@ -65,6 +66,20 @@ ROLES = {
                         pending=(("status:changes", "pull"), ("status:ready", "issue"), ("status:in-progress", "issue"),
                                  ("status:blocked", None))),
 }
+ACTION_STEPS = {
+    "implementer": {
+        "ready": ("claim", "subtasks", "implement", "check-comments", "open-pr", "request-review"),
+        "in-progress": ("resume", "subtasks", "implement", "check-comments", "open-pr", "request-review"),
+        "changes": ("read-review", "check-comments", "reply-review", "request-review"),
+        "pending-comment": ("pending-comment", "comment"),
+    },
+    "lead": {
+        "review-passed": ("release",),
+        "approved": ("release",),
+        "pull-ended": ("tick-subtask", "clean-up"),
+        "issue-closed": ("clean-up",),
+    },
+}
 
 
 @dataclass(frozen=True)
@@ -74,16 +89,40 @@ class Notice:
     external_author: Optional[str] = None
 
 
-def read_actions(role, root=ROOT):
-    """Load the steps marked in the role document before reading or advancing the event position."""
-    path = root / "docs" / "collaboration" / f"{role.name}.md"
+def read_step_fragments(path):
     fragments = {}
-    for keys, body in EVENT_BLOCK.findall(path.read_text(encoding="utf-8")):
-        names = keys.split()
-        if len(names) != len(set(names)) or not body.strip():
-            raise ValueError(f"duplicate or empty event action {keys!r} in {path}")
-        for name in names:
-            fragments.setdefault(name, []).append(body.strip())
+    current = None
+    body = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        marker = line.strip()
+        if start := STEP_START.fullmatch(marker):
+            if current is not None:
+                raise ValueError(f"missing closing steps marker for {current!r} in {path}")
+            current = start[1]
+            if current in fragments:
+                raise ValueError(f"duplicate step fragment {current!r} in {path}")
+        elif marker == STEP_END:
+            if current is None:
+                raise ValueError(f"closing steps marker without an opening marker in {path}")
+            text = "\n".join(body).strip()
+            if not text:
+                raise ValueError(f"empty step fragment {current!r} in {path}")
+            fragments[current] = text
+            current = None
+            body = []
+        elif marker.startswith(("<!-- steps:", "<!-- /steps")):
+            raise ValueError(f"invalid steps marker {marker!r} in {path}")
+        elif current is not None:
+            body.append(line)
+    if current is not None:
+        raise ValueError(f"missing closing steps marker for {current!r} in {path}")
+    return fragments
+
+
+def read_actions(role, root=ROOT):
+    """Load and validate the role's steps before reading or advancing the event position."""
+    path = root / "docs" / "collaboration" / f"{role.name}.md"
+    fragments = read_step_fragments(path)
     required = {"issue-closed", "pull-ended", "comment", "label-mismatch", "wait-next", "watch-next"}
     required.update(label.removeprefix("status:") for label in role.labels)
     required.update(label.removeprefix("status:") for label, _ in role.pending)
@@ -91,9 +130,13 @@ def read_actions(role, root=ROOT):
         required.add("pending-comment")
     else:
         required.update({"pull-opened", "review-changes", "review-passed", "external-comment"})
-    if missing := required.difference(fragments):
-        raise ValueError(f"missing event actions in {path}: {', '.join(sorted(missing))}")
-    return {name: "\n\n".join(parts) for name, parts in fragments.items()}
+    recipes = {action: ACTION_STEPS[role.name].get(action, (action,)) for action in required}
+    used = {name for names in recipes.values() for name in names}
+    if missing := used.difference(fragments):
+        raise ValueError(f"missing step fragments in {path}: {', '.join(sorted(missing))}")
+    if unused := fragments.keys() - used:
+        raise ValueError(f"unused step fragments in {path}: {', '.join(sorted(unused))}")
+    return {action: "\n\n".join(fragments[name] for name in names) for action, names in recipes.items()}
 
 
 def write_notices(out, notices, actions, next_action):
@@ -372,16 +415,18 @@ def pending_comments(role, account, repo, api, entry):
     if not pull and not {"status:in-progress", "status:blocked"}.intersection(labels):
         return []
     comments = [("comment", comment) for comment in api(f"repos/{repo}/issues/{number}/comments?per_page=100")]
-    review_signatures = {}
+    reviews_by_id = {}
     if pull:
         reviews = api(f"repos/{repo}/pulls/{number}/reviews?per_page=100")
-        review_signatures = {review["id"]: signed(review, account)[0] for review in reviews}
+        reviews_by_id = {review["id"]: review for review in reviews}
         comments.extend(("review", review) for review in reviews
                         if (review.get("body") or "").strip() and review.get("submitted_at"))
         comments.extend(("review comment", item) for item in api(f"repos/{repo}/pulls/{number}/comments?per_page=100"))
 
     def moment(comment):
-        return comment.get("submitted_at") or comment.get("created_at") or ""
+        parent_review = reviews_by_id.get(comment.get("pull_request_review_id"), {})
+        return max(comment.get("created_at") or "", comment.get("submitted_at") or "",
+                   parent_review.get("submitted_at") or "")
 
     last_reply = max((moment(comment) for _, comment in comments
                       if signed(comment, account)[0].startswith(role.signatures)),
@@ -391,7 +436,8 @@ def pending_comments(role, account, repo, api, entry):
     notices = []
     for what, comment in sorted(comments, key=lambda row: moment(row[1])):
         if moment(comment) > last_reply:
-            inherited = review_signatures.get(comment.get("pull_request_review_id"))
+            parent_review = reviews_by_id.get(comment.get("pull_request_review_id"), {})
+            inherited = signed(parent_review, account)[0]
             notice = comment_notice(role, account, number, what, comment, inherited, pending=True)
             if notice:
                 notices.append(notice)

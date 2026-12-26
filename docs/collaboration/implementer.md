@@ -2,77 +2,98 @@
 
 本文是实现者的规则。开始工作前先读[合作说明](README.md)的「共同约定」和「任务的流转」。职责和权限见 [AGENTS.md 的合作模式](../../AGENTS.md#合作模式)。
 
+会话开始时先运行 `python3 tools/collaboration_events.py implementer pending`，按列出的事项和步骤处理。下文 `steps` 标记之间的段落由[事件工具](README.md#事件工具)随事件输出。
+
 ## 领取
 
-<!-- event: ready -->
-1. 先运行 `python3 tools/collaboration_events.py implementer pending`。标题为 `revert(…)` 的 Issue 最先领取并优先完成。其余情况先处理带 `status:changes` 的 PR，再接着做已经领取的任务，手上没有任务时才领取新的 Issue。
-2. `N` 是事件中的 Issue 编号。依次运行 `gh issue view N` 和 `gh issue view N --comments`，读完整正文、评论、AGENTS.md 和 Issue 引用的文档。只领取仍带 `status:ready` 的 Issue。验收标准不清楚时先在 Issue 中提问。
-3. 用 `gh issue edit N --remove-label status:ready --add-label status:in-progress` 领取任务，在 Issue 中用首行 `角色：实现` 评论分支名。从最新 `origin/main` 建工作树和 `<type>/<主题>` 分支，例如 `perf/target-rule-index`，按验收标准开始实现。
-<!-- /event -->
+<!-- steps: claim -->
+1. 按这个顺序处理手上的事：标题为 `revert(…)` 的 Issue 用来撤销挡住 `main` 的合并，最先领取，已领取的最先完成；其次是带 `status:changes` 的 PR；再次是已经领取的任务；都没有时才领取其他 Issue。
+2. 只领取带 `status:ready` 的 Issue。领取前用 `gh issue view N` 读正文，用 `gh issue view N --comments` 读评论，再读 AGENTS.md 和 Issue 参考中的文档。`N` 是 Issue 编号。
+3. 验收标准不清楚时，先在 Issue 中提问，不按猜测实现。
+4. 领取时运行 `gh issue edit N --remove-label status:ready --add-label status:in-progress`，评论写明分支名，首行写 `角色：实现`。
+<!-- /steps -->
 
-<!-- event: in-progress -->
-继续已领取的任务。已有送审的 PR 时继续监听。带子任务的 Issue，从第一个未勾选且没有开放 PR 的子任务接着做。上一项的 PR 合并后才开始下一项，每项另建分支并在 Issue 中评论分支名。Issue 保持 `status:in-progress`，直到主管关闭它。
-<!-- /event -->
+<!-- steps: resume -->
+继续这个已经领取的任务。它的 PR 已在审核中时，不做下面的步骤，继续等待事件。还没开 PR 时，用 `gh issue view N` 和 `gh issue view N --comments` 重读正文和评论，用 `git worktree list` 找到自己的工作树，接着实现。
+<!-- /steps -->
 
-## 处理审核意见
-
-<!-- event: changes -->
-1. `N` 是事件中的 PR 编号。运行 `gh pr view N --comments` 读最新审核总结和主管评论，再运行 `gh api --paginate 'repos/{owner}/{repo}/pulls/N/comments'` 读行内意见及其 `id`。
-2. 完整 CI 失败时，用 `gh pr view N --json headRefOid --jq .headRefOid` 取得完整的 `HEAD_SHA`，用 `gh run list --workflow ci.yml --commit HEAD_SHA --event pull_request` 找到该轮运行，再用 `gh run view RUN_ID --log-failed` 查失败日志，按 AGENTS.md「推送与 PR」第 3 步修正。主管要求与 `main` 同步时，先读 `docs/collaboration/README.md` 的「与 main 同步」第 2、3 条，按其变基、验收并给出 `git range-diff` 摘要；变基后性能结论不符合分支类型时用 `status:blocked` 报告给主管。
-3. 按裁决修正，门禁通过后以新提交推送。每个线程中回复修正所在的提交，或说明不修改的理由。把首行写有 `角色：实现` 的回复存入 `reply.md`，运行 `gh api --method POST 'repos/{owner}/{repo}/pulls/N/comments/COMMENT_ID/replies' -F body=@reply.md`，其中 `COMMENT_ID` 为该线程的行内意见 ID。审核总结中改动范围外的问题在 PR 评论中回复。线程由提出方确认解决。
-<!-- /event -->
+<!-- steps: subtasks -->
+Issue 带子任务列表时，从第一个未勾选且没有开放 PR 的子任务开始，按顺序逐项完成，一项一个 PR。上一项的 PR 合并后再开始下一项，每项另建分支并在 Issue 中评论分支名。Issue 保持 `status:in-progress`，直到主管关闭它。
+<!-- /steps -->
 
 ## 实现与提交
 
-<!-- event: verification ready changes -->
-按 AGENTS.md 实现、测试和提交，带上适用的性能记录、变更片段及文档。每次启动门禁之前，以及门禁通过后、推送和回复之前，都运行 `python3 tools/collaboration_events.py implementer pending`，先读完并处理新评论。出现回退 Issue 时优先处理。
-<!-- /event -->
+<!-- steps: implement -->
+还没有分支时，从最新的 `main` 建自己的工作树和分支，分支名用 `<type>/<主题>`，例如 `perf/target-rule-index`。按 AGENTS.md 实现、测试、运行门禁，带上性能记录、变更片段和文档。
+<!-- /steps -->
 
-<!-- event: open-pr ready -->
-按 AGENTS.md「推送与 PR」用 `gh pr create --draft` 开草稿 PR。PR 标题沿用 Issue 标题，子任务另拟标题。正文首行写 `Role: implementer`，单项任务写 `Closes #N`，子任务写 `Refs #N` 并说明完成项，提交说明不写 `Closes #N`。逐条给出验收命令和结果、性能结论，以及没有在本机验证的项目。
-<!-- /event -->
+<!-- steps: check-comments -->
+每次启动门禁之前，以及门禁通过后、推送和回复之前，各运行一次 `python3 tools/collaboration_events.py implementer pending`，先读完并处理列出的新评论。出现回退 Issue 时先做回退。
+<!-- /steps -->
 
-<!-- event: request-review ready changes -->
-确认草稿 PR 的 Change record 通过。`P` 为待审核的 PR 编号，新开 PR 时取创建命令输出的编号。新 PR 用 `gh pr edit P --add-label status:review` 请求审核；修正后用 `gh pr edit P --remove-label status:changes --add-label status:review` 请求复审。PR 保持草稿，由主管审核通过后放行并运行完整 CI。Change record 失败时先查日志并修正。
-<!-- /event -->
+<!-- steps: open-pr -->
+按 AGENTS.md 的「推送与 PR」推送分支，用 `gh pr create --draft` 开草稿 PR。PR 标题沿用 Issue 标题，子任务的 PR 按该项内容另拟标题。正文第一行写 `Role: implementer`，并写明 `Closes #N`（子任务写 `Refs #N` 和完成的是哪一项，提交说明中也不写 `Closes #N`）、逐条对应验收标准的验证命令与结果（子任务对应本项列出的验收标准）、性能结论，以及没有在本机验证的项目。
+<!-- /steps -->
+
+<!-- steps: request-review -->
+Change record 通过后请求审核，`P` 是 PR 编号：新开的 PR 运行 `gh pr edit P --add-label status:review`，修正后的 PR 运行 `gh pr edit P --remove-label status:changes --add-label status:review`。Change record 失败时，按 AGENTS.md「推送与 PR」第 3 步查日志并修正。PR 保持草稿，审核通过后由主管标为可评审并运行完整 CI。
+<!-- /steps -->
+
+## 处理审核意见
+
+<!-- steps: read-review -->
+1. 用 `gh pr view N --comments` 读审核总结和主管的评论，`N` 是 PR 编号。再用下面的命令读未解决线程中的全部意见，方括号中是意见编号：
+
+   ```sh
+   gh api graphql -F owner='{owner}' -F name='{repo}' -F number=N -f query='query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){reviewThreads(first:100){nodes{isResolved path line comments(first:50){nodes{databaseId body}}}}}}}' --jq '.data.repository.pullRequest.reviewThreads.nodes[] | select(.isResolved | not) | "\(.path):\(.line)", (.comments.nodes[] | "[\(.databaseId)] \(.body)")'
+   ```
+
+2. 审核要求修改时，按审核意见和主管的裁决以新提交修正，不改写已审核的提交。与 `main` 同步是唯一的例外。
+3. 完整 CI 失败时，按 AGENTS.md「推送与 PR」第 3 步查日志并修正。用 `gh run list --workflow ci.yml --branch BRANCH` 找到失败的运行，用 `gh run view RUN_ID --log-failed` 看失败步骤。
+4. 主管要求与 `main` 同步时，先读 `docs/collaboration/README.md` 的「与 main 同步」，照第 2、3 条把分支变基到最新的 `main`，不使用 Update branch。
+<!-- /steps -->
+
+<!-- steps: reply-review -->
+按 AGENTS.md 测试并通过门禁后推送，再在每个线程中回复修正所在的提交，或者说明不修改的理由。回复首行写 `角色：实现`，存入文件后运行 `gh api 'repos/{owner}/{repo}/pulls/N/comments/ID/replies' -F body=@FILE`，`ID` 是该线程第一条意见的编号。审核总结中改动范围外的问题，在 PR 评论中回复。不自行解决线程，线程由提出方确认后解决。全部回复后再请求复审。
+<!-- /steps -->
 
 ## 提交之后
 
-<!-- event: wait-next -->
-继续等待时运行 `python3 tools/collaboration_events.py implementer wait`。收到事件就处理，处理后再运行一次。
-<!-- /event -->
+<!-- steps: wait-next -->
+手上的事都处理完后不结束工作，PR 标上 `status:review` 后也一样：循环运行 `python3 tools/collaboration_events.py implementer wait`，收到事件就按附带的步骤处理，处理完再运行。
+<!-- /steps -->
 
-<!-- event: watch-next -->
-继续接收现有 `python3 tools/collaboration_events.py implementer watch` 的输出。进程停止时改用循环运行 `python3 tools/collaboration_events.py implementer wait`。
-<!-- /event -->
+<!-- steps: watch-next -->
+手上的事都处理完后不结束工作，继续接收 `implementer watch` 的输出。它停止后，改为循环运行 `python3 tools/collaboration_events.py implementer wait`。
+<!-- /steps -->
 
-<!-- event: approved -->
-不需要处理。主管跟进完整 CI 和合并。
-<!-- /event -->
+<!-- steps: approved -->
+PR 加上 `status:approved` 时不需要处理，主管跟进完整 CI 和合并。
+<!-- /steps -->
 
-<!-- event: blocked -->
-打开事件链接读评论中的原因和处理人。需要实现者处理时按评论执行并回复，否则继续等待。
-<!-- /event -->
+<!-- steps: blocked -->
+Issue 或 PR 加上 `status:blocked` 时，读评论中写明的原因，需要实现者处理的就处理，否则继续等待。
+<!-- /steps -->
 
-<!-- event: pull-ended -->
-确认这是自己的 PR，核对该工作树和分支中的改动后删除自己的工作树、本地分支和临时文件。运行 `python3 tools/collaboration_events.py implementer pending`，接着做 Issue 的下一项，或按 `status:ready` 事件领取下一个任务。
-<!-- /event -->
+<!-- steps: pull-ended -->
+自己的 PR 合并或关闭后，删除为它建的工作树、本地分支和临时文件，再运行 `python3 tools/collaboration_events.py implementer pending`。Issue 还有未完成的子任务时接着做下一项，否则按列出的事项继续。
+<!-- /steps -->
 
-<!-- event: issue-closed -->
-正在做这个 Issue 时停下，核对并清理自己的工作树、本地分支和临时文件，再运行 `python3 tools/collaboration_events.py implementer pending`。其他 Issue 关闭不需要处理。
-<!-- /event -->
+<!-- steps: issue-closed -->
+正在做的 Issue 被关闭时停下，删除为它建的工作树、本地分支和临时文件，再运行 `python3 tools/collaboration_events.py implementer pending`，按列出的事项继续。其他 Issue 关闭时不需要处理。
+<!-- /steps -->
 
-<!-- event: pending-comment -->
-这条评论在最近一次实现者回复之后发布。继续手上的工作前先读完并处理。
-<!-- /event -->
+<!-- steps: pending-comment -->
+这条评论发布在实现者最后一次评论之后，继续手上的工作之前先处理它。
+<!-- /steps -->
 
-<!-- event: comment pending-comment -->
-打开事件链接读完整评论。回复主管或维护者的提问，按要求处理。审核意见等 PR 带上 `status:changes` 后再修正。
-<!-- /event -->
+<!-- steps: comment -->
+打开链接读评论全文，回复主管或维护者的提问和要求。审核意见等主管把标签改为 `status:changes` 后再处理。
+<!-- /steps -->
 
-<!-- event: label-mismatch -->
-不需要处理。这个状态标签用于另一类事项。
-<!-- /event -->
+<!-- steps: label-mismatch -->
+状态标签加在了不适用的事项上，例如 `status:ready` 加在 PR 上，不需要处理。
+<!-- /steps -->
 
 ## 不做的事
 

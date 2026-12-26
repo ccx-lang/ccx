@@ -6,6 +6,7 @@ runs; and that `wait`, `watch` and `pending` behave as docs/collaboration/README
 
 from io import StringIO
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -25,7 +26,7 @@ DOCUMENTED = {"implementer": ("status:ready", "status:changes", "status:approved
               "lead": ("status:in-progress", "status:review", "status:blocked")}
 LABEL_STEPS = {
     "implementer": {"status:ready": "--add-label status:in-progress", "status:changes": "--add-label status:review",
-                    "status:approved": "不需要处理", "status:blocked": "读评论中的原因"},
+                    "status:approved": "不需要处理", "status:blocked": "需要实现者处理"},
     "lead": {"status:in-progress": "不需要处理", "status:review": "gh pr ready N --undo",
              "status:blocked": "能裁决的写明裁决"},
 }
@@ -197,7 +198,7 @@ class LabelTest(Events):
                 self.github.updated = [issue(7, [label])]
                 output = watch_once(watcher)
                 self.assertIn(f"#7 issue labeled {label}:", output)
-                self.assertIn("不需要处理。这个状态标签用于另一类事项", output)
+                self.assertIn("不需要处理", output)
                 self.assertNotIn("gh pr", output)
 
 
@@ -303,7 +304,8 @@ class CommentTest(Events):
     def test_comment_signatures_keep_the_original_spacing_and_suffix_rules(self):
         watcher = self.started("implementer", [issue(7)])
         self.github.comments = [comment(1, 7, "\n 角色：实现  \n本人回复。"),
-                                comment(2, 7, " 角色：主管（裁决） \n请继续。")]
+                                comment(2, 7, " 角色：主管（裁决） \n请继续。"),
+                                comment(3, 7, "角色：实现（补充）\n补充回复。")]
         self.assertEqual(headlines(watcher),
                          [f"#7 comment [角色：主管（裁决）] 请继续。 https://github.com/{REPO}/issues/7#issuecomment-2"])
 
@@ -316,8 +318,8 @@ class CommentTest(Events):
                                                   for entry in self.github.review_comments]
         self.github.item_review_comments["9"][0]["created_at"] = "2026-12-25T08:00:40Z"
         self.github.reviews["9"] = [{"id": identifier, "user": {"login": ACCOUNT}, "body": "",
-                                      "submitted_at": "2026-12-25T08:00:50Z", "html_url": f"review-{identifier}"}
-                                     for identifier in (2, 4)]
+                                      "submitted_at": when, "html_url": f"review-{identifier}"}
+                                     for identifier, when in ((2, "2026-12-25T08:00:40Z"), (4, "2026-12-25T08:00:50Z"))]
         self.assertEqual(headlines(watcher),
                          [f"#9 review comment [角色：主管] 还有一项。 https://github.com/{REPO}/issues/9#issuecomment-3"])
         out = StringIO()
@@ -471,6 +473,9 @@ class CommandTest(Events):
         self.assertEqual(status, 0)
         self.assertEqual(out.splitlines()[0], f"#9 pull request labeled status:changes: Task https://github.com/{REPO}/issues/9")
         self.assertIn("`gh pr view N --comments`", out)
+        actions = events.read_actions(events.ROLES["implementer"])
+        self.assertTrue(out.rstrip().endswith(actions["wait-next"]))
+        self.assertNotIn(actions["watch-next"], out)
 
     def polls(self):
         return sum(request.startswith(f"repos/{REPO}/issues?state=all") for request in self.github.requests)
@@ -534,13 +539,13 @@ class CommandTest(Events):
         events.pending(events.ROLES["implementer"], REPO, self.github, out)
         self.assertEqual([line.split(":")[0] for line in out.getvalue().splitlines() if line.startswith("#")],
                          ["#9 pull request status", "#7 issue status", "#8 issue status", "#12 issue status"])
-        for step in ("--add-label status:review", "--add-label status:in-progress", "继续已领取", "处理人"):
+        for step in ("--add-label status:review", "--add-label status:in-progress", "git worktree list", "需要实现者处理"):
             self.assertIn(step, out.getvalue())
         out = StringIO()
         events.pending(events.ROLES["lead"], REPO, self.github, out)
         self.assertEqual([line.split()[0] for line in out.getvalue().splitlines() if line.startswith("#")],
                          ["#10", "#11", "#12", "#15"])
-        for step in ("派一个新的子 Agent 担任审核者", "gh run watch RUN_ID --exit-status", "阻塞原因"):
+        for step in ("gh pr ready N --undo", "gh run watch RUN_ID --exit-status", "`status:blocked`"):
             self.assertIn(step, out.getvalue())
         self.assertFalse(self.state.exists())
 
@@ -558,31 +563,49 @@ class ActionTest(Events):
                 self.github.comments = [comment(25, 7, "共同账号的评论")]
                 output = watch_once(watcher)
                 blocks = event_blocks(output)
-                self.assertIn("清理", blocks["#7 issue closed"])
+                self.assertIn("工作树", blocks["#7 issue closed"])
                 for subject in ("#9 pull request merged", "#10 pull request closed"):
                     self.assertIn("工作树", blocks[subject])
                     self.assertIn("本地分支", blocks[subject])
                 self.assertIn("回复", blocks["#7 comment"])
                 if role == "lead":
-                    self.assertIn("等 PR 带上 `status:review`", blocks["#12 pull request opened"])
+                    self.assertIn("`status:review`", blocks["#12 pull request opened"])
                     self.assertIn("不需要处理", blocks["#12 pull request opened"])
                 else:
                     self.assertNotIn("#12 pull request opened", blocks)
                 self.assertIn(f"{role} watch", output)
 
-    def test_missing_steps_fail_before_the_cursor_is_created(self):
+    def test_corrupted_steps_fail_before_the_cursor_changes(self):
         root = self.state.parent
-        doc = root / "docs/collaboration/implementer.md"
-        doc.parent.mkdir(parents=True)
-        role = events.ROLES["implementer"]
-        original = events.ROOT / "docs/collaboration/implementer.md"
-        doc.write_text(original.read_text(encoding="utf-8").replace("<!-- event: pull-ended -->", "<!-- event: typo -->"),
-                       encoding="utf-8")
         original_reader = events.read_actions
-        with mock.patch.object(events, "read_actions", side_effect=lambda role: original_reader(role, root)):
-            with self.assertRaisesRegex(ValueError, "missing event actions.*pull-ended"):
-                self.watcher(role.name)
-        self.assertFalse(self.state.exists())
+        for role in events.ROLES:
+            self.started(role)
+            previous = self.state.read_bytes()
+            path = Path("docs/collaboration") / f"{role}.md"
+            doc = root / path
+            doc.parent.mkdir(parents=True, exist_ok=True)
+            original = (events.ROOT / path).read_text(encoding="utf-8")
+            matches = list(re.finditer(r"^<!-- steps: ([a-z-]+) -->\n.*?^<!-- /steps -->$", original, re.M | re.S))
+            self.assertTrue(matches)
+            for match in matches:
+                name, block = match[1], match[0]
+                mutations = {
+                    "delete": ("", "missing step fragments"),
+                    "rename": (block.replace(f"steps: {name}", "steps: unexpected-name", 1), "missing step fragments"),
+                    "duplicate": (f"{block}\n{block}", "duplicate step fragment"),
+                    "empty": (f"<!-- steps: {name} -->\n<!-- /steps -->", "empty step fragment"),
+                    "unclosed": (block.removesuffix("<!-- /steps -->"), "missing closing steps marker"),
+                }
+                for mutation, (replacement, error) in mutations.items():
+                    with self.subTest(role=role, fragment=name, mutation=mutation):
+                        doc.write_text(original[:match.start()] + replacement + original[match.end():], encoding="utf-8")
+                        with mock.patch.object(events, "read_actions", side_effect=lambda role: original_reader(role, root)):
+                            with self.assertRaisesRegex(ValueError, error):
+                                self.watcher(role)
+                        self.assertEqual(self.state.read_bytes(), previous)
+            doc.write_text(original + "\n<!-- steps: unused -->\nUnused.\n<!-- /steps -->\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "unused step fragments.*unused"):
+                original_reader(events.ROLES[role], root)
 
     def test_lead_follows_only_trusted_review_summaries_as_verdicts(self):
         watcher = self.started("lead", [issue(9, pull=True)])
@@ -606,24 +629,33 @@ class ActionTest(Events):
         out = StringIO()
         events.write_notices(out, notices, watcher.actions, "watch-next")
         blocks = event_blocks(out.getvalue(), keep_url=True)
-        self.assertIn("立即将 PR 的状态换为 `status:changes`", next(block for key, block in blocks.items() if key.endswith("u1")))
+        self.assertIn("`status:changes`", next(block for key, block in blocks.items() if key.endswith("u1")))
         self.assertIn("gh pr ready N", next(block for key, block in blocks.items() if key.endswith("u2")))
-        self.assertIn("仅供参考", next(block for key, block in blocks.items() if key.endswith("u5")))
+        self.assertIn(watcher.actions["external-comment"], next(block for key, block in blocks.items() if key.endswith("u5")))
 
     def test_composed_actions_follow_document_order_and_share_the_release_procedure(self):
         implementer = events.read_actions(events.ROLES["implementer"])
         self.assertLess(implementer["ready"].index("gh issue view N"), implementer["ready"].index("按 AGENTS.md 实现"))
         self.assertLess(implementer["changes"].index("gh pr view N --comments"),
-                        implementer["changes"].index("按 AGENTS.md 实现"))
-        self.assertEqual(implementer["ready"].count("门禁通过后、推送和回复之前"), 1)
-        self.assertEqual(implementer["changes"].count("门禁通过后、推送和回复之前"), 1)
+                        implementer["changes"].index("implementer pending"))
+        self.assertLess(implementer["changes"].index("implementer pending"),
+                        implementer["changes"].index("/comments/ID/replies"))
+        self.assertLess(implementer["changes"].index("/comments/ID/replies"),
+                        implementer["changes"].index("--add-label status:review"))
+        fragments = events.read_step_fragments(events.ROOT / "docs/collaboration/implementer.md")
+        for action in ("ready", "in-progress"):
+            self.assertIn(fragments["subtasks"], implementer[action])
+            self.assertIn("gh pr create --draft", implementer[action])
+            self.assertIn("--add-label status:review", implementer[action])
         lead = events.read_actions(events.ROLES["lead"])
         self.assertEqual(lead["review-passed"], lead["approved"])
-        self.assertIn("完整哈希", lead["review-passed"])
+        self.assertIn("--json headRefOid", lead["review-passed"])
         self.assertIn("status:blocked", lead["review-passed"])
         self.assertIn("--log-failed", implementer["changes"])
-        self.assertIn("只改上下文", lead["review"])
-        self.assertIn("勾选对应项", lead["pull-ended"])
+        self.assertIn("docs/collaboration/README.md", lead["review"])
+        self.assertLess(lead["review-passed"].index("合并方式"), lead["review-passed"].index("gh run watch"))
+        self.assertLess(lead["review-passed"].index("--event workflow_dispatch"), lead["review-passed"].index("gh run rerun"))
+        self.assertIn("- [x]", lead["pull-ended"])
 
     def test_idle_watch_is_silent_and_pending_prefers_the_leads_monitor(self):
         watcher = self.started("lead")
@@ -633,7 +665,7 @@ class ActionTest(Events):
         events.pending(events.ROLES["lead"], REPO, self.github, out)
         guidance = out.getvalue()
         self.assertLess(guidance.index("lead watch"), guidance.index("lead wait"))
-        self.assertIn("位置，每次只运行其中一个", guidance)
+        self.assertIn("位置文件", guidance)
         self.assertEqual(guidance.strip(), watcher.actions["wait-next"])
 
     def test_external_pr_cannot_claim_an_implementers_signature(self):
@@ -656,12 +688,12 @@ class ActionTest(Events):
         self.assertIn("status:in-progress", claim)
         self.assertIn("revert(", claim)
         self.assertIn("`gh issue view N`", claim)
-        self.assertIn("先处理带 `status:changes`", claim)
+        self.assertIn("`status:changes`", claim)
         self.assertIn("status:review", changes)
-        self.assertIn("pulls/N/comments", changes)
-        self.assertIn("COMMENT_ID/replies", changes)
+        self.assertIn("reviewThreads(first:100)", changes)
+        self.assertIn("comments/ID/replies", changes)
         self.assertIn("--log-failed", changes)
-        self.assertIn("git range-diff", changes)
+        self.assertIn("docs/collaboration/README.md", changes)
         self.assertIn("implementer wait", changes)
 
     def test_watch_writes_a_complete_event_once(self):
@@ -710,16 +742,21 @@ class ActionTest(Events):
         self.assertFalse(self.state.exists())
 
     def test_pending_shows_new_discussion_on_only_the_claimed_blocked_issue(self):
-        self.github.open_issues = [issue(7, ["status:blocked"]), issue(8, ["status:blocked"])]
+        self.github.open_issues = [issue(7, ["status:blocked"]), issue(8, ["status:blocked"]), issue(11)]
         self.github.item_comments["7"] = [
             comment(1, 7, "角色：实现\n承担该任务。", created_at="2026-12-25T08:00:00Z"),
             comment(2, 7, "角色：主管\n原任务的新要求。", created_at="2026-12-25T08:05:00Z"),
         ]
         self.github.item_comments["8"] = [comment(3, 8, "角色：主管\n未认领事项。", created_at="2026-12-25T08:06:00Z")]
+        self.github.item_comments["11"] = [
+            comment(4, 11, "角色：实现\n此前的回复。", created_at="2026-12-25T08:00:00Z"),
+            comment(5, 11, "角色：主管\n没有在做的事项。", created_at="2026-12-25T08:06:00Z"),
+        ]
         out = StringIO()
         events.pending(events.ROLES["implementer"], REPO, self.github, out)
         self.assertIn("原任务的新要求", out.getvalue())
         self.assertNotIn("未认领事项", out.getvalue())
+        self.assertNotIn("没有在做的事项", out.getvalue())
 
     def test_pending_uses_an_inline_reply_as_the_cutoff_and_checks_authors(self):
         self.github.open_issues = [issue(9, ["status:review"], pull=True)]
@@ -741,14 +778,37 @@ class ActionTest(Events):
         self.assertNotIn("外部账号", out.getvalue())
         self.assertIn("review comment [角色：审核] 还有一处", out.getvalue())
         self.assertIn("review [角色：审核] 结论：需修改", out.getvalue())
-        self.assertIn("继续手上的工作前先读完并处理", out.getvalue())
+        pending_step = events.read_step_fragments(events.ROOT / "docs/collaboration/implementer.md")["pending-comment"]
+        self.assertIn(pending_step, out.getvalue())
 
         self.github.item_review_comments["9"].append(
             comment(6, 9, "角色：实现\n已再次回复", "pull_request_url", created_at="2026-12-25T08:07:00Z"))
         out = StringIO()
         events.pending(events.ROLES["implementer"], REPO, self.github, out)
-        self.assertNotIn("继续手上的工作前先读完并处理", out.getvalue())
+        self.assertNotIn(pending_step, out.getvalue())
         self.assertIn("implementer wait", out.getvalue())
+
+    def test_pending_dates_inline_comments_when_their_draft_review_was_submitted(self):
+        self.github.open_issues = [issue(9, pull=True)]
+        self.github.item_comments["9"] = [
+            comment(1, 9, "角色：实现\n处理中。", created_at="2026-12-25T08:04:00Z"),
+        ]
+        self.github.item_review_comments["9"] = [
+            comment(2, 9, "新提交的意见。", "pull_request_url", review=5, created_at="2026-12-25T08:02:00Z"),
+            comment(3, 9, "新建的回复。", "pull_request_url", review=6, created_at="2026-12-25T08:05:00Z"),
+            comment(4, 9, "已经答过的意见。", "pull_request_url", review=6, created_at="2026-12-25T08:02:00Z"),
+        ]
+        self.github.reviews["9"] = [
+            {"id": 5, "body": "", "user": {"login": ACCOUNT}, "submitted_at": "2026-12-25T08:06:00Z", "html_url": "r5"},
+            {"id": 6, "body": "", "user": {"login": ACCOUNT}, "submitted_at": "2026-12-25T08:03:00Z", "html_url": "r6"},
+        ]
+        out = StringIO()
+        events.pending(events.ROLES["implementer"], REPO, self.github, out)
+        self.assertIn("新提交的意见", out.getvalue())
+        self.assertIn("新建的回复", out.getvalue())
+        self.assertNotIn("已经答过的意见", out.getvalue())
+        self.assertNotIn(" r5", out.getvalue())
+        self.assertNotIn(" r6", out.getvalue())
 
 
 def event_blocks(output, keep_url=False):
