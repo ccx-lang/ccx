@@ -28,7 +28,7 @@ Issue 带子任务列表时，从第一个未勾选且没有开放 PR 的子任�
 <!-- /steps -->
 
 <!-- steps: check-comments -->
-每次启动门禁之前，以及门禁通过后、推送和回复之前，各运行一次 `python3 tools/collaboration_events.py implementer pending`，先读完并处理列出的新评论。出现回退 Issue 时先做回退。
+每次启动门禁之前，以及门禁通过后、推送和回复之前，各运行一次 `python3 tools/collaboration_events.py implementer pending`，先读完并处理列出的新评论。出现回退 Issue 时先做回退。启动门禁之前还要 `git fetch`，`main` 有新提交时先变基，否则合并前要重跑门禁。门禁因主机繁忙等原因要等很久时，在 Issue 中评论一次在等什么、怎样继续，免得被当成停住了。
 <!-- /steps -->
 
 <!-- steps: open-pr -->
@@ -48,7 +48,7 @@ Change record 通过后请求审核，`P` 是 PR 编号：新开的 PR 运行 `g
    gh api graphql -F owner='{owner}' -F name='{repo}' -F number=N -f query='query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){reviewThreads(first:100){nodes{isResolved path line comments(first:50){nodes{databaseId body}}}}}}}' --jq '.data.repository.pullRequest.reviewThreads.nodes[] | select(.isResolved | not) | "\(.path):\(.line)", (.comments.nodes[] | "[\(.databaseId)] \(.body)")'
    ```
 
-2. 审核要求修改时，按审核意见和主管的裁决以新提交修正，不改写已审核的提交。与 `main` 同步是唯一的例外。
+2. 审核要求修改时，按审核意见和主管的裁决以新提交修正，不改写已审核的提交。总结中的建议只改主管写明要改的。与 `main` 同步是唯一的例外。
 3. 完整 CI 失败时，按 AGENTS.md「推送与 PR」第 3 步查日志并修正。用 `gh run list --workflow ci.yml --branch BRANCH` 找到失败的运行，用 `gh run view RUN_ID --log-failed` 看失败步骤。
 4. 主管要求与 `main` 同步时，先读 `docs/collaboration/README.md` 的「与 main 同步」，照第 2、3 条把分支变基到最新的 `main`，不使用 Update branch。
 <!-- /steps -->
@@ -78,7 +78,7 @@ PR 加上 `status:approved` 时不需要处理，主管跟进完整 CI 和合并
 <!-- /steps -->
 
 <!-- steps: blocked -->
-Issue 或 PR 加上 `status:blocked` 时，读评论中写明的原因，需要实现者处理的就处理，否则继续等待。
+Issue 或 PR 加上 `status:blocked` 时，读评论中写明的原因，需要实现者处理的就处理，否则继续等待。处理完后去掉 `status:blocked`：PR 用 `gh pr edit N --remove-label status:blocked --add-label status:review` 请求审核，Issue 用 `gh issue edit N --remove-label status:blocked --add-label status:in-progress` 改回进行中。
 <!-- /steps -->
 
 <!-- steps: pull-ended -->
