@@ -15,11 +15,18 @@
 会话开始时先运行 `python3 tools/collaboration_events.py lead pending`，处理列出的事项。
 
 <!-- steps: wait-next -->
-有带 `status:` 标签的 Issue 或开放的 PR 时保持监听：能接收后台通知的会话运行 `python3 tools/collaboration_events.py lead watch`，例如用 Claude Code 的 Monitor，到期后重新启动，已经在运行时继续接收它的输出；否则循环运行 `python3 tools/collaboration_events.py lead wait`。两个命令共用一个位置文件，同时只运行其中一个。监听随会话结束而停止。
+有带 `status:` 标签的 Issue 或开放的 PR 时保持监听，下面的命令同时只运行其中一个：
+- 能接收后台通知的会话运行 `python3 tools/collaboration_events.py lead watch`，例如用 Claude Code 的 Monitor，到期后重新启动，已经在运行时继续接收它的输出。监听随会话结束而停止。
+- Codex 会话运行 `python3 tools/collaboration_events.py lead watch --codex`，然后可以结束回合，新的事件会作为消息送进会话。
+- 其他会话循环运行 `python3 tools/collaboration_events.py lead wait`。
 <!-- /steps -->
 
 <!-- steps: watch-next -->
 处理完后继续接收 `lead watch` 的输出，它到期或停止后重新启动。
+<!-- /steps -->
+
+<!-- steps: codex-next -->
+已经处理过的事件不用重复处理。处理完后可以结束回合，之后的事件会作为新消息送来。
 <!-- /steps -->
 
 <!-- steps: in-progress -->
@@ -66,7 +73,7 @@ PR 带上 `status:review` 后，派一个新的子 Agent 担任审核者。与 `
 <!-- /steps -->
 
 <!-- steps: review-changes -->
-审核结论为需修改时，读审核总结和必改线程，把标签改为 `status:changes`，由提交 PR 的角色修正。PR 已经放行时，先用 `gh pr ready N --undo` 转回草稿。正文首行是 `Role: lead` 的 PR 由主管自己修正，再把标签改回 `status:review`。标签改回 `status:review` 后再派复审。
+审核结论为需修改时，读审核总结和必改线程，把标签改为 `status:changes`，由提交 PR 的角色修正。PR 已经放行时，先用 `gh pr ready N --undo` 转回草稿。正文首行是 `Role: lead` 的 PR 由主管自己修正，再把标签改回 `status:review`。标签改回后会收到 `status:review` 事件，按它附带的步骤派复审。
 
 实现者与审核者谈不拢时，主管在线程或 PR 评论中写明裁决和理由，裁决为不需修改时再解决该线程，裁决为需要修改时线程留给实现者修正。必改项全部裁决为不需修改时，不改标签，直接派新的审核者复审。主管自己提交的 PR 上的分歧不由主管裁决，标为 `status:blocked` 交维护者。
 <!-- /steps -->

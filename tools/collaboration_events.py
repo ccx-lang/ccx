@@ -10,7 +10,8 @@ implementer follows only the pull requests that it signed.
 
 `wait` polls until at least one event arrives, prints the events and exits, so that an agent without
 background notifications runs it again after handling them. `watch` prints events as they arrive
-until it is stopped. `pending` prints the issues and pull requests that wait on the role now. Run it
+until it is stopped, and `watch --codex` queues events into an existing Codex session.
+`pending` prints the issues and pull requests that wait on the role now. Run it
 when a session starts: an event that an earlier session received but did not handle is not reported
 again.
 
@@ -21,9 +22,16 @@ and nothing from before it is reported."""
 import argparse
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import errno
+import fcntl
+from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import re
+import select
+import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -87,6 +95,14 @@ class Notice:
     line: str
     action: str
     external_author: Optional[str] = None
+    delivery_line: Optional[str] = None
+    reviewer: bool = False
+
+
+def item_notice(number, event, entry, action):
+    subject = f"#{number} {event}"
+    url = entry["html_url"]
+    return Notice(f"{subject}: {entry['title']} {url}", action, delivery_line=f"{subject} {url}")
 
 
 def read_step_fragments(path):
@@ -123,7 +139,7 @@ def read_actions(role, root=ROOT):
     """Load and validate the role's steps before reading or advancing the event position."""
     path = root / "docs" / "collaboration" / f"{role.name}.md"
     fragments = read_step_fragments(path)
-    required = {"issue-closed", "pull-ended", "comment", "label-mismatch", "wait-next", "watch-next"}
+    required = {"issue-closed", "pull-ended", "comment", "label-mismatch", "wait-next", "watch-next", "codex-next"}
     required.update(label.removeprefix("status:") for label in role.labels)
     required.update(label.removeprefix("status:") for label, _ in role.pending)
     if role.own_pulls_only:
@@ -229,7 +245,10 @@ def comment_notice(role, account, number, what, entry, inherited=None, pending=F
         lines = (entry.get("body") or "").splitlines()
         if len(lines) > 1 and lines[0].strip() == "角色：审核":
             action = {"结论：通过": "review-passed", "结论：需修改": "review-changes"}.get(lines[1].strip(), action)
-    return Notice(f"#{number} {what} [{signature}] {text} {entry['html_url']}", action, author)
+    url = entry["html_url"]
+    delivery_kind = what if action == "comment" else action
+    return Notice(f"#{number} {what} [{signature}] {text} {url}", action, author,
+                  f"#{number} {delivery_kind} {url}", signature.startswith("角色：审核"))
 
 
 class Watcher:
@@ -243,9 +262,9 @@ class Watcher:
         self.clock = clock
         self.actions = read_actions(role)
 
-    def poll(self):
-        """Return the events since the saved position and save the new position. A poll that raises
-        leaves the saved position as it was, so the next poll reports the same events."""
+    def poll(self, before_save=None):
+        """Return new events and advance the position. Run delivery before committing an updated
+        position so that failure leaves the same events available on the next poll."""
         started = self.clock()
         self.account = github_account(self.api)
         if not self.state_path.exists():
@@ -253,7 +272,8 @@ class Watcher:
                      for entry in self.api(f"repos/{self.repo}/issues?state=open&per_page=100")}
             self.save({"since": started, "floor": started, "items": items, "seen": []})
             return []
-        state = json.loads(self.state_path.read_text(encoding="utf-8"))
+        previous = self.state_path.read_bytes()
+        state = json.loads(previous)
         since = max(earlier(state["since"], OVERLAP), state.get("floor", ""))
         seen = set(state["seen"])
         notices = []
@@ -306,27 +326,28 @@ class Watcher:
                 raise ValueError(f"missing event action {notice.action!r} for {self.role.name}")
         state["since"] = started
         state["seen"] = state["seen"][-SEEN:]
+        if before_save is not None:
+            before_save(notices, state, sha256(previous).hexdigest())
         self.save(state)
         return notices
 
     def item_events(self, entry, items, since, seen, order):
         number = str(entry["number"])
         item_kind = kind(entry)
-        title = f"{entry['title']} {entry['html_url']}"
         labels = status_labels(entry)
         known = items.get(number)
         notices = []
         # The implementer follows only its own pull requests, so only the lead hears one open.
         if known is None and item_kind == "pull" and entry["state"] == "open" and entry["created_at"] >= since \
                 and not signed(entry, self.account)[0].startswith(self.role.signatures):
-            notices.append(Notice(f"#{number} pull request opened: {title}", "pull-opened"))
+            notices.append(item_notice(number, "pull request opened", entry, "pull-opened"))
         # An item that the position does not know was opened or labeled since, or closed before the
         # baseline; only an open one can have gained a label the role still has to act on.
         old = known["labels"] if known else ([] if entry["state"] == "open" else labels)
         for label in labels:
             if label not in old and label in self.role.labels:
                 action = label.removeprefix("status:") if LABEL_KINDS.get(label, item_kind) == item_kind else "label-mismatch"
-                notices.append(Notice(f"#{number} {noun(item_kind)} labeled {label}: {title}", action))
+                notices.append(item_notice(number, f"{noun(item_kind)} labeled {label}", entry, action))
         if entry["state"] == "closed":
             # The next poll overlaps this one and returns the item again, no longer known; the
             # closing time tells a close already reported from a new one after reopening.
@@ -336,7 +357,8 @@ class Watcher:
                 order.append(key)
                 merged = item_kind == "pull" and entry["pull_request"].get("merged_at")
                 action = "pull-ended" if item_kind == "pull" else "issue-closed"
-                notices.append(Notice(f"#{number} {noun(item_kind)} {'merged' if merged else 'closed'}: {title}", action))
+                event = f"{noun(item_kind)} {'merged' if merged else 'closed'}"
+                notices.append(item_notice(number, event, entry, action))
             items.pop(number, None)
         else:
             items[number] = {"labels": labels}
@@ -354,9 +376,13 @@ class Watcher:
 
     def save(self, state):
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.state_path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
-        temporary.replace(self.state_path)
+        write_json(self.state_path, state)
+
+
+def write_json(path, data):
+    temporary = position_path(path, ".tmp")
+    temporary.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    temporary.replace(path)
 
 
 def wait(watcher, interval, timeout=None, sleep=time.sleep, out=sys.stdout, err=sys.stderr):
@@ -405,6 +431,268 @@ def watch(watcher, interval, sleep=time.sleep, out=sys.stdout, err=sys.stderr, p
                 write_notices(out, notices, watcher.actions, "watch-next")
         if polls is None or count < polls:
             sleep(interval)
+
+
+class DeliveryError(RuntimeError):
+    """The poll reached Codex but its message was not accepted."""
+
+
+class ListenerStopped(Exception):
+    """The listener was asked to hand the position to another session."""
+
+
+def codex_message(role, notices, actions):
+    ignored = {"label-mismatch"}
+    ignored.update(("approved",) if role.own_pulls_only else ("in-progress", "pull-opened"))
+    blocks = []
+    for notice in notices:
+        if notice.action in ignored or (role.own_pulls_only and notice.reviewer):
+            continue
+        if notice.delivery_line is None:
+            raise ValueError(f"missing delivery header for {notice.action!r}")
+        # The terminal headline also contains a title, comment excerpt or author. Only this
+        # header, built from the event kind, number and GitHub URL, may become a user message.
+        blocks.append(f"{notice.delivery_line}\n{actions[notice.action]}")
+    if not blocks:
+        return None
+    return "\n\n".join([*blocks, actions["codex-next"]])
+
+
+def queue_message(codex, thread, message):
+    command = [codex, "queue", "--thread", thread, "--message", message]
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        # TimeoutExpired includes the original command, including the entire queued message.
+        raise DeliveryError(f"codex queue: {type(error).__name__}") from error
+    if result.returncode:
+        raise DeliveryError(f"codex queue exited {result.returncode}: {result.stderr.strip()[:300]}")
+
+
+class CodexDelivery:
+    """Keep the batch and its next cursor until Codex acknowledges the message."""
+
+    def __init__(self, watcher, send, stopping):
+        self.watcher = watcher
+        self.send = send
+        self.stopping = stopping
+        self.pending = position_path(watcher.state_path, ".codex-pending")
+
+    def deliver(self, message):
+        if self.stopping(0):
+            raise ListenerStopped()
+        self.send(message)
+
+    def stage(self, notices, state, previous):
+        if self.stopping(0):
+            raise ListenerStopped()
+        if message := codex_message(self.watcher.role, notices, self.watcher.actions):
+            # Label transitions come from snapshots and can disappear before a retry. Keep
+            # the sanitized batch itself beside the position so a replacement can retry it.
+            write_json(self.pending, {"previous": previous, "next": state, "message": message})
+            self.deliver(message)
+
+    def poll(self):
+        if self.pending.exists():
+            batch = json.loads(self.pending.read_bytes())
+            path = self.watcher.state_path
+            # A crash after saving the cursor, or a foreground poll after shutdown, can
+            # leave a staged batch whose cursor has already been superseded.
+            if path.exists() and sha256(path.read_bytes()).hexdigest() == batch["previous"]:
+                self.deliver(batch["message"])
+                self.watcher.save(batch["next"])
+        else:
+            self.watcher.poll(before_save=self.stage)
+        self.pending.unlink(missing_ok=True)
+
+
+def watch_codex(watcher, interval, send, stopping, log_path, err=sys.stderr):
+    failures = 0
+    warning_pending = False
+    delivery = CodexDelivery(watcher, send, stopping)
+
+    while not stopping(0):
+        try:
+            delivery.poll()
+            failures = 0
+        except ListenerStopped:
+            break
+        except DeliveryError as error:
+            failures = 0
+            print(f"delivery failed (will retry): {error}", file=err, flush=True)
+        except Exception as error:
+            failures += 1
+            warning_pending |= failures == FAILURES
+            print(f"poll failed: {error}", file=err, flush=True)
+        if warning_pending and not stopping(0):
+            try:
+                # Details from the API or command stay in the local log, outside the session.
+                send(f"watch: {FAILURES} polls in a row failed; the listener will keep retrying.\n"
+                     f"Log: {log_path}\n\n"
+                     f"{watcher.actions['codex-next']}")
+                warning_pending = False
+            except DeliveryError as error:
+                print(f"warning delivery failed (will retry): {error}", file=err, flush=True)
+        if stopping(interval):
+            break
+
+
+def position_path(state, suffix):
+    return state.with_name(state.name + suffix)
+
+
+def try_lock(file):
+    try:
+        fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    return True
+
+
+def request_stop(path):
+    try:
+        descriptor = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+    except OSError as error:
+        # The old listener may finish while the launcher is asking it to stop.
+        if error.errno not in (errno.ENOENT, errno.ENXIO):
+            raise
+    else:
+        with os.fdopen(descriptor, "wb", buffering=0) as pipe:
+            try:
+                pipe.write(b"\0")
+            except BrokenPipeError:
+                pass
+
+
+def claim_position(owner, role, codex, plain_watch_in_codex):
+    """Acquire the position with the startup lock held. Ownership survives transfer of the fd."""
+    if try_lock(owner):
+        if plain_watch_in_codex:
+            raise RuntimeError(f"use {role} watch --codex to receive events in Codex")
+        return
+    owner.seek(0)
+    record = json.load(owner)
+    thread = record["thread"]
+    pid = record.get("pid")
+    holder = f" (PID {pid})" if pid is not None else ""
+    if not codex:
+        reason = (f"this position is watched by Codex session {thread}" if thread
+                  else f"another {role} wait or watch is already using this position")
+        reason += holder
+        if plain_watch_in_codex:
+            reason += f"; use {role} watch --codex to receive events in Codex"
+        raise RuntimeError(reason)
+    if not thread:
+        raise RuntimeError(f"stop the running {role} wait or watch{holder} before using watch --codex")
+    request_stop(record["stop"])
+    # The old process checks the request between GitHub calls and before delivery. Let a call
+    # already in progress finish under its original cursor lock, even if a client times out.
+    deadline = time.monotonic() + 135
+    while not try_lock(owner):
+        if time.monotonic() >= deadline:
+            raise RuntimeError("the previous Codex listener did not release this position")
+        time.sleep(0.05)
+
+
+def record_owner(owner, pid, thread=None, stop=None):
+    owner.seek(0)
+    owner.truncate()
+    json.dump({"pid": pid, "thread": thread, "stop": str(stop) if stop else None}, owner)
+    owner.flush()
+
+
+def require_codex(role, thread):
+    codex = shutil.which("codex")
+    error = f"use {role} wait in the foreground"
+    if not thread:
+        raise RuntimeError(f"watch --codex needs CODEX_THREAD_ID; {error}")
+    if codex:
+        try:
+            help_text = subprocess.run([codex, "queue", "--help"], capture_output=True, text=True, timeout=10)
+            if help_text.returncode == 0 and "--thread" in help_text.stdout and "--message" in help_text.stdout:
+                return os.path.abspath(codex)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    raise RuntimeError(f"codex queue is unavailable; {error}")
+
+
+def runtime_path(state):
+    return position_path(state, ".codex-runtime")
+
+
+def snapshot_listener(root, role):
+    script = root / "tools" / "collaboration_events.py"
+    doc = Path("docs") / "collaboration" / f"{role.name}.md"
+    script.parent.mkdir(parents=True, exist_ok=True)
+    (root / doc).parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(__file__, script)
+    shutil.copyfile(ROOT / doc, root / doc)
+    return script
+
+
+def start_codex_listener(watcher, interval, owner, thread, codex):
+    root = runtime_path(watcher.state_path)
+    log_path = position_path(watcher.state_path, ".codex.log")
+    script = snapshot_listener(root, watcher.role)
+    stop_path = root / "stop"
+    try:
+        os.mkfifo(stop_path, 0o600)
+    except FileExistsError:
+        pass  # A process killed before cleanup left its own FIFO behind.
+    read_fd, write_fd = os.pipe()
+    child = None
+    with os.fdopen(read_fd, "rb", buffering=0) as ready:
+        try:
+            with os.fdopen(write_fd, "wb", buffering=0) as started, log_path.open("ab") as log:
+                command = [sys.executable, "-B", str(script), watcher.role.name, "watch", "--codex",
+                           "--repo", watcher.repo, "--state", str(watcher.state_path), "--interval", str(interval),
+                           "--worker", str(owner.fileno()), str(started.fileno()), codex]
+                child = subprocess.Popen(command, cwd=root, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                                         start_new_session=True, pass_fds=(owner.fileno(), started.fileno()))
+            if not select.select([ready], [], [], 10)[0] or ready.read(1) != b"1":
+                raise RuntimeError(f"Codex listener failed to start; see {log_path}")
+            record_owner(owner, child.pid, thread, stop_path)
+        except BaseException:
+            if child is not None and child.poll() is None:
+                child.kill()
+                child.wait()
+            raise
+    return child.pid, log_path
+
+
+def run_codex_listener(role, repo, state, interval, worker, thread):
+    if ROOT != runtime_path(state):
+        raise ValueError("a Codex listener must run from its snapshot")
+    owner_fd, ready_fd, codex = worker
+    with os.fdopen(int(owner_fd), "rb"), os.fdopen(int(ready_fd), "wb", buffering=0) as ready:
+        # The inherited owner fd keeps the position locked even after the startup command exits.
+        stop_path = ROOT / "stop"
+        stop_fd = os.open(stop_path, os.O_RDWR | os.O_NONBLOCK)
+        own_pipe = os.fstat(stop_fd)
+        with os.fdopen(stop_fd, "rb") as stop:
+            def stopping(timeout):
+                # A removed or rebuilt position directory no longer contains this listener's
+                # FIFO. Stop even if a replacement has already created a FIFO at the old path.
+                try:
+                    current_pipe = stop_path.stat()
+                except (FileNotFoundError, NotADirectoryError):
+                    return True
+                return not os.path.samestat(own_pipe, current_pipe) or bool(select.select([stop], [], [], timeout)[0])
+
+            def api(path):
+                if stopping(0):
+                    raise ListenerStopped()
+                return gh_api(path)
+
+            previous_handler = signal.signal(signal.SIGTERM, lambda *_: os.write(stop_fd, b"\0"))
+            try:
+                watcher = Watcher(role, repo, api, state)
+                ready.write(b"1")
+                ready.close()
+                watch_codex(watcher, interval, lambda message: queue_message(codex, thread, message),
+                            stopping, position_path(state, ".codex.log"))
+            finally:
+                signal.signal(signal.SIGTERM, previous_handler)
 
 
 def pending_comments(role, account, repo, api, entry):
@@ -484,17 +772,44 @@ def main(argv=None):
     parser.add_argument("--state", help="position file (default: ccx-collaboration/ROLE.json in the Git common directory)")
     parser.add_argument("--interval", type=int, default=60, help="seconds between polls (default: 60)")
     parser.add_argument("--timeout", type=int, help=f"wait: give up after this many seconds with status {TIMED_OUT}")
+    parser.add_argument("--codex", action="store_true", help="watch: deliver events to the current Codex session")
+    parser.add_argument("--worker", nargs=3, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.codex and args.command != "watch":
+        parser.error("--codex is only valid with watch")
     role = ROLES[args.role]
-    repo = args.repo or default_repo()
+    thread = os.environ.get("CODEX_THREAD_ID")
     try:
+        plain_watch_in_codex = args.command == "watch" and thread and not args.codex
+        codex = require_codex(role.name, thread) if args.codex and args.worker is None else None
+        repo = args.repo or (None if plain_watch_in_codex else default_repo())
         if args.command == "pending":
             pending(role, repo, gh_api)
             return 0
-        watcher = Watcher(role, repo, gh_api, args.state or default_state(args.role))
-        if args.command == "wait":
-            return wait(watcher, args.interval, args.timeout)
-        watch(watcher, args.interval)
+        state = Path(args.state or default_state(role.name)).resolve()
+        if args.worker is not None:
+            if not args.codex or not thread:
+                parser.error("invalid Codex listener worker")
+            run_codex_listener(role, repo, state, args.interval, args.worker, thread)
+            return 0
+        watcher = None if plain_watch_in_codex else Watcher(role, repo, gh_api, state)
+        state.parent.mkdir(parents=True, exist_ok=True)
+        with position_path(state, ".owner").open("a+") as owner:
+            with position_path(state, ".startup").open("a") as startup:
+                fcntl.flock(startup, fcntl.LOCK_EX)
+                claim_position(owner, role.name, args.codex, plain_watch_in_codex)
+                if codex:
+                    try:
+                        pid, log_path = start_codex_listener(watcher, args.interval, owner, thread, codex)
+                    except (OSError, RuntimeError, ValueError) as error:
+                        raise RuntimeError(f"{error}; no listener is running for this position. "
+                                           f"Retry {role.name} watch --codex or use {role.name} wait in the foreground") from error
+                    print(f"Codex listener PID {pid}; log {log_path}", flush=True)
+                    return 0
+                record_owner(owner, os.getpid())
+            if args.command == "wait":
+                return wait(watcher, args.interval, args.timeout)
+            watch(watcher, args.interval)
     except (OSError, RuntimeError, ValueError) as error:
         print(f"collaboration events: {error}", file=sys.stderr)
         return FAILED
