@@ -404,8 +404,11 @@ static int import_config(types::Parser *p, const types::Target *target)
         if (!horizontal_space(*start))
             abi::fail(loc, "module configuration must begin a line", nullptr);
     abi::expect(p, "#");
-    if (!abi::take(p, "config"))
+    if (!abi::take(p, "config")) {
+        if (!p->text[0])
+            abi::fail(p->loc, "unexpected end of file", nullptr);
         abi::fail(p->loc, "unknown module directive, use import for module dependencies", p->text);
+    }
     abi::expect(p, "[");
     enabled = config_expression(p, target, 0);
     if (p->loc.line != loc.line)

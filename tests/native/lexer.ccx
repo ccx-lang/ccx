@@ -133,6 +133,18 @@ void reports_a_two_byte_character(void)
     scan_module_character("\xC2\xA0");
 }
 
+#test[exit=1, stderr="source.ccx:1:1: unexpected character: U+07FF\n"]
+void reports_the_largest_two_byte_codepoint(void)
+{
+    scan_module_character("\xDF\xBF");
+}
+
+#test[exit=1, stderr="source.ccx:1:1: unexpected character: U+0800\n"]
+void reports_the_smallest_three_byte_codepoint(void)
+{
+    scan_module_character("\xE0\xA0\x80");
+}
+
 #test[exit=1, stderr="source.ccx:1:1: unexpected character: U+202E"]
 void reports_a_three_byte_bidi_control(void)
 {
@@ -157,6 +169,24 @@ void reports_an_ascii_control_character(void)
     scan_module_character("\x1B");
 }
 
+#test[exit=1, stderr="source.ccx:1:1: unexpected character: U+007F\n"]
+void reports_ascii_del_as_a_codepoint(void)
+{
+    scan_module_character("\x7F");
+}
+
+#test[exit=1, stderr="source.ccx:1:1: unexpected character: $\n"]
+void reports_a_stray_dollar_sign(void)
+{
+    scan_module_character("$");
+}
+
+#test[exit=1, stderr="source.ccx:1:1: unexpected character: \\\n"]
+void reports_a_stray_backslash(void)
+{
+    scan_module_character("\\");
+}
+
 #test[exit=1, stderr="source.ccx:1:1: invalid UTF-8 byte: 0x80"]
 void rejects_a_lone_utf8_continuation(void)
 {
@@ -175,16 +205,34 @@ void rejects_overlong_three_byte_utf8(void)
     scan_module_character("\xE0\x80\x80");
 }
 
+#test[exit=1, stderr="source.ccx:1:1: invalid UTF-8 byte: 0xE0\n"]
+void rejects_utf8_just_below_the_three_byte_minimum(void)
+{
+    scan_module_character("\xE0\x9F\xBF");
+}
+
 #test[exit=1, stderr="source.ccx:1:1: invalid UTF-8 byte: 0xF0"]
 void rejects_overlong_four_byte_utf8(void)
 {
     scan_module_character("\xF0\x80\x80\x80");
 }
 
+#test[exit=1, stderr="source.ccx:1:1: invalid UTF-8 byte: 0xF0\n"]
+void rejects_utf8_just_below_the_four_byte_minimum(void)
+{
+    scan_module_character("\xF0\x8F\xBF\xBF");
+}
+
 #test[exit=1, stderr="source.ccx:1:1: invalid UTF-8 byte: 0xED"]
 void rejects_utf8_surrogates(void)
 {
     scan_module_character("\xED\xA0\x80");
+}
+
+#test[exit=1, stderr="source.ccx:1:1: invalid UTF-8 byte: 0xED\n"]
+void rejects_the_largest_utf8_surrogate(void)
+{
+    scan_module_character("\xED\xBF\xBF");
 }
 
 #test[exit=1, stderr="source.ccx:1:1: invalid UTF-8 byte: 0xF4"]
@@ -197,6 +245,12 @@ void rejects_utf8_above_the_largest_unicode_codepoint(void)
 void rejects_invalid_utf8_continuations(void)
 {
     scan_module_character("\xE2!\x80");
+}
+
+#test[exit=1, stderr="source.ccx:1:1: invalid UTF-8 byte: 0xE2\n"]
+void rejects_a_utf8_leading_byte_as_a_continuation(void)
+{
+    scan_module_character("\xE2\xE2\x82");
 }
 
 #test[exit=1, stderr="source.ccx:1:1: invalid UTF-8 byte: 0xE2"]

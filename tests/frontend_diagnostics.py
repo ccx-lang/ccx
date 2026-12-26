@@ -26,6 +26,8 @@ CASES = (
     ("not_a_function", MODULE + "int main(void) { int count = 3; return count(1); }\n",
      "2:45: called expression is not a function"),
     ("identifier_eof", "module\n", "2:1: unexpected end of file"),
+    ("module_directive_eof", MODULE + "#", "2:2: unexpected end of file"),
+    ("function_attribute_eof", MODULE + "#attr[", "2:7: unexpected end of file"),
     ("not_a_function_pointer", MODULE + "int main(void) { int *pointer = nullptr; return pointer(1); }\n",
      "2:56: called pointer does not point to a function"),
     ("multibyte_character_literal", MODULE + "int main(void) { return 'é'; }\n",
