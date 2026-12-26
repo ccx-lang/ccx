@@ -87,10 +87,10 @@ PR 带上 `status:review` 后，派一个新的子 Agent 担任审核者。与 `
 2. 标签改为 `status:approved`，用 `gh pr ready N` 把 PR 标为可评审，由此运行完整 CI，再等它成功：
    - 在审核通过到 CI 结束之间，标签不再停在 `status:review`，免得被当成还在审核。
    - PR 已是可评审状态时，先用 `gh pr ready N --undo` 转为草稿再标，否则不会触发运行。
-   - PR 由维护者合并时，同时在评论中写明合并方式，用 squash 的附上整理好的说明，去掉已经过时的内容。维护者可能在 CI 通过后随即合并，不能等运行结束再写。主管自己的分支有多个提交时，标为可评审之前先合成一个提交并写好说明，用 `git diff` 确认内容与审核过的头提交相同，这样 GitHub 给出的默认说明就是对的。
+   - PR 由维护者合并时，同时在评论中写明合并方式，用 squash 的附上整理好的说明，去掉已经过时的内容。维护者可能在 CI 通过后随即合并，不能等运行结束再写。主管自己的分支有多个提交时，标为可评审之前先合成一个提交并写好说明，用 `git diff` 确认内容与审核过的头提交相同，审核后同步过 `main` 的与同步后的头提交比较，这样 GitHub 给出的默认说明就是对的。
    - 草稿期间没有上报自举的必需检查，完整 CI 上报它们之前 GitHub 不允许合并。`gh pr checks` 只看已经出现的检查，会提前报告通过，所以要等这次运行本身。
    - 标为可评审前后各运行一次 `gh run list --workflow ci.yml --commit HEAD_SHA --event pull_request`，新出现的就是这次运行，还没出现就稍后再查，再用 `gh run watch RUN_ID --exit-status` 等它结束。`HEAD_SHA` 须为完整的提交哈希，可用 `gh pr view N --json headRefOid -q .headRefOid` 取得。
-   - PR 改动 Mach-O、Darwin 运行时、`bootstrap-macos.ccx` 或 macOS 任务时，同时用 `gh workflow run ci.yml --ref BRANCH` 手动运行完整 CI，用 `gh run list --workflow ci.yml --commit HEAD_SHA --event workflow_dispatch` 找到这次运行，同样等它成功。它不显示在 PR 的检查中，失败时也不会挡住合并，所以在 PR 评论中写明它的链接和结果。
+   - PR 改动 Mach-O、macOS 使用的运行时和目标描述或 `bootstrap-macos.ccx` 时，确认审核总结写明 macOS 自举和 x86-64 完整原生单测已在本机对头提交通过。缺少时，或审核总结要求在 macOS 上运行其他检查时，自己在本机补跑，命令见 `docs/design/compiler.md` 的「在本机验证 macOS」，结果写进 PR 评论。GitHub 的 macOS runner 很难分配到，不为此手动运行完整 CI。没有 Mac 可用时才用 `gh workflow run ci.yml --ref BRANCH` 手动运行，它不显示在 PR 的检查中，要等它成功再合并。
 3. 第 2 步的运行失败时，用 `gh pr ready N --undo` 转回草稿，在 PR 中写明失败的任务，标签改为 `status:changes`。失败确属偶发时，例如挂在已有 Issue 记录的不稳定测试上，或遇到 runner、网络等故障，可以用 `gh run rerun RUN_ID --failed` 重跑失败的任务，不转回草稿。
 4. 运行成功后，确认合并条件仍全部满足，再合并或交维护者合并。
 
@@ -106,7 +106,7 @@ PR 带上 `status:review` 后，派一个新的子 Agent 担任审核者。与 `
 <!-- /steps -->
 
 <!-- steps: clean-up -->
-PR 合并或关闭，或者 Issue 关闭后，清理自己为它建的工作树、本地分支和临时文件，并确认审核者已按规则清理，去掉它上面多余的 `status:` 标签。维护者合并的 PR 同样处理。没有其他带 `status:` 标签的 Issue 时，再按 `docs/collaboration/lead.md` 的「排期」安排下一个任务。
+PR 合并或关闭，或者 Issue 关闭后，清理自己为它建的工作树、本地分支和临时文件，并确认审核者已按规则清理，去掉它上面多余的 `status:` 标签。维护者合并的 PR 同样处理。合并的改动涉及 `docs/collaboration/` 或 `tools/collaboration_events.py` 时，先把主检出更新到最新的 `main`，在其中重启自己的 `lead watch`，并在实现者当前或下一个 Issue 的评论中请它也在更新后的主检出中重新运行监听。监听使用启动它的检出中的规则，合并不会更新本地检出。没有其他带 `status:` 标签的 Issue 时，再按 `docs/collaboration/lead.md` 的「排期」安排下一个任务。
 <!-- /steps -->
 
 ## 合并后发现问题
