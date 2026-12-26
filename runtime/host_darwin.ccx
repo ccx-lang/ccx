@@ -25,9 +25,14 @@ extern "C" int host_platform_test_signal_mask(void *saved, int block)
     return block ? sigprocmask(SIGNAL_BLOCK, &watched, saved) : sigprocmask(SIGNAL_SET_MASK, saved, nullptr);
 }
 
+extern "C" int *host_platform_error_location(void)
+{
+    return __error();
+}
+
 extern "C" int host_platform_error(void)
 {
-    return *__error();
+    return *host_platform_error_location();
 }
 
 extern "C" const char *host_platform_executable_path(char *buffer, unsigned capacity)
