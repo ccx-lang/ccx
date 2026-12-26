@@ -27,6 +27,7 @@ import re
 import subprocess
 import sys
 import time
+from typing import Optional
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -38,10 +39,10 @@ SEEN = 2000
 FAILURES = 5
 FAILED = 2
 TIMED_OUT = 3
-SIGNATURES = {"角色：主管", "角色：实现", "角色：审核", "Role: lead", "Role: implementer"}
+SIGNATURE = re.compile(r"^(角色：\S+|Role: \S+)")
 LABEL_KINDS = {"status:ready": "issue", "status:in-progress": "issue", "status:changes": "pull",
                "status:review": "pull", "status:approved": "pull"}
-EVENT_BLOCK = re.compile(r"^<!-- event: ([a-z-]+) -->\n(.*?)^<!-- /event -->$", re.MULTILINE | re.DOTALL)
+EVENT_BLOCK = re.compile(r"^<!-- event: ([a-z-]+(?: [a-z-]+)*) -->\n(.*?)^<!-- /event -->$", re.MULTILINE | re.DOTALL)
 
 
 @dataclass(frozen=True)
@@ -70,33 +71,35 @@ ROLES = {
 class Notice:
     line: str
     action: str
-    external_author: str | None = None
+    external_author: Optional[str] = None
 
 
 def read_actions(role, root=ROOT):
     """Load the steps marked in the role document before reading or advancing the event position."""
     path = root / "docs" / "collaboration" / f"{role.name}.md"
-    actions = {}
-    for name, body in EVENT_BLOCK.findall(path.read_text(encoding="utf-8")):
-        if name in actions or not body.strip():
-            raise ValueError(f"duplicate or empty event action {name!r} in {path}")
-        actions[name] = body.strip()
-    required = {"issue-closed", "pull-ended", "comment", "label-mismatch", "idle", "wait-next", "watch-next"}
+    fragments = {}
+    for keys, body in EVENT_BLOCK.findall(path.read_text(encoding="utf-8")):
+        names = keys.split()
+        if len(names) != len(set(names)) or not body.strip():
+            raise ValueError(f"duplicate or empty event action {keys!r} in {path}")
+        for name in names:
+            fragments.setdefault(name, []).append(body.strip())
+    required = {"issue-closed", "pull-ended", "comment", "label-mismatch", "wait-next", "watch-next"}
     required.update(label.removeprefix("status:") for label in role.labels)
     required.update(label.removeprefix("status:") for label, _ in role.pending)
     if role.own_pulls_only:
         required.add("pending-comment")
     else:
         required.update({"pull-opened", "review-changes", "review-passed", "external-comment"})
-    if missing := required.difference(actions):
+    if missing := required.difference(fragments):
         raise ValueError(f"missing event actions in {path}: {', '.join(sorted(missing))}")
-    return actions
+    return {name: "\n\n".join(parts) for name, parts in fragments.items()}
 
 
 def write_notices(out, notices, actions, next_action):
     """Each event and its full steps reach a line monitor in one write."""
     if not notices:
-        out.write(f"{actions['idle']}\n{actions[next_action]}\n")
+        out.write(f"{actions[next_action]}\n")
         out.flush()
         return
     for index, notice in enumerate(notices, 1):
@@ -152,16 +155,17 @@ def same_account(user, account):
 
 def signed(entry, account):
     """Split a comment into its signature line, or "unsigned", and the rest of its text on one line."""
-    lines = (entry.get("body") or "").splitlines()
+    lines = [line.strip() for line in (entry.get("body") or "").splitlines() if line.strip()]
     signature = "unsigned"
-    if same_account(entry.get("user"), account) and lines and lines[0] in SIGNATURES:
+    if same_account(entry.get("user"), account) and lines and SIGNATURE.match(lines[0]):
         signature, *lines = lines
-    return signature, " ".join(line.strip() for line in lines if line.strip())[:100]
+    return signature, " ".join(lines)[:100]
 
 
 def foreign(role, entry, account):
     """Whether `entry` is a pull request of another role that `role` does not follow."""
-    return role.own_pulls_only and kind(entry) == "pull" and signed(entry, account)[0] not in role.signatures
+    return (role.own_pulls_only and kind(entry) == "pull"
+            and not signed(entry, account)[0].startswith(role.signatures))
 
 
 def comment_notice(role, account, number, what, entry, inherited=None, pending=False):
@@ -171,7 +175,7 @@ def comment_notice(role, account, number, what, entry, inherited=None, pending=F
     signature, text = signed(entry, account)
     if signature == "unsigned" and inherited and not external:
         signature = inherited
-    if signature in role.signatures:
+    if signature.startswith(role.signatures):
         return None
     action = "pending-comment" if pending else "comment"
     author = None
@@ -180,8 +184,8 @@ def comment_notice(role, account, number, what, entry, inherited=None, pending=F
         action = "external-comment"
     elif not role.own_pulls_only and what == "review" and signature == "角色：审核":
         lines = (entry.get("body") or "").splitlines()
-        if len(lines) > 1:
-            action = {"结论：通过": "review-passed", "结论：需修改": "review-changes"}.get(lines[1], action)
+        if len(lines) > 1 and lines[0].strip() == "角色：审核":
+            action = {"结论：通过": "review-passed", "结论：需修改": "review-changes"}.get(lines[1].strip(), action)
     return Notice(f"#{number} {what} [{signature}] {text} {entry['html_url']}", action, author)
 
 
@@ -251,7 +255,7 @@ class Watcher:
         for entry in updated:
             if kind(entry) == "pull" and entry["state"] == "open" and not ignored(str(entry["number"])):
                 for review in reviews_of(str(entry["number"])):
-                    if (review.get("submitted_at") or "") >= since:
+                    if (review.get("body") or "").strip() and (review.get("submitted_at") or "") >= since:
                         notices += self.comment_event(f"review:{review['id']}", str(entry["number"]), "review",
                                                       review, seen, state["seen"])
         for notice in notices:
@@ -271,7 +275,7 @@ class Watcher:
         notices = []
         # The implementer follows only its own pull requests, so only the lead hears one open.
         if known is None and item_kind == "pull" and entry["state"] == "open" and entry["created_at"] >= since \
-                and signed(entry, self.account)[0] not in self.role.signatures:
+                and not signed(entry, self.account)[0].startswith(self.role.signatures):
             notices.append(Notice(f"#{number} pull request opened: {title}", "pull-opened"))
         # An item that the position does not know was opened or labeled since, or closed before the
         # baseline; only an open one can have gained a label the role still has to act on.
@@ -343,7 +347,6 @@ def watch(watcher, interval, sleep=time.sleep, out=sys.stdout, err=sys.stderr, p
     a listener does not mistake a broken connection for a quiet repository."""
     failures = 0
     count = 0
-    announced = False
     while polls is None or count < polls:
         count += 1
         try:
@@ -355,9 +358,8 @@ def watch(watcher, interval, sleep=time.sleep, out=sys.stdout, err=sys.stderr, p
             if failures == FAILURES:
                 print(f"watch: {FAILURES} polls in a row failed: {error}", file=out, flush=True)
         else:
-            if notices or not announced:
+            if notices:
                 write_notices(out, notices, watcher.actions, "watch-next")
-                announced = True
         if polls is None or count < polls:
             sleep(interval)
 
@@ -370,29 +372,25 @@ def pending_comments(role, account, repo, api, entry):
     if not pull and not {"status:in-progress", "status:blocked"}.intersection(labels):
         return []
     comments = [("comment", comment) for comment in api(f"repos/{repo}/issues/{number}/comments?per_page=100")]
-    last_commit = ""
     review_signatures = {}
     if pull:
         reviews = api(f"repos/{repo}/pulls/{number}/reviews?per_page=100")
         review_signatures = {review["id"]: signed(review, account)[0] for review in reviews}
-        comments.extend(("review", review) for review in reviews if review.get("submitted_at"))
+        comments.extend(("review", review) for review in reviews
+                        if (review.get("body") or "").strip() and review.get("submitted_at"))
         comments.extend(("review comment", item) for item in api(f"repos/{repo}/pulls/{number}/comments?per_page=100"))
-        commits = api(f"repos/{repo}/pulls/{number}/commits?per_page=100")
-        last_commit = max((item["commit"]["committer"]["date"] for item in commits
-                           if same_account(item.get("author"), account) or same_account(item.get("committer"), account)),
-                          default="")
 
     def moment(comment):
         return comment.get("submitted_at") or comment.get("created_at") or ""
 
-    last_reply = max((moment(comment) for what, comment in comments if signed(comment, account)[0] in role.signatures),
+    last_reply = max((moment(comment) for _, comment in comments
+                      if signed(comment, account)[0].startswith(role.signatures)),
                      default="")
     if not pull and "status:in-progress" not in labels and not last_reply:
         return []
-    cutoff = max(last_reply, last_commit)
     notices = []
     for what, comment in sorted(comments, key=lambda row: moment(row[1])):
-        if moment(comment) > cutoff:
+        if moment(comment) > last_reply:
             inherited = review_signatures.get(comment.get("pull_request_review_id"))
             notice = comment_notice(role, account, number, what, comment, inherited, pending=True)
             if notice:
