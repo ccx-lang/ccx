@@ -2,7 +2,8 @@
 """Report the GitHub events that a collaboration role acts on.
 
 The roles of docs/collaboration/ share one GitHub account, so the tool tells them apart by the status
-labels that each role sets and by the signature on the first line of a comment or pull request. A
+labels that each role sets and by the signature on the first line of the shared account's comments,
+reviews and pull requests. Each event carries the steps from the receiving role's document. A
 role hears the status labels that the other roles set, the pull requests that other roles open (the
 lead only), merges and closes, and the comments and reviews that it did not sign itself. The
 implementer follows only the pull requests that it signed.
@@ -26,6 +27,7 @@ import re
 import subprocess
 import sys
 import time
+from typing import Optional
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -38,10 +40,15 @@ FAILURES = 5
 FAILED = 2
 TIMED_OUT = 3
 SIGNATURE = re.compile(r"^(角色：\S+|Role: \S+)")
+LABEL_KINDS = {"status:ready": "issue", "status:in-progress": "issue", "status:changes": "pull",
+               "status:review": "pull", "status:approved": "pull"}
+STEP_START = re.compile(r"<!-- steps: ([a-z-]+) -->")
+STEP_END = "<!-- /steps -->"
 
 
 @dataclass(frozen=True)
 class Role:
+    name: str
     signatures: tuple
     labels: frozenset
     own_pulls_only: bool
@@ -49,16 +56,104 @@ class Role:
 
 
 ROLES = {
-    "lead": Role(signatures=("角色：主管", "Role: lead"),
+    "lead": Role(name="lead", signatures=("角色：主管", "Role: lead"),
                  labels=frozenset({"status:in-progress", "status:review", "status:blocked"}),
                  own_pulls_only=False,
                  pending=(("status:review", "pull"), ("status:approved", "pull"), ("status:blocked", None))),
-    "implementer": Role(signatures=("角色：实现", "Role: implementer"),
+    "implementer": Role(name="implementer", signatures=("角色：实现", "Role: implementer"),
                         labels=frozenset({"status:ready", "status:changes", "status:approved", "status:blocked"}),
                         own_pulls_only=True,
                         pending=(("status:changes", "pull"), ("status:ready", "issue"), ("status:in-progress", "issue"),
                                  ("status:blocked", None))),
 }
+ACTION_STEPS = {
+    "implementer": {
+        "ready": ("claim", "subtasks", "implement", "check-comments", "open-pr", "request-review"),
+        "in-progress": ("resume", "subtasks", "implement", "check-comments", "open-pr", "request-review"),
+        "changes": ("read-review", "check-comments", "reply-review", "request-review"),
+        "pending-comment": ("pending-comment", "comment"),
+    },
+    "lead": {
+        "review-passed": ("release",),
+        "approved": ("release",),
+        "pull-ended": ("tick-subtask", "clean-up"),
+        "issue-closed": ("clean-up",),
+    },
+}
+
+
+@dataclass(frozen=True)
+class Notice:
+    line: str
+    action: str
+    external_author: Optional[str] = None
+
+
+def read_step_fragments(path):
+    fragments = {}
+    current = None
+    body = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        marker = line.strip()
+        if start := STEP_START.fullmatch(marker):
+            if current is not None:
+                raise ValueError(f"missing closing steps marker for {current!r} in {path}")
+            current = start[1]
+            if current in fragments:
+                raise ValueError(f"duplicate step fragment {current!r} in {path}")
+        elif marker == STEP_END:
+            if current is None:
+                raise ValueError(f"closing steps marker without an opening marker in {path}")
+            text = "\n".join(body).strip()
+            if not text:
+                raise ValueError(f"empty step fragment {current!r} in {path}")
+            fragments[current] = text
+            current = None
+            body = []
+        elif marker.startswith(("<!-- steps:", "<!-- /steps")):
+            raise ValueError(f"invalid steps marker {marker!r} in {path}")
+        elif current is not None:
+            body.append(line)
+    if current is not None:
+        raise ValueError(f"missing closing steps marker for {current!r} in {path}")
+    return fragments
+
+
+def read_actions(role, root=ROOT):
+    """Load and validate the role's steps before reading or advancing the event position."""
+    path = root / "docs" / "collaboration" / f"{role.name}.md"
+    fragments = read_step_fragments(path)
+    required = {"issue-closed", "pull-ended", "comment", "label-mismatch", "wait-next", "watch-next"}
+    required.update(label.removeprefix("status:") for label in role.labels)
+    required.update(label.removeprefix("status:") for label, _ in role.pending)
+    if role.own_pulls_only:
+        required.add("pending-comment")
+    else:
+        required.update({"pull-opened", "review-changes", "review-passed", "external-comment"})
+    recipes = {action: ACTION_STEPS[role.name].get(action, (action,)) for action in required}
+    used = {name for names in recipes.values() for name in names}
+    if missing := used.difference(fragments):
+        raise ValueError(f"missing step fragments in {path}: {', '.join(sorted(missing))}")
+    if unused := fragments.keys() - used:
+        raise ValueError(f"unused step fragments in {path}: {', '.join(sorted(unused))}")
+    return {action: "\n\n".join(fragments[name] for name in names) for action, names in recipes.items()}
+
+
+def write_notices(out, notices, actions, next_action):
+    """Each event and its full steps reach a line monitor in one write."""
+    if not notices:
+        out.write(f"{actions[next_action]}\n")
+        out.flush()
+        return
+    for index, notice in enumerate(notices, 1):
+        lines = [notice.line]
+        if notice.external_author is not None:
+            lines.append(f"作者账号 {notice.external_author}")
+        lines.append(actions[notice.action])
+        if index == len(notices):
+            lines.append(actions[next_action])
+        out.write("\n".join(lines) + "\n")
+        out.flush()
 
 
 def gh_api(path):
@@ -89,17 +184,52 @@ def status_labels(entry):
     return sorted(label["name"] for label in entry["labels"] if label["name"].startswith("status:"))
 
 
-def signed(body):
+def github_account(api):
+    users = api("user")
+    account = users[0].get("login") if users else None
+    if not isinstance(account, str) or not account:
+        raise ValueError("cannot identify the current GitHub login")
+    return account
+
+
+def same_account(user, account):
+    return ((user or {}).get("login") or "").casefold() == account.casefold()
+
+
+def signed(entry, account):
     """Split a comment into its signature line, or "unsigned", and the rest of its text on one line."""
-    lines = [line.strip() for line in (body or "").splitlines() if line.strip()]
-    if lines and SIGNATURE.match(lines[0]):
-        return lines[0], " ".join(lines[1:])[:100]
-    return "unsigned", " ".join(lines)[:100]
+    lines = [line.strip() for line in (entry.get("body") or "").splitlines() if line.strip()]
+    signature = "unsigned"
+    if same_account(entry.get("user"), account) and lines and SIGNATURE.match(lines[0]):
+        signature, *lines = lines
+    return signature, " ".join(lines)[:100]
 
 
-def foreign(role, entry):
+def foreign(role, entry, account):
     """Whether `entry` is a pull request of another role that `role` does not follow."""
-    return role.own_pulls_only and kind(entry) == "pull" and not signed(entry.get("body"))[0].startswith(role.signatures)
+    return (role.own_pulls_only and kind(entry) == "pull"
+            and not signed(entry, account)[0].startswith(role.signatures))
+
+
+def comment_notice(role, account, number, what, entry, inherited=None, pending=False):
+    external = not same_account(entry.get("user"), account)
+    if role.own_pulls_only and external:
+        return None
+    signature, text = signed(entry, account)
+    if signature == "unsigned" and inherited and not external:
+        signature = inherited
+    if signature.startswith(role.signatures):
+        return None
+    action = "pending-comment" if pending else "comment"
+    author = None
+    if external:
+        author = (entry.get("user") or {}).get("login") or "未知"
+        action = "external-comment"
+    elif not role.own_pulls_only and what == "review" and signature == "角色：审核":
+        lines = (entry.get("body") or "").splitlines()
+        if len(lines) > 1 and lines[0].strip() == "角色：审核":
+            action = {"结论：通过": "review-passed", "结论：需修改": "review-changes"}.get(lines[1].strip(), action)
+    return Notice(f"#{number} {what} [{signature}] {text} {entry['html_url']}", action, author)
 
 
 class Watcher:
@@ -111,11 +241,13 @@ class Watcher:
         self.api = api
         self.state_path = Path(state_path)
         self.clock = clock
+        self.actions = read_actions(role)
 
     def poll(self):
         """Return the events since the saved position and save the new position. A poll that raises
         leaves the saved position as it was, so the next poll reports the same events."""
         started = self.clock()
+        self.account = github_account(self.api)
         if not self.state_path.exists():
             items = {str(entry["number"]): {"labels": status_labels(entry)}
                      for entry in self.api(f"repos/{self.repo}/issues?state=open&per_page=100")}
@@ -124,7 +256,7 @@ class Watcher:
         state = json.loads(self.state_path.read_text(encoding="utf-8"))
         since = max(earlier(state["since"], OVERLAP), state.get("floor", ""))
         seen = set(state["seen"])
-        lines = []
+        notices = []
         reviews = {}
 
         def reviews_of(number):
@@ -143,11 +275,11 @@ class Watcher:
                 return False
             if number not in entries:
                 entries[number] = self.api(f"repos/{self.repo}/issues/{number}")[0]
-            return foreign(self.role, entries[number])
+            return foreign(self.role, entries[number], self.account)
 
         for entry in updated:
             if not ignored(str(entry["number"])):
-                lines += self.item_events(entry, state["items"], since, seen, state["seen"])
+                notices += self.item_events(entry, state["items"], since, seen, state["seen"])
         for path, what in ((f"repos/{self.repo}/issues/comments?since={since}&per_page=100", "comment"),
                            (f"repos/{self.repo}/pulls/comments?since={since}&per_page=100", "review comment")):
             for comment in self.api(path):
@@ -160,19 +292,22 @@ class Watcher:
                 if comment.get("pull_request_review_id") and f"{what}:{comment['id']}" not in seen:
                     for review in reviews_of(number):
                         if review["id"] == comment["pull_request_review_id"]:
-                            review_signature = signed(review["body"])[0]
-                lines += self.comment_event(f"{what}:{comment['id']}", number, what, comment["body"],
-                                            comment["html_url"], seen, state["seen"], review_signature)
+                            review_signature = signed(review, self.account)[0]
+                notices += self.comment_event(f"{what}:{comment['id']}", number, what, comment,
+                                              seen, state["seen"], review_signature)
         for entry in updated:
             if kind(entry) == "pull" and entry["state"] == "open" and not ignored(str(entry["number"])):
                 for review in reviews_of(str(entry["number"])):
-                    if review["body"] and (review.get("submitted_at") or "") >= since:
-                        lines += self.comment_event(f"review:{review['id']}", str(entry["number"]), "review",
-                                                    review["body"], review["html_url"], seen, state["seen"])
+                    if (review.get("body") or "").strip() and (review.get("submitted_at") or "") >= since:
+                        notices += self.comment_event(f"review:{review['id']}", str(entry["number"]), "review",
+                                                      review, seen, state["seen"])
+        for notice in notices:
+            if notice.action not in self.actions:
+                raise ValueError(f"missing event action {notice.action!r} for {self.role.name}")
         state["since"] = started
         state["seen"] = state["seen"][-SEEN:]
         self.save(state)
-        return lines
+        return notices
 
     def item_events(self, entry, items, since, seen, order):
         number = str(entry["number"])
@@ -180,17 +315,18 @@ class Watcher:
         title = f"{entry['title']} {entry['html_url']}"
         labels = status_labels(entry)
         known = items.get(number)
-        lines = []
+        notices = []
         # The implementer follows only its own pull requests, so only the lead hears one open.
         if known is None and item_kind == "pull" and entry["state"] == "open" and entry["created_at"] >= since \
-                and not signed(entry.get("body"))[0].startswith(self.role.signatures):
-            lines.append(f"#{number} pull request opened: {title}")
+                and not signed(entry, self.account)[0].startswith(self.role.signatures):
+            notices.append(Notice(f"#{number} pull request opened: {title}", "pull-opened"))
         # An item that the position does not know was opened or labeled since, or closed before the
         # baseline; only an open one can have gained a label the role still has to act on.
         old = known["labels"] if known else ([] if entry["state"] == "open" else labels)
         for label in labels:
             if label not in old and label in self.role.labels:
-                lines.append(f"#{number} {noun(item_kind)} labeled {label}: {title}")
+                action = label.removeprefix("status:") if LABEL_KINDS.get(label, item_kind) == item_kind else "label-mismatch"
+                notices.append(Notice(f"#{number} {noun(item_kind)} labeled {label}: {title}", action))
         if entry["state"] == "closed":
             # The next poll overlaps this one and returns the item again, no longer known; the
             # closing time tells a close already reported from a new one after reopening.
@@ -199,25 +335,22 @@ class Watcher:
                 seen.add(key)
                 order.append(key)
                 merged = item_kind == "pull" and entry["pull_request"].get("merged_at")
-                lines.append(f"#{number} {noun(item_kind)} {'merged' if merged else 'closed'}: {title}")
+                action = "pull-ended" if item_kind == "pull" else "issue-closed"
+                notices.append(Notice(f"#{number} {noun(item_kind)} {'merged' if merged else 'closed'}: {title}", action))
             items.pop(number, None)
         else:
             items[number] = {"labels": labels}
-        return lines
+        return notices
 
-    def comment_event(self, key, number, what, body, url, seen, order, review_signature=None):
+    def comment_event(self, key, number, what, entry, seen, order, review_signature=None):
         """Return the event for a comment unless it was reported already or the role signed it. A
         comment's own signature line wins over the signature of the review that it belongs to."""
         if key in seen:
             return []
         seen.add(key)
         order.append(key)
-        signature, text = signed(body)
-        if signature == "unsigned" and review_signature:
-            signature = review_signature
-        if signature.startswith(self.role.signatures):
-            return []
-        return [f"#{number} {what} [{signature}] {text} {url}"]
+        notice = comment_notice(self.role, self.account, number, what, entry, review_signature)
+        return [notice] if notice else []
 
     def save(self, state):
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
@@ -233,7 +366,7 @@ def wait(watcher, interval, timeout=None, sleep=time.sleep, out=sys.stdout, err=
     failures = 0
     while True:
         try:
-            lines = watcher.poll()
+            notices = watcher.poll()
             failures = 0
         except Exception as error:  # Network and API errors are retried at the next poll.
             failures += 1
@@ -241,12 +374,12 @@ def wait(watcher, interval, timeout=None, sleep=time.sleep, out=sys.stdout, err=
             if failures >= FAILURES:
                 print(f"{FAILURES} polls in a row failed; stopping", file=err, flush=True)
                 return FAILED
-            lines = []
-        if lines:
-            for line in lines:
-                print(line, file=out, flush=True)
+            notices = []
+        if notices:
+            write_notices(out, notices, watcher.actions, "wait-next")
             return 0
         if timeout is not None and waited >= timeout:
+            write_notices(out, [], watcher.actions, "wait-next")
             return TIMED_OUT
         sleep(interval)
         waited += interval
@@ -260,25 +393,73 @@ def watch(watcher, interval, sleep=time.sleep, out=sys.stdout, err=sys.stderr, p
     while polls is None or count < polls:
         count += 1
         try:
-            for line in watcher.poll():
-                print(line, file=out, flush=True)
+            notices = watcher.poll()
             failures = 0
         except Exception as error:  # Network and API errors are retried at the next poll.
             failures += 1
             print(f"poll failed: {error}", file=err, flush=True)
             if failures == FAILURES:
                 print(f"watch: {FAILURES} polls in a row failed: {error}", file=out, flush=True)
+        else:
+            if notices:
+                write_notices(out, notices, watcher.actions, "watch-next")
         if polls is None or count < polls:
             sleep(interval)
 
 
+def pending_comments(role, account, repo, api, entry):
+    """List recent comments using the item's current history, independently of the event position."""
+    number = entry["number"]
+    pull = kind(entry) == "pull"
+    labels = status_labels(entry)
+    if not pull and not {"status:in-progress", "status:blocked"}.intersection(labels):
+        return []
+    comments = [("comment", comment) for comment in api(f"repos/{repo}/issues/{number}/comments?per_page=100")]
+    reviews_by_id = {}
+    if pull:
+        reviews = api(f"repos/{repo}/pulls/{number}/reviews?per_page=100")
+        reviews_by_id = {review["id"]: review for review in reviews}
+        comments.extend(("review", review) for review in reviews
+                        if (review.get("body") or "").strip() and review.get("submitted_at"))
+        comments.extend(("review comment", item) for item in api(f"repos/{repo}/pulls/{number}/comments?per_page=100"))
+
+    def moment(comment):
+        parent_review = reviews_by_id.get(comment.get("pull_request_review_id"), {})
+        return max(comment.get("created_at") or "", comment.get("submitted_at") or "",
+                   parent_review.get("submitted_at") or "")
+
+    last_reply = max((moment(comment) for _, comment in comments
+                      if signed(comment, account)[0].startswith(role.signatures)),
+                     default="")
+    if not pull and "status:in-progress" not in labels and not last_reply:
+        return []
+    notices = []
+    for what, comment in sorted(comments, key=lambda row: moment(row[1])):
+        if moment(comment) > last_reply:
+            parent_review = reviews_by_id.get(comment.get("pull_request_review_id"), {})
+            inherited = signed(parent_review, account)[0]
+            notice = comment_notice(role, account, number, what, comment, inherited, pending=True)
+            if notice:
+                notices.append(notice)
+    return notices
+
+
 def pending(role, repo, api, out=sys.stdout):
-    """Print the open issues and pull requests whose status label waits on the role."""
-    entries = api(f"repos/{repo}/issues?state=open&per_page=100")
+    """Print current tasks and new comments without reading or writing the event position."""
+    actions = read_actions(role)
+    account = github_account(api)
+    entries = [entry for entry in api(f"repos/{repo}/issues?state=open&per_page=100")
+               if not foreign(role, entry, account)]
+    notices = []
     for label, wanted in role.pending:
         for entry in entries:
-            if label in status_labels(entry) and wanted in (None, kind(entry)) and not foreign(role, entry):
-                print(f"#{entry['number']} {noun(kind(entry))} {label}: {entry['title']} {entry['html_url']}", file=out)
+            if label in status_labels(entry) and wanted in (None, kind(entry)):
+                line = f"#{entry['number']} {noun(kind(entry))} {label}: {entry['title']} {entry['html_url']}"
+                notices.append(Notice(line, label.removeprefix("status:")))
+    if role.own_pulls_only:
+        for entry in entries:
+            notices.extend(pending_comments(role, account, repo, api, entry))
+    write_notices(out, notices, actions, "wait-next")
 
 
 def default_repo():
@@ -306,13 +487,17 @@ def main(argv=None):
     args = parser.parse_args(argv)
     role = ROLES[args.role]
     repo = args.repo or default_repo()
-    if args.command == "pending":
-        pending(role, repo, gh_api)
-        return 0
-    watcher = Watcher(role, repo, gh_api, args.state or default_state(args.role))
-    if args.command == "wait":
-        return wait(watcher, args.interval, args.timeout)
-    watch(watcher, args.interval)
+    try:
+        if args.command == "pending":
+            pending(role, repo, gh_api)
+            return 0
+        watcher = Watcher(role, repo, gh_api, args.state or default_state(args.role))
+        if args.command == "wait":
+            return wait(watcher, args.interval, args.timeout)
+        watch(watcher, args.interval)
+    except (OSError, RuntimeError, ValueError) as error:
+        print(f"collaboration events: {error}", file=sys.stderr)
+        return FAILED
     return 0
 
 
