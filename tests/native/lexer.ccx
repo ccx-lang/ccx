@@ -1,6 +1,7 @@
 module tests.lexer;
 
 import ccx.abi as abi;
+import ccx.location as source;
 import ccx.types as types;
 import test.lexer_unit as checks;
 #config[target.os == "linux"]
@@ -276,4 +277,16 @@ void rejects_truncated_utf8(void)
 {
     char text[] = "\xE2\x82";
     scan_module_character(text);
+}
+
+/* A six-byte escape must start a new chunk when only five bytes remain. */
+#test[exit=1, stderr="source.ccx:1:1: diagnostic detail: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u202E\\x1B\\xE2\n"]
+void escapes_diagnostics_across_runtime_chunks(void)
+{
+    const char suffix[] = "\xE2\x80\xAE\x1B\xE2";
+    char detail[251 + sizeof suffix];
+    for (unsigned i = 0; i < 251; ++i)
+        detail[i] = 'a';
+    abi::memcpy(detail + 251, suffix, sizeof suffix);
+    abi::fail((source::Location){"source.ccx", 1, 1}, "diagnostic detail", detail);
 }
