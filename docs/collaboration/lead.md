@@ -73,7 +73,7 @@ PR 带上 `status:review` 后，派一个新的子 Agent 担任审核者。与 `
 <!-- /steps -->
 
 <!-- steps: review-changes -->
-审核结论为需修改时，读审核总结和必改线程，把标签改为 `status:changes`，由提交 PR 的角色修正。PR 已经放行时，先用 `gh pr ready N --undo` 转回草稿。正文首行是 `Role: lead` 的 PR 由主管自己修正，再把标签改回 `status:review`。标签改回后会收到 `status:review` 事件，按它附带的步骤派复审。
+审核结论为需修改时，读审核总结和必改线程。总结中的建议由主管逐条决定：修复不复杂的在本 PR 修，复杂的另开 Issue，不改的写明理由。先在 PR 评论中写明，再把标签改为 `status:changes`，由提交 PR 的角色修正。PR 已经放行时，先用 `gh pr ready N --undo` 转回草稿。正文首行是 `Role: lead` 的 PR 由主管自己修正，再把标签改回 `status:review`。标签改回后会收到 `status:review` 事件，按它附带的步骤派复审。
 
 实现者与审核者谈不拢时，主管在线程或 PR 评论中写明裁决和理由，裁决为不需修改时再解决该线程，裁决为需要修改时线程留给实现者修正。必改项全部裁决为不需修改时，不改标签，直接派新的审核者复审。主管自己提交的 PR 上的分歧不由主管裁决，标为 `status:blocked` 交维护者。
 <!-- /steps -->
@@ -83,11 +83,11 @@ PR 带上 `status:review` 后，派一个新的子 Agent 担任审核者。与 `
 <!-- steps: release -->
 审核结论为通过后按下面的步骤做，`N` 是 PR 编号。PR 已带 `status:approved` 时，从第 2 步找到已触发的运行，接着跟进。
 
-1. 读审核总结，核对 AGENTS.md 列出的合并条件中 CI 以外的各项。PR 落后于 `main` 时，先按 `docs/collaboration/README.md` 的「与 main 同步」处理。草稿上同步不运行完整 CI。
+1. 读审核总结，核对 AGENTS.md 列出的合并条件中 CI 以外的各项。总结中的建议由主管逐条决定，在 PR 评论中写明：修复不复杂的在本 PR 修，把标签改为 `status:changes`，修正并复审后再放行；复杂的另开 Issue；不改的写明理由。已经为建议退回过一次的 PR，复审中新提的建议不再退回，记入 Issue 或写明理由。PR 落后于 `main` 时，先按 `docs/collaboration/README.md` 的「与 main 同步」处理。草稿上同步不运行完整 CI。
 2. 标签改为 `status:approved`，用 `gh pr ready N` 把 PR 标为可评审，由此运行完整 CI，再等它成功：
    - 在审核通过到 CI 结束之间，标签不再停在 `status:review`，免得被当成还在审核。
    - PR 已是可评审状态时，先用 `gh pr ready N --undo` 转为草稿再标，否则不会触发运行。
-   - PR 由维护者合并时，同时在评论中写明合并方式，用 squash 的附上整理好的说明，去掉已经过时的内容。维护者可能在 CI 通过后随即合并，不能等运行结束再写。
+   - PR 由维护者合并时，同时在评论中写明合并方式，用 squash 的附上整理好的说明，去掉已经过时的内容。维护者可能在 CI 通过后随即合并，不能等运行结束再写。主管自己的分支有多个提交时，标为可评审之前先合成一个提交并写好说明，用 `git diff` 确认内容与审核过的头提交相同，这样 GitHub 给出的默认说明就是对的。
    - 草稿期间没有上报自举的必需检查，完整 CI 上报它们之前 GitHub 不允许合并。`gh pr checks` 只看已经出现的检查，会提前报告通过，所以要等这次运行本身。
    - 标为可评审前后各运行一次 `gh run list --workflow ci.yml --commit HEAD_SHA --event pull_request`，新出现的就是这次运行，还没出现就稍后再查，再用 `gh run watch RUN_ID --exit-status` 等它结束。`HEAD_SHA` 须为完整的提交哈希，可用 `gh pr view N --json headRefOid -q .headRefOid` 取得。
    - PR 改动 Mach-O、Darwin 运行时、`bootstrap-macos.ccx` 或 macOS 任务时，同时用 `gh workflow run ci.yml --ref BRANCH` 手动运行完整 CI，用 `gh run list --workflow ci.yml --commit HEAD_SHA --event workflow_dispatch` 找到这次运行，同样等它成功。它不显示在 PR 的检查中，失败时也不会挡住合并，所以在 PR 评论中写明它的链接和结果。

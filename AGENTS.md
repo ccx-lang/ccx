@@ -249,7 +249,7 @@ meta 事实只用于证明运行时检查冗余和改进诊断。消费者要明
 
 PR 标题遵循[提交标题格式](#提交格式与规范)，只写一个主范围。Squash 合并时采用 PR 标题并保留 GitHub 追加的 `(#N)`。PR 正文使用英文，说明改动内容、原因和实际验证结果。`changes/` 下的变更片段仍按[发布规则](docs/release.md#变更记录)用中文书写。
 
-`type:<type>` 标签与提交规范中的类型同名，用于筛选 Issue 和 PR。给 PR 添加类型标签时，按标题选择一个主类型。给 Issue 添加类型标签时，按事项性质选择，例如用 `type:fix` 标记错误报告，用 `type:feat` 标记功能请求。`scope:<scope>` 标签用于按模块筛选和分流评审，涉及多个需要评审的模块时可以添加多个范围标签。例如，`refactor(cli)` 的 PR 可标记 `type:refactor` 和 `scope:cli`，同时调整公共运行时接口时可加 `scope:runtime`。[仓库标签](https://github.com/chinayangxiaowei/ccx/labels)
+`type:<type>` 标签与提交规范中的类型同名，用于筛选 Issue 和 PR。给 PR 添加类型标签时，按标题选择一个主类型。给 Issue 添加类型标签时，按事项性质选择，例如用 `type:fix` 标记错误报告，用 `type:feat` 标记功能请求。`scope:<scope>` 标签用于按模块筛选和分流评审，涉及多个需要评审的模块时可以添加多个范围标签。例如，`refactor(cli)` 的 PR 可标记 `type:refactor` 和 `scope:cli`，同时调整公共运行时接口时可加 `scope:runtime`。[仓库标签](https://github.com/ccx-lang/ccx/labels)
 
 | CI 任务 | 内容 |
 | --- | --- |
@@ -264,7 +264,7 @@ PR 标题遵循[提交标题格式](#提交格式与规范)，只写一个主范
 2. 每个提交照常先通过本地门禁，不必每个提交都推送。PR 在审核期间保持草稿，审核来回修改时只运行 Change record，不浪费完整 CI。CI 只验证推送时分支的最新提交，同一分支的新推送会取消尚未结束的运行。每次推送后确认最新提交的检查已经启动，与 `main` 冲突的 PR 不会触发 CI。
 3. CI 失败时，用 `gh run view RUN_ID --log-failed` 查看失败步骤，用 `gh run download RUN_ID` 取回自举日志和测试报告。本机能直接复现的问题，先复现再修正。需要其他平台或长时间运行才能复现时，根据日志和源码确定原因，修正后通过本地门禁即推送，由 CI 验证。开始评审前，修正属于此前某个提交时，用 `git commit --fixup=COMMIT` 记录，需要同时改写提交说明时用 `--fixup=amend:COMMIT`。
 4. 请求审核前整理提交。用 `GIT_SEQUENCE_EDITOR=: git rebase -i --autosquash --exec 'make quality' main` 合并修正，并为每个改写后的提交重跑门禁。改写会改变被测 tree，改动代码的提交需要重新运行 `make performance` 并补入新记录。再用 `git push --force-with-lease` 推送。完整 CI 只验证最新提交，不为此前的提交逐个补跑。
-5. 开始评审后，修正以新提交推送，不再改写已评审的提交。只为与 `main` 同步而变基除外，做法见[合作说明](docs/collaboration/README.md#与-main-同步)。审核通过后，落后于 `main` 的分支先同步，再标为可评审，由此触发的完整 CI 就是合并前的验证。合并须等它通过，并按[合作模式](#合作模式)审核、放行和合并。
+5. 开始评审后，修正以新提交推送，不再改写已评审的提交。只为与 `main` 同步而变基除外，做法见[合作说明](docs/collaboration/README.md#与-main-同步)。主管自己的文档分支在审核通过后也可以合成一个提交，内容不变。审核通过后，落后于 `main` 的分支先同步，再标为可评审，由此触发的完整 CI 就是合并前的验证。合并须等它通过，并按[合作模式](#合作模式)审核、放行和合并。
 
 CI 的自举使用宿主版交叉生成的种子，验证当前源码能够自我重建。固定种子的迁移、过渡种子和独立重建记录仍按上一节在对应环境执行并记录。
 

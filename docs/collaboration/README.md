@@ -21,7 +21,7 @@
 | `status:in-progress` | Issue | 已被领取，正在实现 | 实现者 |
 | `status:blocked` | Issue、PR | 受阻，评论写明原因和需要谁处理 | 主管或实现者 |
 | `status:review` | PR | 等待审核或复审 | 实现者 |
-| `status:changes` | PR | 审核要求修改、完整 CI 失败，或需要与 `main` 同步 | 主管 |
+| `status:changes` | PR | 审核要求修改、主管决定在本 PR 修审核建议、完整 CI 失败，或需要与 `main` 同步 | 主管 |
 | `status:approved` | PR | 审核通过，主管已放行，等待完整 CI 与合并 | 主管 |
 
 - 分歧在对应的评论线程中讨论，写明理由和证据。实现者与审核者谈不拢时由主管裁决，主管自己提交的 PR 上的分歧直接交维护者裁决。主管的裁决写在线程或 PR 评论中，对后续复审有效。维护者的裁决是最终裁决，同样对后续复审有效。审核者或实现者对裁决仍有异议时写进总结或 PR 评论，不再列为必须修改，由主管交维护者裁决。等待维护者裁决期间，PR 标为 `status:blocked`，不放行。
@@ -40,7 +40,7 @@
 3. 实现者按 AGENTS.md 的「推送与 PR」开草稿 PR，正文写 `Closes #N`。Issue 带子任务列表时改写 `Refs #N`，并注明完成的是哪一项，提交说明中同样不写 `Closes #N`。Change record 通过后加 `status:review`，PR 保持草稿。
 4. 主管派审核者审核。审核者在 PR 上留下行内意见和总结。
 5. 结论为需修改时，主管把标签改为 `status:changes`。实现者修正后改回 `status:review`，主管再派审核者复审。主管自己的 PR 由主管完成实现者的步骤，包括修正、处理 CI 失败和与 `main` 同步。
-6. 结论为通过时，主管先核对合并条件中 CI 以外的各项，再把标签改为 `status:approved`，把 PR 标为可评审，由此运行一次完整 CI。CI 失败时主管把 PR 转回草稿，标签改为 `status:changes`。CI 通过后主管再确认一次合并条件。属于主管合并范围的 PR 由主管合并，其余告知维护者合并。合并后 GitHub 按 `Closes #N` 关闭 Issue。带子任务列表的 Issue 由主管勾选完成的一项并注明 PR 编号，全部完成后由主管关闭。
+6. 结论为通过时，主管先决定总结中的建议在本 PR 修、另开 Issue 还是不改。要在本 PR 修时按第 5 步处理，否则核对合并条件中 CI 以外的各项，再把标签改为 `status:approved`，把 PR 标为可评审，由此运行一次完整 CI。CI 失败时主管把 PR 转回草稿，标签改为 `status:changes`。CI 通过后主管再确认一次合并条件。属于主管合并范围的 PR 由主管合并，其余告知维护者合并。合并后 GitHub 按 `Closes #N` 关闭 Issue。带子任务列表的 Issue 由主管勾选完成的一项并注明 PR 编号，全部完成后由主管关闭。
 7. 实现中发现 Issue 的范围或验收标准不对时，实现者在 Issue 中说明，由主管修改 Issue。实现者不自行扩大或缩小范围。
 
 ## 事件工具
@@ -82,6 +82,6 @@ python3 tools/collaboration_events.py ROLE watch --codex   # 把需要处理的�
 `main` 要求分支与它同步才能合并。Change record 检查和推送钩子拒绝含合并提交的功能分支。GitHub 的 Update branch 要么产生合并提交，要么在服务器上变基而绕过本地门禁和性能记录，所以不使用。PR 落后于 `main` 而不能合并，或与 `main` 冲突时：
 
 1. 主管在 PR 中说明需要同步，PR 已是可评审状态时先转回草稿，标签改为 `status:changes`。
-2. 实现者把分支变基到最新的 `main`。这是「不改写已审核的提交」的唯一例外。改动代码的提交按 AGENTS.md 重跑门禁并补入新的性能记录，再用 `git push --force-with-lease` 推送。
+2. 实现者把分支变基到最新的 `main`。对实现者来说，这是「不改写已审核的提交」的唯一例外。改动代码的提交按 AGENTS.md 重跑门禁并补入新的性能记录，再用 `git push --force-with-lease` 推送。
 3. 实现者在 PR 中贴出变基前后的头提交和 `git range-diff` 的摘要，说明冲突怎样解决，正文中的性能结论随新记录更新，再把标签改回 `status:review`。变基后性能结论不再符合分支类型而无法推送时，标签改为 `status:blocked` 并说明，由主管决定后续。
 4. `range-diff` 中除新增的性能记录外只有上下文变化时，不必复审，主管核对新记录的结论后，按[放行与合并](lead.md#放行与合并)重新放行。出现冲突解决或其他内容变化时，主管派审核者只复审这些差异。
