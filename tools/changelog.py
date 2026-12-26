@@ -11,7 +11,7 @@ import sys
 
 
 ROOT = Path(__file__).resolve().parent.parent
-GITHUB_REPOSITORY = "chinayangxiaowei/ccx"
+GITHUB_REPOSITORY = "ccx-lang/ccx"
 REPOSITORY = f"https://github.com/{GITHUB_REPOSITORY}"
 PARTS = ("语言", "IR 与优化", "代码生成", "对象与链接", "运行时", "构建驱动", "测试框架", "自举", "开发流程", "文档")
 TYPES = ("新增", "改进", "修复", "移除", "不兼容")

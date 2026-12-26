@@ -180,7 +180,7 @@ class ChangelogTest(unittest.TestCase):
         with patch.dict(os.environ, {"PATH": f"{stubs}{os.pathsep}{os.environ['PATH']}", "NUMBERS": "14"}):
             self.assertEqual(changelog.merged_pull_request(self.root, "0123abc"), 14)
             arguments = (self.home / "arguments").read_text().splitlines()
-            self.assertEqual(arguments[:2], ["api", "repos/chinayangxiaowei/ccx/commits/0123abc/pulls"])
+            self.assertEqual(arguments[:2], ["api", "repos/ccx-lang/ccx/commits/0123abc/pulls"])
             self.assertIn('select(.merge_commit_sha == "0123abc")', arguments[3])
             for numbers in ("", "14 15", "x"):
                 with self.subTest(numbers=numbers), patch.dict(os.environ, {"NUMBERS": numbers}):

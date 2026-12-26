@@ -77,7 +77,7 @@ CCX 按版本发布各平台的编译器包。使用者下载解压，或运行�
 6. 公开后在 Linux 和 macOS 上安装验证，运行 `ccx --version` 并编译一个示例：
 
    ```sh
-   curl -fsSL https://raw.githubusercontent.com/chinayangxiaowei/ccx/main/install.sh | sh -s -- --version vX.Y.Z
+   curl -fsSL https://raw.githubusercontent.com/ccx-lang/ccx/main/install.sh | sh -s -- --version vX.Y.Z
    ```
 
 7. 正式版本发布后，下一个改动代码的 PR 顺带把版本常量改为下一个 MINOR 加 `-dev`。
@@ -182,7 +182,7 @@ ccx-0.2.0-aarch64-linux-lp64/
 
 ### 测试框架
 
-- 修复：测试时限从测试程序写下启动记录时算起，新增 `--start-timeout-ms` 限制启动。（[#9](https://github.com/chinayangxiaowei/ccx/pull/9)，2026-12-07）
+- 修复：测试时限从测试程序写下启动记录时算起，新增 `--start-timeout-ms` 限制启动。（[#9](https://github.com/ccx-lang/ccx/pull/9)，2026-12-07）
 ```
 
 `tools/changelog.py` 提供以下命令：
@@ -203,8 +203,8 @@ CI 的 Change record 任务在 PR 中运行 `check --base` 对比目标分支，
 README 提供：
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/chinayangxiaowei/ccx/main/install.sh | sh
-curl -fsSL https://raw.githubusercontent.com/chinayangxiaowei/ccx/main/install.sh | sh -s -- --version v0.2.0 --prefix /usr/local
+curl -fsSL https://raw.githubusercontent.com/ccx-lang/ccx/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/ccx-lang/ccx/main/install.sh | sh -s -- --version v0.2.0 --prefix /usr/local
 ```
 
 `install.sh` 用 POSIX sh 编写：

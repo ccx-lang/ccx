@@ -14,11 +14,11 @@ CCX 是一个可自举的编译器，编译 CCX 模块和文本 IR。CCX 语言�
 
 ## 安装
 
-发布后，可在 Linux x86-64、AArch64、RV64 或 macOS ARM64、x86-64 上安装。安装包包含上表全部目标的描述文件，可直接交叉编译。[GitHub Releases](https://github.com/chinayangxiaowei/ccx/releases)
+发布后，可在 Linux x86-64、AArch64、RV64 或 macOS ARM64、x86-64 上安装。安装包包含上表全部目标的描述文件，可直接交叉编译。[GitHub Releases](https://github.com/ccx-lang/ccx/releases)
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/chinayangxiaowei/ccx/main/install.sh | sh
-curl -fsSL https://raw.githubusercontent.com/chinayangxiaowei/ccx/main/install.sh | sh -s -- --version v0.1.0 --prefix /usr/local
+curl -fsSL https://raw.githubusercontent.com/ccx-lang/ccx/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/ccx-lang/ccx/main/install.sh | sh -s -- --version v0.1.0 --prefix /usr/local
 ```
 
 默认安装最新正式版到 `$HOME/.local`。可用 `--version vX.Y.Z-rc.N` 选择预发布版，也可设置 `CCX_VERSION` 和 `CCX_PREFIX`。将安装前缀的 `bin/` 加入 `PATH` 后运行 `ccx --version`。安装脚本在 Linux 用 `flock` 加锁，在 macOS 用系统自带的 `perl` 加同样的 `flock(2)` 锁。安装中断后可直接重试。
