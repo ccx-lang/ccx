@@ -419,6 +419,15 @@ static int unit_call_arguments(const char *caller, const char *callee)
     return -1;
 }
 
+#test
+#mutate[test_runtime_module, branch]
+void configures_dumpability_in_the_linux_test_entry(void)
+{
+    unit_test_runtime("riscv64-linux-lp64", 0);
+    /* Channel output goes through helpers. A raw syscall in main sets the core policy. */
+    assert(unit_call_arguments("main", "__ccx_syscall6") == 7);
+}
+
 static void unit_coverage_runtime(const char *id, int test_profiles, int entry_args)
 {
     HostText map = {0};

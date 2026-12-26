@@ -1,0 +1,24 @@
+module tests.core_dumps;
+
+import target.linux as linux;
+
+extern "C" long __ccx_syscall6(long a, long b, long c, long d, long e, long f, long number);
+
+enum { get_dumpable = 3 };
+
+static long dumpable(void)
+{
+    return __ccx_syscall6(get_dumpable, 0, 0, 0, 0, 0, linux::SYS_PRCTL);
+}
+
+#test
+void disabled(void)
+{
+    assert(dumpable() == 0);
+}
+
+#test
+void enabled(void)
+{
+    assert(dumpable() == 1);
+}
