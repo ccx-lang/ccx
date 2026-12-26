@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the installer with local download URLs and injected installation failures."""
+"""Exercise installer downloads, installation, and recovery without network access."""
 
 import fcntl
 import os
@@ -80,9 +80,12 @@ exit {status}
         return downloads
 
     def install(self, downloads, *options, error=None, status=0):
-        env = {**os.environ, "CCX_DOWNLOAD_URL": downloads.as_uri(),
-               "CCX_PREFIX": str(self.prefix), "CCX_VERSION": "latest", "TMPDIR": str(self.temporary),
+        env = {**os.environ, "CCX_PREFIX": str(self.prefix), "CCX_VERSION": "latest", "TMPDIR": str(self.temporary),
                "PATH": str(self.stubs) + os.pathsep + os.environ["PATH"]}
+        if downloads is None:
+            env.pop("CCX_DOWNLOAD_URL", None)
+        else:
+            env["CCX_DOWNLOAD_URL"] = downloads.as_uri()
         result = subprocess.run(["sh", package.ROOT / "install.sh", *options], env=env, cwd=self.root,
                                 capture_output=True, text=True)
         if error:
@@ -106,6 +109,22 @@ exit {status}
         subprocess.run([self.current, f"--target={self.target}", "--emit=exe", name, "-o", "program"],
                        check=True, cwd=work)
         subprocess.run([work / "program"], check=True, cwd=work)
+
+    def test_default_download_urls(self):
+        version = "0.2.0"
+        downloads = shlex.quote(str(self.package(version)))
+        urls = self.root / "urls"
+        self.stub("curl", f'''printf '%s\\n' "$2" >> {shlex.quote(str(urls))}
+cp {downloads}/"${{2##*/}}" "$4"''')
+        releases = "https://github.com/ccx-lang/ccx/releases"
+        for options, base in (((), f"{releases}/latest/download"),
+                              (("--version", f"v{version}"), f"{releases}/download/v{version}")):
+            with self.subTest(options=options):
+                urls.write_text("")
+                self.install(None, *options)
+                self.assertEqual(urls.read_text().splitlines(),
+                                 [f"{base}/SHA256SUMS", f"{base}/{package.archive_name(self.target)}"])
+                self.active(version)
 
     def test_install_reinstall_and_keep_previous(self):
         for version in ("0.1.0", "0.2.0", "0.3.0", "0.3.0"):

@@ -103,7 +103,7 @@ download_dir=$(mktemp -d "${TMPDIR:-/tmp}/ccx-install.XXXXXXXX")
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
-base=https://github.com/chinayangxiaowei/ccx/releases
+base=https://github.com/ccx-lang/ccx/releases
 if [ "$requested" = latest ]; then
     base=$base/latest/download
 else
