@@ -205,7 +205,9 @@ expect_text "PASS tests.lexer::recognizes_static_assert_keyword"
 expect_text "PASS tests.lexer::recognizes_alignof_keyword"
 expect_text "PASS tests.lexer::recognizes_offsetof_keyword"
 expect_text "PASS tests.lexer::recognizes_unreachable_keyword"
-expect_text "Result: 10 passed, 0 failed, 0 errors"
+expect_text "PASS tests.lexer::rejects_truncated_utf8"
+expect_text "PASS tests.lexer::reports_a_stray_backslash"
+expect_text "Result: 32 passed, 0 failed, 0 errors"
 run_tests tests/native/lexer.build --mutate --min-mutation-score=100
 result=$(run_tests tests/native/bytes.build --mutate --min-mutation-score=75)
 case "$result" in
