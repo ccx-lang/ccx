@@ -10,13 +10,16 @@ typedef struct { long seconds; long nanoseconds; } HostTimespec;
 
 extern "C" HostStream *fopen(const char *path, const char *mode);
 extern "C" int fclose(HostStream *stream);
+extern "C" int fflush(HostStream *stream);
 extern "C" int fseek(HostStream *stream, long offset, int origin);
 extern "C" long ftell(HostStream *stream);
 extern "C" size_t fread(void *bytes, size_t width, size_t count, HostStream *stream);
+extern "C" int ferror(HostStream *stream);
 extern "C" size_t fwrite(const void *bytes, size_t width, size_t count, HostStream *stream);
 extern "C" long write(int fd, const void *bytes, size_t length);
 extern "C" int clock_gettime(int clock, HostTimespec *value);
 extern "C" int host_platform_error(void);
+extern "C" int *host_platform_error_location(void);
 extern "C" int host_platform_test_signal_mask(void *saved, int block);
 extern "C" int fork(void);
 extern "C" int getpid(void);
@@ -36,15 +39,13 @@ extern "C" void _exit(int status);
 extern "C" char *mkdtemp(char *path);
 extern "C" types::uint64_t host_monotonic_ns(void);
 
-enum { SEEK_START = 0, SEEK_END = 2, MISSING_FILE = 2, MISSING_DIRECTORY = 20, INTERRUPTED = 4 };
+enum { SEEK_START = 0, SEEK_END = 2, INTERRUPTED = 4 };
 
-extern "C" void *host_platform_open(const char *path, const char *mode, int *missing)
+extern "C" void *host_platform_open(const char *path, const char *mode, int *error)
 {
     HostStream *file = fopen(path, mode);
-    if (missing) {
-        int error = file ? 0 : host_platform_error();
-        *missing = error == MISSING_FILE || error == MISSING_DIRECTORY;
-    }
+    if (!file)
+        *error = host_platform_error();
     return file;
 }
 
@@ -56,20 +57,49 @@ extern "C" long host_platform_input_length(void *stream)
     return length;
 }
 
-extern "C" size_t host_platform_read(void *stream, void *bytes, size_t size)
+/* A short read at EOF has no system error. Return negative errno for a stream error. */
+extern "C" long host_platform_read(void *stream, void *bytes, size_t size)
 {
-    return fread(bytes, 1, size, stream);
+    size_t amount = fread(bytes, 1, size, stream);
+    if (amount != size) {
+        int error = host_platform_error();
+        if (error && ferror(stream))
+            return -(long)error;
+    }
+    return (long)amount;
+}
+
+static int stream_failure(int error)
+{
+    return error ? error : -1;
+}
+
+static int close_stream(void *stream, int *system_error)
+{
+    *system_error = 0;
+    return fclose(stream) ? stream_failure(*system_error) : 0;
 }
 
 extern "C" int host_platform_close(void *stream)
 {
-    return fclose(stream);
+    return close_stream(stream, host_platform_error_location());
 }
 
+/* Flush separately so a close error cannot hide a buffered write failure. */
 extern "C" int host_platform_write_and_close(void *stream, const void *bytes, size_t size)
 {
+    int *system_error = host_platform_error_location();
+    *system_error = 0;
     size_t written = fwrite(bytes, 1, size, stream);
-    return fclose(stream) || written != size;
+    int error = *system_error;
+    if (written != size || ferror(stream)) {
+        error = stream_failure(error);
+    } else {
+        *system_error = 0;
+        error = fflush(stream) ? stream_failure(*system_error) : 0;
+    }
+    int close_error = close_stream(stream, system_error);
+    return error ? error : close_error;
 }
 
 extern "C" unsigned long host_platform_clock_ns(int monotonic)

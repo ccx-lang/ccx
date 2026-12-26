@@ -583,6 +583,8 @@ cmp "$out/ccx-stage2" "$out/ccx-stage3"
 
 命令行与 `ccx build` 的每个输出先写入同一目录下的临时文件，设置最终权限后改名替换目标路径。可执行文件的权限为 0755，其他输出为 0666 去掉当前 umask，模块缓存记录为 0600。创建、写入、设权或改名失败时删除临时文件，原有输出保持不变。替换后的产物是新文件，macOS 按文件缓存代码签名，因此运行过的旧可执行文件不会让新产物在启动时被系统终止。目标路径是符号链接时替换链接本身，`/dev/` 下的设备路径（例如 `/dev/null`）直接写入。
 
+文件打开、读写、输出设权和缓存目录创建发生系统错误时，诊断包含失败操作和原因。宿主版及 Linux 静态版为共有的常见错误号使用相同的英文说明，其余错误号显示为 `system error N`。关闭和删除临时文件时保留原操作的错误号。缓存记录的读写失败仍可回退到正常构建，输出目录须预先存在。
+
 `runtime.args` 根据应用提供的表逐个读取 `argv`，无需分配内存。常规模式接受 `-vq` 短开关组合、`-farchive`、`-f archive`、`--file=archive` 和 `--file archive`。`-` 是普通操作数，`--` 结束选项解析。结果包含原始参数、选项编号和值。应用可用同一个编号定义长短别名，并决定哪些选项可重复、如何处理未知选项和缺失值。CCX 由 `ccx.cli` 选择子命令、检查选项并生成驱动参数。它使用字面匹配模式保留 `--target=ID`、`-O1` 和 `-o OUTPUT` 的现有形式。[通用接口](../../runtime/args_api.ccx) · [CCX 参数规则](../../src/cli.ccx)
 
 其他应用可在自己的构建清单中登记下面的模块，然后用 `import runtime.args as args;` 配置选项表。归档工具的原生用例提供了短选项组、长短别名及 `--` 的用法。每个解析器实例单独保存读取位置，可在同一进程中解析多组参数。[完整用例](../../tests/native/support/args.ccx)
@@ -637,7 +639,7 @@ python3 tools/bootstrap_macos.py build/ccx-macos-x86-seed build/bootstrap-macos-
   --target x86-64-macos-lp64
 ```
 
-自举验证工具在执行每代编译器前注册 Darwin 进程事件，记录执行、创建进程和退出，并检查原始字节一致性。`bootstrap.log` 开头记录平台、种子与各输入文件的 SHA-256、目标、构建参数、所在提交及工作区的本地改动。两代分别检查签名和动态依赖，并与 Linux 工具一样运行单文件模块、文本 IR 和模块清单示例及错误输入的诊断。两代字节一致，因此完整回归只用 Stage 3 运行一次，包括编码、Mach-O、ELF 互操作、COFF、PE、优化回归及原生单元测试。原生单元测试的目标和范围取自 `CCX_NATIVE_TARGET` 与 `CCX_NATIVE_SCOPE`，CI 的设置见 [CI 测试矩阵](../ci.md)。每步命令和耗时输出到标准输出，详细记录写入 `bootstrap.log`。已在 Apple Silicon 上的 macOS 15.7.2 验证 ARM64 原生运行及 x86-64 Rosetta 转译，两个目标的最低部署版本均为 11.0。[macOS 自举清单](../../bootstrap-macos.ccx) · [自举验证工具](../../tools/bootstrap_macos.py)
+自举验证工具在执行每代编译器前注册 Darwin 进程事件，记录执行、创建进程和退出，并检查原始字节一致性。`bootstrap.log` 开头记录平台、种子与各输入文件的 SHA-256、目标、构建参数、所在提交及工作区的本地改动。两代分别检查签名和动态依赖。与 Linux 工具一样，macOS 工具用两代运行单文件模块、文本 IR 和模块清单示例，并核对错误输入和文件读写失败的诊断。两代字节一致，因此完整回归只用 Stage 3 运行一次，包括编码、Mach-O、ELF 互操作、COFF、PE、优化回归及原生单元测试。原生单元测试的目标和范围取自 `CCX_NATIVE_TARGET` 与 `CCX_NATIVE_SCOPE`，CI 的设置见 [CI 测试矩阵](../ci.md)。每步命令和耗时输出到标准输出，详细记录写入 `bootstrap.log`。已在 Apple Silicon 上的 macOS 15.7.2 验证 ARM64 原生运行及 x86-64 Rosetta 转译，两个目标的最低部署版本均为 11.0。[macOS 自举清单](../../bootstrap-macos.ccx) · [自举验证工具](../../tools/bootstrap_macos.py)
 
 ## 编译与验收
 
