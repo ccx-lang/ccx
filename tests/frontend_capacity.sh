@@ -44,25 +44,25 @@ for count in 192 193 256; do
 done
 write_provider 257 0
 "$ccx" --target="$target" --emit=ir "$tmp/provider.ccx" -o "$tmp/accepted.ir"
-write_provider 321 0
-reject 'too many structure types: ccx.module.capacity.provider.R321' --target="$target" --emit=ir "$tmp/provider.ccx"
+write_provider 385 0
+reject 'too many structure types: ccx.module.capacity.provider.R385' --target="$target" --emit=ir "$tmp/provider.ccx"
 write_provider 0 257
 reject 'duplicate enum or too many enum types: ccx.module.capacity.provider.E257' --target="$target" --emit=ir "$tmp/provider.ccx"
 
-write_provider 320 256
+write_provider 384 256
 cat >> "$tmp/provider.ccx" <<'SOURCE'
-export int read_last(const struct R320 *value, enum E256 tag) {
+export int read_last(const struct R384 *value, enum E256 tag) {
     return value->value + tag - 256;
 }
 SOURCE
 cat > "$tmp/entry.ccx" <<'SOURCE'
 module capacity.entry;
 import capacity.provider as p;
-export int read_cached(const struct p::R320 *value, enum p::E256 tag) {
+export int read_cached(const struct p::R384 *value, enum p::E256 tag) {
     return p::read_last(value, tag);
 }
 int main(void) {
-    struct p::R320 value = {42};
+    struct p::R384 value = {42};
     struct p::R8 nested = {3, {10}, 7};
     enum p::E256 tag = p::V256;
     enum p::E1 first = p::V1;
@@ -82,7 +82,7 @@ MANIFEST
 grep -Fxq 'reused 2' "$tmp/warm.stats"
 cmp "$tmp/cold" "$tmp/warm"
 for report in "$tmp/cold.stats" "$tmp/warm.stats"; do
-    grep -Fxq 'capacity records 320 320' "$report"
+    grep -Fxq 'capacity records 384 384' "$report"
     grep -Fxq 'capacity enums 256 256' "$report"
     awk '$1 == "capacity" {
         if ($3 < 0 || $3 > $4 || ++seen[$2] != 1)
@@ -108,11 +108,48 @@ cmp "$tmp/clean" "$tmp/mixed"
 cp "$tmp/capacity.build" "$tmp/overflow.build"
 printf 'module capacity.a_prefix %s\nlink capacity.a_prefix\n' "$tmp/prefix.ccx" >> "$tmp/overflow.build"
 printf 'module capacity.a_prefix;\nexport struct R { int value; };\n' > "$tmp/prefix.ccx"
-reject "$tmp/provider.ccx:1:1: too many structure types: ccx.module.capacity.provider.R320" \
+reject 'too many structure types: ccx.module.capacity.provider.R384' \
+    build "$tmp/overflow.build" --cache-dir="$tmp/record-overflow-cache"
+reject "$tmp/provider.ccx:1:1: too many structure types: ccx.module.capacity.provider.R384" \
     build "$tmp/overflow.build" --cache-dir="$tmp/cache"
 printf 'module capacity.a_prefix;\nexport enum E { V };\n' > "$tmp/prefix.ccx"
 reject "$tmp/provider.ccx:1:1: too many enum types: ccx.module.capacity.provider.E256" \
     build "$tmp/overflow.build" --cache-dir="$tmp/cache"
+
+# Distinct extents fill the shared type table across modules. Export void so the cache restores
+# both scalar types that the cold build interns along with the 2046 array types.
+printf 'target targets/%s.target\n' "$target" > "$tmp/types.build"
+for batch in 0 1 2 3 4; do
+    unit=capacity.types_$batch
+    source="$tmp/types-$batch.ccx"
+    awk -v unit="$unit" -v batch="$batch" 'BEGIN {
+        print "module " unit ";"
+        for (i = batch * 500 + 1; i <= (batch + 1) * 500 && i <= 2046; ++i)
+            printf "export typedef int Array%d[%d];\n", i, i
+    }' > "$source"
+    printf 'module %s %s\n' "$unit" "$source" >> "$tmp/types.build"
+    if [ "$batch" -lt 4 ]; then
+        printf 'link %s\n' "$unit" >> "$tmp/types.build"
+    else
+        printf 'export typedef void Unit;\nint main(void) { return 42; }\n' >> "$source"
+        printf 'entry %s\n' "$unit" >> "$tmp/types.build"
+    fi
+done
+for pass in cold warm; do
+    "$ccx" build "$tmp/types.build" --cache-dir="$tmp/type-cache" \
+        --stats="$tmp/types-$pass.stats" -o "$tmp/types-$pass"
+    grep -Fxq 'capacity types 2048 2048' "$tmp/types-$pass.stats"
+done
+grep -Fxq 'analyzed 5' "$tmp/types-cold.stats"
+grep -Fxq 'analyzed 0' "$tmp/types-warm.stats"
+cmp "$tmp/types-cold" "$tmp/types-warm"
+
+cp "$tmp/types.build" "$tmp/type-overflow.build"
+printf 'module capacity.a_prefix %s\nlink capacity.a_prefix\n' "$tmp/prefix.ccx" >> "$tmp/type-overflow.build"
+printf 'module capacity.a_prefix;\nexport typedef int Extra[4096];\n' > "$tmp/prefix.ccx"
+reject 'too many C types' build "$tmp/type-overflow.build" --cache-dir="$tmp/type-overflow-cache"
+reject "$tmp/types-4.ccx:2:1: too many C types" \
+    build "$tmp/type-overflow.build" --cache-dir="$tmp/type-cache"
 
 awk 'BEGIN {
     print "module capacity.functions;"
@@ -185,7 +222,7 @@ SOURCE
 
 if [ "${3:-}" = --run ]; then
     shift 3
-    for executable in "$tmp/mixed" "$tmp/functions-warm" "$tmp/growing-prototype"; do
+    for executable in "$tmp/mixed" "$tmp/types-warm" "$tmp/functions-warm" "$tmp/growing-prototype"; do
         status=0
         "$@" "$executable" || status=$?
         test "$status" -eq 42

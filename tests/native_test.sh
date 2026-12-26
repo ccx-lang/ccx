@@ -88,6 +88,34 @@ reject_text() {
     esac
 }
 
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+# Capacity is checked by compiling the bootstrap manifests, without running the outputs.
+if [ "$native_scope" = full ]; then
+    for bootstrap_target in aarch64-linux-lp64 riscv64-linux-lp64 x86-64-linux-lp64 \
+                            aarch64-macos-lp64 x86-64-macos-lp64; do
+        case "$bootstrap_target" in
+            *-macos-*) bootstrap_manifest=bootstrap-macos.ccx ;;
+            *) bootstrap_manifest=bootstrap.ccx ;;
+        esac
+        "$ccx" build "$bootstrap_manifest" --target-file="targets/$bootstrap_target.target" -O1 \
+            --stats="$work/bootstrap.stats" -o "$work/bootstrap"
+        awk -v manifest="$bootstrap_manifest" -v target="$bootstrap_target" '
+            $1 == "capacity" { spare[$2] = $4 - $3 }
+            END {
+                count = split("records enums types prototypes functions globals", names)
+                for (i = 1; i <= count; ++i)
+                    if (!(names[i] in spare) || spare[names[i]] < 32) {
+                        printf "bootstrap capacity %s (%s): %s has %d spare slots; need 32\n", \
+                            manifest, target, names[i], spare[names[i]] > "/dev/stderr"
+                        exit 1
+                    }
+            }
+        ' "$work/bootstrap.stats"
+    done
+fi
+
 # Filters match the full test name. Without wildcards the pattern must equal the name.
 expect_status 0 tests/native/bytes.build --list --filter='*compar*'
 [ "$result" = tests.bytes::compares_bytes ] || fail "wildcard filter"
@@ -122,9 +150,6 @@ expect_text "duplicate optimization option"
 if [ "$runnable" = 0 ]; then
     exit 0
 fi
-
-work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
 
 run_tests() {
     if [ -n "$runner" ]; then
@@ -391,24 +416,6 @@ expect_text "$unoptimized_score"
 # The full scope also runs the mutation-score suites; the baseline scope keeps the mutation smoke
 # tests above and the test-runner checks below.
 if [ "$native_scope" = full ]; then
-    case "$target" in
-        *-macos-*) bootstrap_manifest=bootstrap-macos.ccx ;;
-        *) bootstrap_manifest=bootstrap.ccx ;;
-    esac
-    "$ccx" build "$bootstrap_manifest" --target-file="$target" -O1 \
-        --stats="$work/bootstrap.stats" -o "$work/bootstrap"
-    awk '
-        $1 == "capacity" { spare[$2] = $4 - $3 }
-        END {
-            count = split("records enums types prototypes functions globals", names)
-            for (i = 1; i <= count; ++i)
-                if (!(names[i] in spare) || spare[names[i]] < 32) {
-                    printf "bootstrap capacity %s has %d spare slots; need 32\n", \
-                        names[i], spare[names[i]] > "/dev/stderr"
-                    exit 1
-                }
-        }
-    ' "$work/bootstrap.stats"
     . tests/native_mutation.sh
 fi
 
