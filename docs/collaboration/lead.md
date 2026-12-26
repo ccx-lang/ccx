@@ -66,7 +66,7 @@ PR 带上 `status:review` 后，派一个新的子 Agent 担任审核者。与 `
 <!-- /steps -->
 
 <!-- steps: review-changes -->
-审核结论为需修改时，读审核总结和必改线程，把标签改为 `status:changes`，由实现者修正。PR 已经放行时，先用 `gh pr ready N --undo` 转回草稿。实现者改回 `status:review` 后再派复审。
+审核结论为需修改时，读审核总结和必改线程，把标签改为 `status:changes`，由提交 PR 的角色修正。PR 已经放行时，先用 `gh pr ready N --undo` 转回草稿。正文首行是 `Role: lead` 的 PR 由主管自己修正，再把标签改回 `status:review`。标签改回 `status:review` 后再派复审。
 
 实现者与审核者谈不拢时，主管在线程或 PR 评论中写明裁决和理由，裁决为不需修改时再解决该线程，裁决为需要修改时线程留给实现者修正。必改项全部裁决为不需修改时，不改标签，直接派新的审核者复审。主管自己提交的 PR 上的分歧不由主管裁决，标为 `status:blocked` 交维护者。
 <!-- /steps -->
@@ -99,7 +99,7 @@ PR 带上 `status:review` 后，派一个新的子 Agent 担任审核者。与 `
 <!-- /steps -->
 
 <!-- steps: clean-up -->
-PR 合并或关闭，或者 Issue 关闭后，清理自己的工作树、本地分支和临时文件，并确认审核者已按规则清理，去掉结束的 Issue 和 PR 上多余的 `status:` 标签。维护者合并的 PR 同样处理。然后安排下一个任务。
+PR 合并或关闭，或者 Issue 关闭后，清理自己为它建的工作树、本地分支和临时文件，并确认审核者已按规则清理，去掉它上面多余的 `status:` 标签。维护者合并的 PR 同样处理。没有其他带 `status:` 标签的 Issue 时，再按 `docs/collaboration/lead.md` 的「排期」安排下一个任务。
 <!-- /steps -->
 
 ## 合并后发现问题

@@ -14,7 +14,7 @@
 <!-- /steps -->
 
 <!-- steps: resume -->
-继续这个已经领取的任务。它的 PR 已在审核中时，不做下面的步骤，继续等待事件。还没开 PR 时，用 `gh issue view N` 和 `gh issue view N --comments` 重读正文和评论，用 `git worktree list` 找到自己的工作树，接着实现。
+继续这个已经领取的任务。它的 PR 已在审核中时，不做下面的步骤，继续等待事件。PR 已开但没有 `status:` 标签时，只做最后一步，请求审核。还没开 PR 时，用 `gh issue view N` 和 `gh issue view N --comments` 重读正文和评论，用 `git worktree list` 找到自己的工作树，接着实现。
 <!-- /steps -->
 
 <!-- steps: subtasks -->
