@@ -14,9 +14,9 @@ extern "C" void exit(int status);
 extern "C" int rename(const char *from, const char *to);
 extern "C" int unlink(const char *path);
 
-extern "C" void *host_platform_open(const char *path, const char *mode, int *missing);
+extern "C" void *host_platform_open(const char *path, const char *mode, int *error);
 extern "C" long host_platform_input_length(void *stream);
-extern "C" size_t host_platform_read(void *stream, void *bytes, size_t size);
+extern "C" long host_platform_read(void *stream, void *bytes, size_t size);
 extern "C" int host_platform_close(void *stream);
 extern "C" int host_platform_write_and_close(void *stream, const void *bytes, size_t size);
 extern "C" int host_platform_error(void);
@@ -33,15 +33,21 @@ static void diagnostic(const char *text)
     host_platform_stderr(text, abi::strlen(text));
 }
 
-static void diagnostic_number(unsigned value)
+static char *decimal_digits(unsigned value, char *end)
 {
-    char digits[16];
-    char *end = digits + sizeof digits;
     char *begin = end;
     do {
         *--begin = (char)('0' + value % 10);
         value /= 10;
     } while (value);
+    return begin;
+}
+
+static void diagnostic_number(unsigned value)
+{
+    char digits[16];
+    char *end = digits + sizeof digits;
+    char *begin = decimal_digits(value, end);
     host_platform_stderr(begin, (size_t)(end - begin));
 }
 
@@ -83,6 +89,32 @@ extern "C" void fail(Location loc, const char *message, const char *detail)
     exit(failure_status);
 }
 
+/* Keep these portable file-error messages in sync with runtime/linux.ccx. */
+#attr[noreturn]
+static void fail_file(Location loc, const char *message, int error)
+{
+    static const char prefix[] = "system error ";
+    char detail[sizeof prefix + 10];
+    char *end = detail + sizeof detail - 1;
+    char *start;
+    switch (error) {
+    case 1:
+    case 13: fail(loc, message, "permission denied");
+    case 2: fail(loc, message, "no such file or directory");
+    case 5: fail(loc, message, "input/output error");
+    case 20: fail(loc, message, "not a directory");
+    case 21: fail(loc, message, "is a directory");
+    case 28: fail(loc, message, "no space left on device");
+    case 30: fail(loc, message, "read-only file system");
+    }
+    if (error <= 0)
+        fail(loc, message, nullptr);
+    *end = 0;
+    start = decimal_digits((unsigned)error, end) - (sizeof prefix - 1);
+    abi::memcpy(start, prefix, sizeof prefix - 1);
+    fail(loc, message, start);
+}
+
 extern "C" int host_has_fast_memcpy(void)
 {
     return 1;
@@ -102,19 +134,21 @@ extern "C" void *host_resize(void *old, size_t size)
 }
 
 enum { READ_REQUIRED, READ_IF_PRESENT, READ_CACHE, MAX_INPUT_SIZE = 16 * 1024 * 1024 };
+enum { ERROR_NOT_FOUND = 2, ERROR_EXISTS = 17, ERROR_NOT_DIRECTORY = 20 };
 
 static unsigned char *read_binary(const char *path, size_t *size, size_t limit, int optional)
 {
-    int missing;
-    void *file = host_platform_open(path, "rb", &missing);
+    int error;
+    void *file = host_platform_open(path, "rb", &error);
     Location loc = {path, 0, 0};
     unsigned char *data;
-    long length;
-    size_t amount;
-    if (!file && (optional == READ_CACHE || (optional && missing)))
-        return nullptr;
-    if (!file)
-        fail(loc, "cannot open input", nullptr);
+    long length, amount;
+    if (!file) {
+        if (optional == READ_CACHE ||
+            (optional && (error == ERROR_NOT_FOUND || error == ERROR_NOT_DIRECTORY)))
+            return nullptr;
+        fail_file(loc, "cannot open input", error);
+    }
     length = host_platform_input_length(file);
     if (length < 0 || (size_t)length > limit) {
         host_platform_close(file);
@@ -124,11 +158,12 @@ static unsigned char *read_binary(const char *path, size_t *size, size_t limit, 
     }
     data = host_resize(nullptr, (size_t)length + 1);
     amount = host_platform_read(file, data, (size_t)length);
-    if (host_platform_close(file) || amount != (size_t)length) {
+    error = host_platform_close(file);
+    if (error || amount != length) {
         free(data);
         if (optional == READ_CACHE)
             return nullptr;
-        fail(loc, "cannot read input", nullptr);
+        fail_file(loc, "cannot read input", amount < 0 ? (int)-amount : error);
     }
     data[length] = 0;
     *size = (size_t)length;
@@ -164,14 +199,14 @@ extern "C" char *host_read_optional(const char *path)
     return read_text(path, READ_IF_PRESENT);
 }
 
-enum { ERROR_EXISTS = 17, TEMPORARY_ATTEMPTS = 64 };
+enum { TEMPORARY_ATTEMPTS = 64 };
 enum { OUTPUT_PLAIN, OUTPUT_EXECUTABLE, OUTPUT_PRIVATE };
 enum { REPLACED, CANNOT_OPEN, CANNOT_SET_MODE, CANNOT_WRITE };
 
 static const char temporary_suffix[] = ".tmp.0123456789abcdef";
 
 /* Create PATH.tmp.<unique> beside PATH; fopen applies the process umask to the new file. */
-static void *create_temporary(char *temporary, size_t length)
+static void *create_temporary(char *temporary, size_t length, int *error)
 {
     static const char digits[] = "0123456789abcdef";
     types::uint64_t seed = host_platform_monotonic_ns() ^ ((types::uint64_t)(size_t)temporary << 16);
@@ -182,8 +217,8 @@ static void *create_temporary(char *temporary, size_t length)
         void *file;
         for (i = 0; i < 16; ++i)
             temporary[length + 5 + i] = digits[(value >> (4 * i)) & 15];
-        file = host_platform_open(temporary, "wbx", nullptr);
-        if (file || host_platform_error() != ERROR_EXISTS)
+        file = host_platform_open(temporary, "wbx", error);
+        if (file || *error != ERROR_EXISTS)
             return file;
     }
     return nullptr;
@@ -191,23 +226,30 @@ static void *create_temporary(char *temporary, size_t length)
 
 /* Write a sibling temporary file and rename it over PATH so readers never see a partial
    output and a replaced executable gets a new file rather than rewritten pages. */
-static int replace_file(const char *path, const void *bytes, size_t size, int kind)
+static int replace_file(const char *path, const void *bytes, size_t size, int kind, int *error)
 {
     size_t length = abi::strlen(path);
     char *temporary = host_resize(nullptr, length + sizeof temporary_suffix);
     void *file;
     int result = REPLACED;
     abi::memcpy(temporary, path, length);
-    file = create_temporary(temporary, length);
+    file = create_temporary(temporary, length, error);
     if (!file) {
         free(temporary);
         return CANNOT_OPEN;
     }
     if (kind != OUTPUT_PLAIN && host_platform_set_mode(temporary, kind == OUTPUT_EXECUTABLE ? 0755 : 0600)) {
+        *error = host_platform_error();
         host_platform_close(file);
         result = CANNOT_SET_MODE;
-    } else if (host_platform_write_and_close(file, bytes, size) || rename(temporary, path)) {
-        result = CANNOT_WRITE;
+    } else {
+        *error = host_platform_write_and_close(file, bytes, size);
+        if (*error) {
+            result = CANNOT_WRITE;
+        } else if (rename(temporary, path)) {
+            *error = host_platform_error();
+            result = CANNOT_WRITE;
+        }
     }
     if (result != REPLACED)
         unlink(temporary);
@@ -218,23 +260,24 @@ static int replace_file(const char *path, const void *bytes, size_t size, int ki
 extern "C" void host_write(const char *path, const void *bytes, size_t size, int executable)
 {
     Location loc = {path, 0, 0};
-    int result;
+    int result, error;
     if (!abi::strncmp(path, "/dev/", 5)) {
         /* Device paths such as /dev/null cannot be replaced by rename. */
-        void *file = host_platform_open(path, "wb", nullptr);
+        void *file = host_platform_open(path, "wb", &error);
         if (!file)
-            fail(loc, "cannot open output", nullptr);
-        if (host_platform_write_and_close(file, bytes, size))
-            fail(loc, "cannot write output", nullptr);
+            fail_file(loc, "cannot open output", error);
+        error = host_platform_write_and_close(file, bytes, size);
+        if (error)
+            fail_file(loc, "cannot write output", error);
         return;
     }
-    result = replace_file(path, bytes, size, executable ? OUTPUT_EXECUTABLE : OUTPUT_PLAIN);
+    result = replace_file(path, bytes, size, executable ? OUTPUT_EXECUTABLE : OUTPUT_PLAIN, &error);
     if (result == CANNOT_OPEN)
-        fail(loc, "cannot open output", nullptr);
+        fail_file(loc, "cannot open output", error);
     if (result == CANNOT_SET_MODE)
-        fail(loc, "cannot set executable permissions", nullptr);
+        fail_file(loc, "cannot set executable permissions", error);
     if (result != REPLACED)
-        fail(loc, "cannot write output", nullptr);
+        fail_file(loc, "cannot write output", error);
 }
 
 extern "C" unsigned char *host_read_cache(const char *path, size_t *size)
@@ -266,23 +309,30 @@ extern "C" void host_cache_directory(const char *path)
 {
     size_t length = abi::strlen(path), i;
     char *probe = host_resize(nullptr, length + sizeof "/.");
+    int error, first_error = 0;
     abi::memcpy(probe, path, length + 1);
     for (i = 1; i + 1 < length; ++i)
         if (probe[i] == '/' && probe[i - 1] != '/') {
             probe[i] = 0;
-            host_platform_make_directory(probe, 0777);
+            error = host_platform_make_directory(probe, 0777);
+            if (error != ERROR_EXISTS && !first_error)
+                first_error = error;
             probe[i] = '/';
         }
-    host_platform_make_directory(probe, 0700);
+    error = host_platform_make_directory(probe, 0700);
+    if (error != ERROR_EXISTS && !first_error)
+        first_error = error;
     abi::strcpy(probe + length, "/.");
-    if (host_platform_make_directory(probe, 0700) != ERROR_EXISTS)
-        fail((Location){path, 0, 0}, "cannot create directory", nullptr);
+    error = host_platform_make_directory(probe, 0700);
     free(probe);
+    if (error != ERROR_EXISTS)
+        fail_file((Location){path, 0, 0}, "cannot create directory", first_error ? first_error : error);
 }
 
 extern "C" void host_publish_cache(const char *path, const void *bytes, size_t size)
 {
-    replace_file(path, bytes, size, OUTPUT_PRIVATE);
+    int error;
+    replace_file(path, bytes, size, OUTPUT_PRIVATE, &error);
 }
 
 extern "C" types::uint64_t host_monotonic_ns(void)

@@ -2,6 +2,7 @@
 
 import shlex
 import subprocess
+import sys
 from pathlib import Path
 
 
@@ -71,6 +72,7 @@ def example_checks(compiler, work, profile, target_file, log):
         expect_status(command, 0, log)
     for program in programs.values():
         expect_status([program], 42, log)
+    expect_status([sys.executable, ROOT / "tests/file_diagnostics.py", compiler], 0, log)
     rejected = work / "rejected"
     # Each rejected input names its source position and the reason.
     invalid = {"ccx": ("module invalid;\nint main(void) { return absent(); }\n", "2:25: unknown C identifier: absent"),
