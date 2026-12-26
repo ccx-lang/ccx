@@ -14,7 +14,7 @@
 <!-- /steps -->
 
 <!-- steps: resume -->
-继续这个已经领取的任务。它的 PR 已在审核中时，不做下面的步骤，继续等待事件。PR 已开但没有 `status:` 标签时，只做最后一步，请求审核。还没开 PR 时，用 `gh issue view N` 和 `gh issue view N --comments` 重读正文和评论，用 `git worktree list` 找到自己的工作树，接着实现。
+继续这个已经领取的任务。它的 PR 已在审核中时，不做下面的步骤，继续等待事件。否则用 `gh issue view N` 和 `gh issue view N --comments` 重读正文和评论，用 `git worktree list` 找到自己的工作树，从没做完的一步接着做。PR 已开且全部验收标准都已完成时，只剩最后一步，请求审核。
 <!-- /steps -->
 
 <!-- steps: subtasks -->
@@ -60,11 +60,17 @@ Change record 通过后请求审核，`P` 是 PR 编号：新开的 PR 运行 `g
 ## 提交之后
 
 <!-- steps: wait-next -->
-手上的事都处理完后不结束工作，PR 标上 `status:review` 后也一样：循环运行 `python3 tools/collaboration_events.py implementer wait`，收到事件就按附带的步骤处理，处理完再运行。
+手上的事都处理完后，PR 标上 `status:review` 后也一样，保持接收事件：
+- Codex 会话运行 `python3 tools/collaboration_events.py implementer watch --codex`，然后可以结束回合，新的事件会作为消息送进会话。每个会话启动一次，重复运行时新的监听接管旧的。
+- 其他会话不结束工作，循环运行 `python3 tools/collaboration_events.py implementer wait`，收到事件就按附带的步骤处理，处理完再运行。
 <!-- /steps -->
 
 <!-- steps: watch-next -->
-手上的事都处理完后不结束工作，继续接收 `implementer watch` 的输出。它停止后，改为循环运行 `python3 tools/collaboration_events.py implementer wait`。
+处理完后继续接收 `implementer watch` 的输出，它到期或停止后重新启动。
+<!-- /steps -->
+
+<!-- steps: codex-next -->
+已经处理过的事件不用重复处理。处理完后可以结束回合，之后的事件会作为新消息送来。
 <!-- /steps -->
 
 <!-- steps: approved -->
@@ -77,6 +83,7 @@ Issue 或 PR 加上 `status:blocked` 时，读评论中写明的原因，需要�
 
 <!-- steps: pull-ended -->
 自己的 PR 合并或关闭后，删除为它建的工作树、本地分支和临时文件，再运行 `python3 tools/collaboration_events.py implementer pending`。Issue 还有未完成的子任务时接着做下一项，否则按列出的事项继续。
+合并的 PR 改动了事件工具或规则文档时，在更新后的检出中重新运行 `watch --codex`，监听才会使用新的内容。
 <!-- /steps -->
 
 <!-- steps: issue-closed -->

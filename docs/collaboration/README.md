@@ -39,7 +39,7 @@
 2. 实现者领取 Issue：标签改为 `status:in-progress`，评论写明分支名。一个 Issue 只由一个实现者领取，已经带 `status:in-progress` 的 Issue 不再领取。
 3. 实现者按 AGENTS.md 的「推送与 PR」开草稿 PR，正文写 `Closes #N`。Issue 带子任务列表时改写 `Refs #N`，并注明完成的是哪一项，提交说明中同样不写 `Closes #N`。Change record 通过后加 `status:review`，PR 保持草稿。
 4. 主管派审核者审核。审核者在 PR 上留下行内意见和总结。
-5. 结论为需修改时，主管把标签改为 `status:changes`。实现者修正后改回 `status:review`，主管再派审核者复审。
+5. 结论为需修改时，主管把标签改为 `status:changes`。实现者修正后改回 `status:review`，主管再派审核者复审。主管自己的 PR 由主管完成实现者的步骤，包括修正、处理 CI 失败和与 `main` 同步。
 6. 结论为通过时，主管先核对合并条件中 CI 以外的各项，再把标签改为 `status:approved`，把 PR 标为可评审，由此运行一次完整 CI。CI 失败时主管把 PR 转回草稿，标签改为 `status:changes`。CI 通过后主管再确认一次合并条件。属于主管合并范围的 PR 由主管合并，其余告知维护者合并。合并后 GitHub 按 `Closes #N` 关闭 Issue。带子任务列表的 Issue 由主管勾选完成的一项并注明 PR 编号，全部完成后由主管关闭。
 7. 实现中发现 Issue 的范围或验收标准不对时，实现者在 Issue 中说明，由主管修改 Issue。实现者不自行扩大或缩小范围。
 
@@ -51,7 +51,14 @@
 python3 tools/collaboration_events.py ROLE pending   # 列出现在等待本角色处理的 Issue 和 PR
 python3 tools/collaboration_events.py ROLE wait      # 等到有事件时打印事件并退出
 python3 tools/collaboration_events.py ROLE watch     # 持续打印事件，直到被停止
+python3 tools/collaboration_events.py ROLE watch --codex
 ```
+
+| 会话 | 命令 | 事件怎样到达 |
+| --- | --- | --- |
+| Codex | `ROLE watch --codex` | 用 `codex queue` 送进启动它的会话 |
+| Claude Code | `ROLE watch`，由 Monitor 运行 | 打印，由 Monitor 送进会话 |
+| 其他 | 循环运行 `ROLE wait` | 在前台等到事件后打印 |
 
 | 角色 | 报告的事件 | `pending` 列出 |
 | --- | --- | --- |
@@ -65,7 +72,10 @@ python3 tools/collaboration_events.py ROLE watch     # 持续打印事件，直�
 - `implementer pending` 还检查正在实现的 Issue、已回复过的受阻 Issue 及自己开放的 PR。每个事项只列出该事项上最后一次实现者回复之后的其他角色和维护者评论。代码提交和事件位置文件都不参与这个判断。查询时机见[实现与提交](implementer.md#实现与提交)。
 - 工具把每个角色读到的位置记在 Git 公共目录下的 `ccx-collaboration/ROLE.json`，同一仓库的各工作树共用，下次运行时报告期间发生的事件。第一次运行只记录位置，已有的状态和此前发生的事件都不报告。`wait` 报出的事件如果没处理完会话就中断了，下次不会再报。所以会话开始时先运行 `pending`。
 - `wait` 收到事件后以状态 0 退出。加 `--timeout SECONDS` 时，到时限仍没有事件就以状态 3 退出，再运行一次即可；运行命令的时长有限制时使用。连续 5 次查询 GitHub 失败时以状态 2 退出。`watch` 遇到连续 5 次失败时打印一行说明，然后继续重试。
-- 默认每 60 秒查询一次，可用 `--interval` 调整。同一角色同时运行两个进程时，用 `--state FILE` 给每个进程指定不同的位置文件，否则它们会互相分走事件。`--repo OWNER/NAME` 指定仓库，默认取当前检出的仓库。
+- `watch --codex` 启动监听后打印进程号和日志路径，启动命令随即返回。监听从位置文件旁的程序和规则文档副本运行，启动它的工作树删除后仍可使用。显式指定 `--state` 时，把文件放在持续存在的目录。它需要 `CODEX_THREAD_ID` 和支持 `queue` 的 Codex，否则改用前台的 `wait`。Codex 会话运行 `watch` 时须加 `--codex`。
+- Codex 监听每次轮询最多送一条消息，只带要处理的事件种类、编号、链接和本地规则步骤。送达失败时保留待送批次和位置并重试，已经处理过的事件可能再次送达。连续 5 次查询失败时送一条提醒，详情见本地日志。
+- 同一位置文件同时只由一个监听使用。后启动的 `watch --codex` 会接管旧 Codex 监听。Codex 监听运行时，`wait` 和普通 `watch` 报出接收事件的会话后退出。普通 `wait` 或 `watch` 运行时，`watch --codex` 提示先停止它。`pending` 可同时运行。
+- 默认每 60 秒查询一次，可用 `--interval` 调整。两个角色默认使用各自的位置文件。需要独立监听时，用 `--state FILE` 给每个进程指定不同的位置文件。`--repo OWNER/NAME` 指定仓库，默认取当前检出的仓库。
 
 ## 与 main 同步
 
