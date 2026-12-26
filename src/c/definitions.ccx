@@ -693,8 +693,11 @@ static FunctionAttributes function_attributes(Frontend *c)
     attribute_token(c, "attr");
     attribute_token(c, "[");
     while (!is(c, "]")) {
-        if (!is(c, "noreturn"))
+        if (!is(c, "noreturn")) {
+            if (!c->p->text[0])
+                abi::fail(c->p->loc, "unexpected end of file", nullptr);
             abi::fail(c->p->loc, "unknown function attribute", c->p->text);
+        }
         if (attributes == FUNCTION_ATTRIBUTES_NORETURN)
             abi::fail(c->p->loc, "duplicate function attribute", c->p->text);
         attribute_token(c, "noreturn");

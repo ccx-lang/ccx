@@ -712,7 +712,10 @@ static Expr call_fn(Frontend *c, unsigned id, const Expr *receiver, source::Loca
 
 static Expr call_indirect(Frontend *c, Expr fn, source::Location loc)
 {
-    CType type = kind(c, fn.type) == C_FUNCTION ? fn.type : pointed(c, fn.type, loc);
+    CKind tag = kind(c, fn.type);
+    if (tag != C_FUNCTION && tag != C_POINTER)
+        abi::fail(loc, "called expression is not a function", nullptr);
+    CType type = tag == C_FUNCTION ? fn.type : c->types[fn.type].ref;
     types::Value target;
     if (kind(c, type) != C_FUNCTION)
         abi::fail(loc, "called pointer does not point to a function", nullptr);
