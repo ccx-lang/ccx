@@ -14,7 +14,7 @@
 <!-- /steps -->
 
 <!-- steps: resume -->
-继续这个已经领取的任务。它的 PR 已在审核中时，不做下面的步骤，继续等待事件。否则用 `gh issue view N` 和 `gh issue view N --comments` 重读正文和评论，用 `git worktree list` 找到自己的工作树，从没做完的一步接着做。PR 已开且全部验收标准都已完成时，只剩最后一步，请求审核。
+继续这个已经领取的任务。先用 `gh pr list --json number,title,headRefName,labels` 查它的 PR。PR 带 `status:` 标签时，不做下面的步骤：`status:review` 和 `status:approved` 继续等待事件，`status:changes` 和 `status:blocked` 按本次列出的该 PR 的步骤做。没有 PR，或 PR 没有 `status:` 标签时，用 `gh issue view N` 和 `gh issue view N --comments` 重读正文和评论，用 `git worktree list` 找到自己的工作树，从没做完的一步接着做。PR 已开且全部验收标准都已完成时，只剩最后一步，请求审核。
 <!-- /steps -->
 
 <!-- steps: subtasks -->
@@ -24,7 +24,7 @@ Issue 带子任务列表时，从第一个未勾选且没有开放 PR 的子任�
 ## 实现与提交
 
 <!-- steps: implement -->
-还没有分支时，从最新的 `main` 建自己的工作树和分支，分支名用 `<type>/<主题>`，例如 `perf/target-rule-index`。按 AGENTS.md 实现、测试、运行门禁，带上性能记录、变更片段和文档。
+还没有分支时，从最新的 `main` 建自己的工作树和分支，分支名用 `<type>/<主题>`，例如 `perf/target-rule-index`。Codex 会话随后在新的工作树中运行一次 `python3 tools/collaboration_events.py implementer watch --codex`，让监听使用最新的工具和规则。按 AGENTS.md 实现、测试、运行门禁，带上性能记录、变更片段和文档。
 <!-- /steps -->
 
 <!-- steps: check-comments -->
@@ -83,7 +83,6 @@ Issue 或 PR 加上 `status:blocked` 时，读评论中写明的原因，需要�
 
 <!-- steps: pull-ended -->
 自己的 PR 合并或关闭后，删除为它建的工作树、本地分支和临时文件，再运行 `python3 tools/collaboration_events.py implementer pending`。Issue 还有未完成的子任务时接着做下一项，否则按列出的事项继续。
-合并的 PR 改动了事件工具或规则文档时，在更新后的检出中重新运行 `watch --codex`，监听才会使用新的内容。
 <!-- /steps -->
 
 <!-- steps: issue-closed -->

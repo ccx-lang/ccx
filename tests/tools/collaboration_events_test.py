@@ -4,6 +4,7 @@ make, the pull requests opened, merged or closed, and the comments and reviews t
 sign; that the implementer follows only its own pull requests; that it keeps its position between
 runs; and that `wait`, `watch` and `pending` behave as docs/collaboration/README.md describes."""
 
+from contextlib import contextmanager
 from io import StringIO
 import json
 import os
@@ -581,7 +582,8 @@ class CommandTest(Events):
         events.pending(events.ROLES["implementer"], REPO, self.github, out)
         self.assertEqual([line.split(":")[0] for line in out.getvalue().splitlines() if line.startswith("#")],
                          ["#9 pull request status", "#7 issue status", "#8 issue status", "#12 issue status"])
-        for step in ("--add-label status:review", "--add-label status:in-progress", "git worktree list", "需要实现者处理"):
+        for step in ("--add-label status:review", "--add-label status:in-progress", "git worktree list",
+                     expected_steps("implementer")["blocked"]):
             self.assertIn(step, out.getvalue())
         out = StringIO()
         events.pending(events.ROLES["lead"], REPO, self.github, out)
@@ -928,9 +930,11 @@ class CodexDeliveryTest(Events):
 
         watcher.api = offline
         log = StringIO()
-        events.watch_codex(watcher, 60, send, stopping, err=log)
+        log_path = self.state.with_name("lead.json.codex.log")
+        events.watch_codex(watcher, 60, send, stopping, log_path, err=log)
         self.assertEqual([poll for poll, _ in attempted_warnings], [5, 6])
-        warning = f"watch: 5 polls in a row failed; see the listener log.\n\n{expected_steps('lead')['codex-next']}"
+        warning = (f"watch: 5 polls in a row failed; the listener will keep retrying.\n"
+                   f"Log: {log_path}\n\n{expected_steps('lead')['codex-next']}")
         self.assertTrue(all(message == warning for _, message in attempted_warnings))
         self.assertIn("DETAIL THAT MUST STAY IN THE LOG", log.getvalue())
 
@@ -1038,6 +1042,18 @@ with Path("QUEUES").open("a") as f:
         return subprocess.run(self.command(role, mode, state, script), env=env,
                               capture_output=True, text=True, timeout=20)
 
+    @contextmanager
+    def foreground(self, mode, state):
+        command = self.command("implementer", [mode], state) + ["--interval", "60"]
+        with subprocess.Popen(command, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+            try:
+                self.until(state.exists, "foreground listener did not initialize")
+                yield process
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+                process.communicate(timeout=10)
+
     def prime(self, state=None, role="implementer"):
         result = self.run_cli(["wait", "--timeout", "0"], state=state, role=role)
         self.assertEqual(result.returncode, events.TIMED_OUT, result.stderr)
@@ -1119,6 +1135,7 @@ with Path("QUEUES").open("a") as f:
                 rejected = self.run_cli([mode])
                 self.assertEqual(rejected.returncode, events.FAILED, rejected.stdout)
                 self.assertIn("Codex session owning-thread", rejected.stderr)
+                self.assertIn(f"PID {pid}", rejected.stderr)
                 self.assertEqual(self.state.read_bytes(), previous)
         inside_codex = self.run_cli(["watch"], thread="other-thread")
         self.assertEqual(inside_codex.returncode, events.FAILED)
@@ -1127,23 +1144,90 @@ with Path("QUEUES").open("a") as f:
         self.assertEqual(self.run_cli(["pending"]).returncode, 0)
         self.assertEqual(self.state.read_bytes(), previous)
         self.stop_listener(pid)
-        owner = self.state.with_suffix(".owner-test")
         for mode in ("wait", "watch"):
             with self.subTest(foreground=mode):
-                self.publish()
-                with subprocess.Popen(self.command("implementer", [mode], owner) + ["--interval", "60"], env=self.env,
-                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as foreground:
-                    try:
-                        self.until(owner.exists, "foreground listener did not initialize")
-                        before = owner.read_bytes()
-                        rejected = self.run_cli(["watch", "--codex"], state=owner, thread="next")
-                        self.assertEqual(rejected.returncode, events.FAILED)
-                        self.assertIn("stop the running implementer wait or watch", rejected.stderr)
-                        self.assertEqual(owner.read_bytes(), before)
-                    finally:
-                        foreground.terminate()
-                        foreground.communicate(timeout=10)
-                        owner.unlink()
+                state = self.directory / mode / "foreground.json"
+                with self.foreground(mode, state) as owner:
+                    before = state.read_bytes()
+                    rejected = self.run_cli(["watch", "--codex"], state=state, thread="next")
+                    self.assertEqual(rejected.returncode, events.FAILED, rejected.stdout)
+                    self.assertIn("stop the running implementer wait or watch", rejected.stderr)
+                    self.assertIn(f"PID {owner.pid}", rejected.stderr)
+                    self.assertEqual(state.read_bytes(), before)
+
+    def test_running_listener_follows_the_codex_shim_after_upgrade(self):
+        self.prime()
+        before = self.state.read_bytes()
+        shim = self.bin / "codex"
+        old_codex = self.directory / "codex-1"
+        new_codex = self.directory / "codex-2"
+        shim.replace(old_codex)
+        shutil.copy2(old_codex, new_codex)
+        shim.symlink_to(old_codex)
+        self.start_listener("upgrading")
+        updated_shim = self.bin / "codex-next"
+        updated_shim.symlink_to(new_codex)
+        updated_shim.replace(shim)
+        old_codex.unlink()
+        self.publish([issue(7, ["status:ready"])])
+        self.until(lambda: self.records(self.queues), "the upgraded CLI did not deliver the event")
+        self.until(lambda: self.state.read_bytes() != before, "the upgraded CLI did not advance the position")
+        self.assertEqual([item["thread"] for item in self.records(self.queues)], ["upgrading"])
+
+    def test_replaced_or_removed_control_pipe_stops_the_old_listener(self):
+        for operation in ("remove", "replace"):
+            with self.subTest(operation=operation):
+                state = self.directory / operation / "role.json"
+                self.prime(state)
+                old = self.start_listener(operation, state=state)
+                fifo = events.runtime_path(state) / "stop"
+                if operation == "remove":
+                    shutil.rmtree(state.parent)
+                else:
+                    new_fifo = fifo.with_name("replacement")
+                    os.mkfifo(new_fifo)
+                    new_fifo.replace(fifo)
+                self.until(lambda: not self.pid_alive(old), "orphan listener stayed alive")
+                if operation == "remove":
+                    self.assertFalse(state.parent.exists())
+
+    def test_failed_replacement_reports_that_no_listener_is_left(self):
+        self.prime()
+        previous = self.state.read_bytes()
+        old = self.start_listener("old", CCX_TEST_GH_FAILURE="1")
+        log = self.state.with_name(self.state.name + ".codex.log")
+        log.rename(log.with_suffix(".saved"))
+        log.mkdir()  # Fail the replacement after it has acquired the released position.
+        result = self.run_cli(["watch", "--codex"], thread="replacement")
+        self.assertEqual(result.returncode, events.FAILED, result.stdout)
+        self.assertIn("no listener is running", result.stderr)
+        self.assertIn("implementer watch --codex", result.stderr)
+        self.assertIn("implementer wait", result.stderr)
+        self.until(lambda: not self.pid_alive(old), "old listener did not exit")
+        self.assertEqual(self.state.read_bytes(), previous)
+        self.prime()
+
+    def test_two_foreground_listeners_cannot_share_a_position(self):
+        for mode in ("wait", "watch"):
+            with self.subTest(mode=mode):
+                state = self.directory / mode / "foreground.json"
+                with self.foreground(mode, state) as owner:
+                    previous = state.read_bytes()
+                    for contender in ("wait", "watch"):
+                        rejected = self.run_cli([contender, "--timeout", "0"], state=state)
+                        self.assertEqual(rejected.returncode, events.FAILED, rejected.stdout)
+                        self.assertIn("another implementer wait or watch", rejected.stderr)
+                        self.assertIn(f"PID {owner.pid}", rejected.stderr)
+                        self.assertEqual(state.read_bytes(), previous)
+
+    def test_foreground_listener_releases_the_position_after_sigterm_or_sigkill(self):
+        for mode, sig in (("wait", signal.SIGTERM), ("watch", signal.SIGKILL)):
+            with self.subTest(mode=mode, sig=sig):
+                state = self.directory / mode / "foreground.json"
+                with self.foreground(mode, state) as owner:
+                    owner.send_signal(sig)
+                    self.assertEqual(owner.wait(timeout=10), -sig)
+                self.prime(state)
 
     def test_missing_queue_support_leaves_cursor_unchanged(self):
         self.prime()

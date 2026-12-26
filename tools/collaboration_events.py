@@ -506,7 +506,7 @@ class CodexDelivery:
         self.pending.unlink(missing_ok=True)
 
 
-def watch_codex(watcher, interval, send, stopping, err=sys.stderr):
+def watch_codex(watcher, interval, send, stopping, log_path, err=sys.stderr):
     failures = 0
     warning_pending = False
     delivery = CodexDelivery(watcher, send, stopping)
@@ -527,7 +527,8 @@ def watch_codex(watcher, interval, send, stopping, err=sys.stderr):
         if warning_pending and not stopping(0):
             try:
                 # Details from the API or command stay in the local log, outside the session.
-                send(f"watch: {FAILURES} polls in a row failed; see the listener log.\n\n"
+                send(f"watch: {FAILURES} polls in a row failed; the listener will keep retrying.\n"
+                     f"Log: {log_path}\n\n"
                      f"{watcher.actions['codex-next']}")
                 warning_pending = False
             except DeliveryError as error:
@@ -572,14 +573,17 @@ def claim_position(owner, role, codex, plain_watch_in_codex):
     owner.seek(0)
     record = json.load(owner)
     thread = record["thread"]
+    pid = record.get("pid")
+    holder = f" (PID {pid})" if pid is not None else ""
     if not codex:
         reason = (f"this position is watched by Codex session {thread}" if thread
                   else f"another {role} wait or watch is already using this position")
+        reason += holder
         if plain_watch_in_codex:
             reason += f"; use {role} watch --codex to receive events in Codex"
         raise RuntimeError(reason)
     if not thread:
-        raise RuntimeError(f"stop the running {role} wait or watch before using watch --codex")
+        raise RuntimeError(f"stop the running {role} wait or watch{holder} before using watch --codex")
     request_stop(record["stop"])
     # The old process checks the request between GitHub calls and before delivery. Let a call
     # already in progress finish under its original cursor lock, even if a client times out.
@@ -590,10 +594,10 @@ def claim_position(owner, role, codex, plain_watch_in_codex):
         time.sleep(0.05)
 
 
-def record_owner(owner, thread=None, stop=None):
+def record_owner(owner, pid, thread=None, stop=None):
     owner.seek(0)
     owner.truncate()
-    json.dump({"thread": thread, "stop": str(stop) if stop else None}, owner)
+    json.dump({"pid": pid, "thread": thread, "stop": str(stop) if stop else None}, owner)
     owner.flush()
 
 
@@ -606,7 +610,7 @@ def require_codex(role, thread):
         try:
             help_text = subprocess.run([codex, "queue", "--help"], capture_output=True, text=True, timeout=10)
             if help_text.returncode == 0 and "--thread" in help_text.stdout and "--message" in help_text.stdout:
-                return str(Path(codex).resolve())
+                return os.path.abspath(codex)
         except (OSError, subprocess.TimeoutExpired):
             pass
     raise RuntimeError(f"codex queue is unavailable; {error}")
@@ -635,7 +639,6 @@ def start_codex_listener(watcher, interval, owner, thread, codex):
         os.mkfifo(stop_path, 0o600)
     except FileExistsError:
         pass  # A process killed before cleanup left its own FIFO behind.
-    record_owner(owner, thread, stop_path)
     read_fd, write_fd = os.pipe()
     child = None
     with os.fdopen(read_fd, "rb", buffering=0) as ready:
@@ -648,12 +651,13 @@ def start_codex_listener(watcher, interval, owner, thread, codex):
                                          start_new_session=True, pass_fds=(owner.fileno(), started.fileno()))
             if not select.select([ready], [], [], 10)[0] or ready.read(1) != b"1":
                 raise RuntimeError(f"Codex listener failed to start; see {log_path}")
+            record_owner(owner, child.pid, thread, stop_path)
         except BaseException:
             if child is not None and child.poll() is None:
                 child.kill()
                 child.wait()
             raise
-    print(f"Codex listener PID {child.pid}; log {log_path}", flush=True)
+    return child.pid, log_path
 
 
 def run_codex_listener(role, repo, state, interval, worker, thread):
@@ -662,10 +666,18 @@ def run_codex_listener(role, repo, state, interval, worker, thread):
     owner_fd, ready_fd, codex = worker
     with os.fdopen(int(owner_fd), "rb"), os.fdopen(int(ready_fd), "wb", buffering=0) as ready:
         # The inherited owner fd keeps the position locked even after the startup command exits.
-        stop_fd = os.open(ROOT / "stop", os.O_RDWR | os.O_NONBLOCK)
+        stop_path = ROOT / "stop"
+        stop_fd = os.open(stop_path, os.O_RDWR | os.O_NONBLOCK)
+        own_pipe = os.fstat(stop_fd)
         with os.fdopen(stop_fd, "rb") as stop:
             def stopping(timeout):
-                return bool(select.select([stop], [], [], timeout)[0])
+                # A removed or rebuilt position directory no longer contains this listener's
+                # FIFO. Stop even if a replacement has already created a FIFO at the old path.
+                try:
+                    current_pipe = stop_path.stat()
+                except (FileNotFoundError, NotADirectoryError):
+                    return True
+                return not os.path.samestat(own_pipe, current_pipe) or bool(select.select([stop], [], [], timeout)[0])
 
             def api(path):
                 if stopping(0):
@@ -677,7 +689,8 @@ def run_codex_listener(role, repo, state, interval, worker, thread):
                 watcher = Watcher(role, repo, api, state)
                 ready.write(b"1")
                 ready.close()
-                watch_codex(watcher, interval, lambda message: queue_message(codex, thread, message), stopping)
+                watch_codex(watcher, interval, lambda message: queue_message(codex, thread, message),
+                            stopping, position_path(state, ".codex.log"))
             finally:
                 signal.signal(signal.SIGTERM, previous_handler)
 
@@ -786,9 +799,14 @@ def main(argv=None):
                 fcntl.flock(startup, fcntl.LOCK_EX)
                 claim_position(owner, role.name, args.codex, plain_watch_in_codex)
                 if codex:
-                    start_codex_listener(watcher, args.interval, owner, thread, codex)
+                    try:
+                        pid, log_path = start_codex_listener(watcher, args.interval, owner, thread, codex)
+                    except (OSError, RuntimeError, ValueError) as error:
+                        raise RuntimeError(f"{error}; no listener is running for this position. "
+                                           f"Retry {role.name} watch --codex or use {role.name} wait in the foreground") from error
+                    print(f"Codex listener PID {pid}; log {log_path}", flush=True)
                     return 0
-                record_owner(owner)
+                record_owner(owner, os.getpid())
             if args.command == "wait":
                 return wait(watcher, args.interval, args.timeout)
             watch(watcher, args.interval)
