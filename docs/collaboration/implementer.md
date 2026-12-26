@@ -24,7 +24,7 @@ Issue 带子任务列表时，从第一个未勾选且没有开放 PR 的子任�
 ## 实现与提交
 
 <!-- steps: implement -->
-还没有分支时，从最新的 `main` 建自己的工作树和分支，分支名用 `<type>/<主题>`，例如 `perf/target-rule-index`。Codex 会话随后在新的工作树中运行一次 `python3 tools/collaboration_events.py implementer watch --codex`，让监听使用最新的工具和规则。按 AGENTS.md 实现和测试。门禁在 Linux 虚拟机或容器中运行时，先在 macOS 上运行 macOS check，命令见 `docs/design/compiler.md` 的「在本机验证 macOS」，通过后再运行门禁。每个改动代码的提交都这样做，修正审核意见时也一样。带上性能记录、变更片段和文档。
+还没有分支时，从最新的 `main` 建自己的工作树和分支，分支名用 `<type>/<主题>`，例如 `perf/target-rule-index`。Codex 会话随后在新的工作树中运行一次 `python3 tools/collaboration_events.py implementer watch --codex`，让监听使用最新的工具和规则。按 AGENTS.md 实现和测试。门禁在 Linux 虚拟机或容器中运行时，先在 macOS 上运行 macOS check，命令见 `docs/design/compiler.md` 的「在本机验证 macOS」，通过后再运行门禁。除只改 Markdown 的提交外，每个提交都这样做，修正审核意见时也一样。带上性能记录、变更片段和文档。
 <!-- /steps -->
 
 <!-- steps: check-comments -->

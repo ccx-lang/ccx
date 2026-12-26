@@ -39,6 +39,7 @@ RV64IM、AArch64 和 x86-64 Linux，以及 ARM64 和 x86-64 macOS 均使用小�
 - [开发门禁](#开发门禁)
   - [GitHub 合并门禁](#github-合并门禁)
   - [用 QEMU 运行 Linux 目标测试](#用-qemu-运行-linux-目标测试)
+  - [在本机验证 macOS](#在本机验证-macos)
 - [版本与发布](#版本与发布)
 
 ## 数据流
@@ -932,16 +933,16 @@ printf 'leak:StartRssThread\n' > /tmp/ccx-lsan.supp
 LSAN_OPTIONS=suppressions=/tmp/ccx-lsan.supp make quality
 ```
 
-容器中的门禁不检查 macOS 的部分，运行前先做下一节的 macOS check。退出容器后，可将门禁报告复制回 macOS。Mach-O 的自举验收见 [macOS 验收流程](../history/macos.md#5-验收-macos-自举)。
+容器中的门禁不检查 macOS 的部分，运行前先做[下一节](#在本机验证-macos)的 macOS check。退出容器后，可将门禁报告复制回 macOS。Mach-O 的自举验收见 [macOS 验收流程](../history/macos.md#5-验收-macos-自举)。
 
 ```sh
 mkdir -p build/quality
 docker cp ccx-qemu:/work/ccx/build/quality/. build/quality/
 ```
 
-#### 在本机验证 macOS
+### 在本机验证 macOS
 
-GitHub 的 macOS runner 很难分配到，macOS 上的问题要在本机开发和审核时解决。下面的命令与 CI 的 macOS 任务内容相同，在 Apple 芯片的 Mac 上运行，x86-64 经 Rosetta 执行。先设置环境，缺少 Rosetta 或 Clang 时命令失败，不跳过检查：
+GitHub 的 macOS runner 很难分配到，macOS 上的问题要在本机开发和审核时解决。下面的命令运行 CI 的 macOS check、macOS 自举和 x86-64 macOS 原生单测任务中的检查，在 Apple 芯片的 Mac 上执行，x86-64 经 Rosetta 运行。与 Linux 各任务的输出比较和发布演练仍由 CI 的每周运行完成。先设置环境，缺少 Rosetta 或 Clang 时命令失败，不跳过检查：
 
 ```sh
 llvm="$(brew --prefix llvm)/bin"
@@ -949,19 +950,21 @@ export CCX_TEST_CLANG="$llvm/clang" CCX_MACHO_CLANG="$llvm/clang" CCX_LLVM_OBJDU
 export CCX_REQUIRE_RUNNERS='macos-arm64 macos-x86_64 clang'
 ```
 
-**macOS check。** 容器或 Linux 虚拟机中的门禁只交叉生成 Mach-O 产物，不执行它们，也不检查宿主版在 macOS 上的行为和 macOS 自举清单的余量。运行这样的门禁之前，实现者先对同一份内容运行：
+**macOS check。** 容器或 Linux 虚拟机中的门禁只交叉生成 Mach-O 产物，不执行它们，也不检查宿主版和 `install.sh` 在 macOS 上的行为，以及 macOS 自举清单的余量。运行这样的门禁之前，实现者先对同一份内容运行：
 
 ```sh
-CCX_NATIVE_SCOPE=full make check
+python3 tests/tools/install_test.py && CCX_NATIVE_SCOPE=full make check
 ```
 
 直接在 macOS 上运行 `make quality` 已经包含这些检查，不用另外运行。
 
-**macOS 自举和 x86-64 完整原生单测。** PR 改动 Mach-O、macOS 使用的运行时或 `bootstrap-macos.ccx`，或者读代码不能确定 macOS 上的结果时，审核者在自己的工作树中对头提交运行：
+**macOS 自举和 x86-64 完整原生单测。** PR 改动 Mach-O、macOS 使用的运行时和目标描述或 `bootstrap-macos.ccx`，或者读代码不能确定 macOS 上的结果时，审核者在自己的工作树中对头提交运行下面整段命令。任一步失败时它立即停止，退出状态为 0 才算通过：
 
 ```sh
+sh -ec '
 make ccx
 for target in aarch64-macos-lp64 x86-64-macos-lp64; do
+  rm -rf build/bootstrap-$target build/corpus-$target
   ./ccx build bootstrap-macos.ccx --target-file=targets/$target.target -o build/seed-$target
   CCX_NATIVE_TARGET=$target CCX_NATIVE_SCOPE=baseline \
     python3 tools/bootstrap_macos.py build/seed-$target build/bootstrap-$target --target $target
@@ -969,6 +972,7 @@ for target in aarch64-macos-lp64 x86-64-macos-lp64; do
   sh tests/installed_targets.sh build/bootstrap-$target/ccx-stage3
 done
 CCX_NATIVE_TARGET=x86-64-macos-lp64 CCX_NATIVE_SCOPE=full sh tests/native_test.sh ./ccx
+'
 ```
 
 ## 版本与发布
