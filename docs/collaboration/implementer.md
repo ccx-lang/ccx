@@ -7,7 +7,7 @@
 ## 领取
 
 <!-- steps: claim -->
-1. 按这个顺序处理手上的事：标题为 `revert(…)` 的 Issue 用来撤销挡住 `main` 的合并，最先领取，已领取的最先完成；其次是带 `status:changes` 的 PR；再次是已经领取的任务；都没有时才领取其他 Issue。
+1. 按这个顺序处理手上的事：标题为 `revert(…)` 的 Issue 用来撤销挡住 `main` 的合并，最先领取，已领取的最先完成；其次是带 `status:changes` 的 PR；再次是已经领取的任务；都没有时才领取其他 Issue。Issue 或它的 PR 带 `status:blocked`、只在等待维护者决定的任务不算在内。
 2. 只领取带 `status:ready` 的 Issue。领取前用 `gh issue view N` 读正文，用 `gh issue view N --comments` 读评论，再读 AGENTS.md 和 Issue 参考中的文档。`N` 是 Issue 编号。
 3. 验收标准不清楚时，先在 Issue 中提问，不按猜测实现。
 4. 领取时运行 `gh issue edit N --remove-label status:ready --add-label status:in-progress`，评论写明分支名，首行写 `角色：实现`。
