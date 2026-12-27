@@ -4,6 +4,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -12,8 +13,13 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 HOOK = ROOT / "tools" / "hooks" / "pre-commit"
-TOOLS = ("performance_records.py", "performance_build.py", "performance_verdict.py", "benchmark_bootstrap.py",
-         "doc_links.py")
+FIXTURES = ("tools/performance_records.py", "tools/performance_build.py", "tools/performance_verdict.py",
+            "tools/benchmark_bootstrap.py", "tools/check_markdown.py", "tools/doc_links.py", "tools/changelog.py",
+            "tools/package_release.py", "tools/publish_release.py", "tests/tools/package_release_test.py",
+            "tools/collaboration_events.py",
+            "src/version.ccx", "LICENSE", "assets/ccx.svg", "targets/aarch64-linux-lp64.target")
+COLLABORATION_TEST = "tests/tools/collaboration_events_test.py"
+COLLABORATION_DOC = "docs/collaboration/implementer.md"
 sys.path.insert(0, str(ROOT / "tools"))
 from performance_records import measured_tree
 sys.path.insert(0, str(ROOT / "tests" / "tools"))
@@ -31,11 +37,29 @@ class HookRepository(unittest.TestCase):
         self.git("init", "-q")
         self.env["PATH"] = str(self.repo / ".git/bin") + os.pathsep + self.env["PATH"]
         self.select_system("Linux")
-        self.write("README.md", "readme\n")
+        self.write_readme("readme\n")
+        self.write("CHANGELOG.md", "# Change history\n")
         self.write("src/main.c", "int main(void) { return 0; }\n")
-        # The hook runs the record tool of the working tree.
-        for name in TOOLS:
-            self.write(f"tools/{name}", (ROOT / "tools" / name).read_text())
+        self.copy_files(FIXTURES)
+        self.write(COLLABORATION_DOC, "<!-- steps: claim -->\nClaim the task.\n<!-- /steps -->\n")
+        self.write(COLLABORATION_TEST, """\
+from pathlib import Path
+import sys
+
+sys.path.insert(0, 'tools')
+from collaboration_events import read_step_fragments
+
+assert 'claim' in read_step_fragments(Path('docs/collaboration/implementer.md'))
+""")
+
+    def copy_files(self, names):
+        for name in names:
+            target = self.repo / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / name, target)
+
+    def write_readme(self, text):
+        self.write("README.md", '<img src="assets/ccx.svg">\n' + text)
 
     def git(self, *arguments):
         return subprocess.run(["git", "-c", "user.name=test", "-c", "user.email=test@example.invalid", *arguments],
@@ -88,13 +112,13 @@ class HookRepository(unittest.TestCase):
 class PreCommitTest(HookRepository):
     def test_accepts_changes_to_markdown_files_only(self):
         self.commit()
-        self.write("README.md", "changed\n")
+        self.write_readme("changed\n")
         self.write("docs/guide.md", "guide\n")
         self.assertEqual(self.hook(), 0)
 
     def test_refuses_other_changes_without_a_record(self):
         self.commit()
-        self.write("README.md", "changed\n")
+        self.write_readme("changed\n")
         self.write("src/main.c", "int main(void) { return 1; }\n")
         self.assertEqual(self.hook(), 1)
 
@@ -244,8 +268,6 @@ class PreCommitTest(HookRepository):
 
     def test_checks_staged_change_fragments(self):
         self.select_system("Darwin")
-        # The hook runs the change record tool of the working tree.
-        self.write("tools/changelog.py", (ROOT / "tools" / "changelog.py").read_text())
         self.commit()
         self.write("changes/feature.md", "- 未知部分 | 新增 | 内容。\n")
         self.git("add", "-A")
@@ -332,6 +354,81 @@ class MarkdownOnlyCheckTest(HookRepository):
         self.check_changes(1, base="HEAD^")
 
 
+class MarkdownContentTest(HookRepository):
+    def setUp(self):
+        super().setUp()
+        self.write("docs/ci.md", "# CI\n")
+        self.write("changes/fixture.md", "- 文档 | 修复 | 用例。\n")
+        # The staged snapshot must still read Markdown that a release archive would exclude.
+        self.write(".gitattributes", "docs/ci.md export-ignore\n")
+        self.commit()
+
+    def check_actual_markdown(self, path, check, old, replacement):
+        original = (self.repo / path).read_text()
+        self.assertIn(old, original)
+        broken = original.replace(old, replacement, 1)
+        self.write(path, broken)
+        checked = subprocess.run([sys.executable, "tools/check_markdown.py"], cwd=self.repo,
+                                 env=self.env, capture_output=True, text=True)
+        self.assertEqual(checked.returncode, 1, checked.stderr)
+        self.assertIn(f"Markdown checks: {check} failed", checked.stderr)
+        self.git("add", "--", path)
+        self.write(path, original)
+        result = self.staged_hook()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(f"Markdown checks: {check} failed", result.stderr)
+        addition = " 补充。\n" if check == "change fragments" else "\n\n"
+        self.write(path, original.rstrip() + addition)
+        self.git("add", "--", path)
+        self.write(path, broken)
+        result = self.staged_hook()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_document_links(self):
+        self.check_actual_markdown("docs/ci.md", "document links", "# CI", "# CI\n\n[broken](missing-file.md)")
+
+    def test_change_fragments(self):
+        self.check_actual_markdown("changes/fixture.md", "change fragments", "用例。", "")
+
+    def test_collaboration_events(self):
+        self.check_actual_markdown(COLLABORATION_DOC, "collaboration events",
+                                   "<!-- steps: claim -->", "<!-- steps: renamed -->")
+
+    def test_release_packages(self):
+        self.check_actual_markdown("README.md", "release packages", 'src="assets/ccx.svg"',
+                                   'src="assets/./ccx.svg"')
+
+    def test_moving_a_collaboration_document_out_of_its_directory_runs_its_check(self):
+        self.git("config", "diff.renames", "true")
+        self.git("mv", COLLABORATION_DOC, "docs/archived.md")
+        result = self.staged_hook()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("Markdown checks: collaboration events failed", result.stderr)
+
+    def test_removing_the_changelog_runs_the_package_check(self):
+        self.git("rm", "--", "CHANGELOG.md")
+        result = self.staged_hook()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("Markdown checks: release packages failed", result.stderr)
+        self.assertIn("CHANGELOG.md", result.stderr)
+
+    def test_checks_in_the_snapshot_do_not_inherit_the_commit_repository(self):
+        path = self.repo / COLLABORATION_TEST
+        self.write(COLLABORATION_TEST, path.read_text() + """\
+
+import subprocess
+git = subprocess.run(['git', 'rev-parse', '--is-inside-work-tree'], capture_output=True)
+assert git.returncode != 0, 'the staged snapshot inherited a Git repository'
+""")
+        self.git("add", "--", COLLABORATION_TEST)
+        self.record_quality("Linux")
+        git_dir = self.repo / ".git"
+        self.env.update(GIT_DIR=str(git_dir), GIT_INDEX_FILE=str(git_dir / "index"), GIT_WORK_TREE=str(self.repo))
+        result = self.staged_hook()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Checking collaboration events", result.stdout)
+
+
 class QualityRecordTest(HookRepository):
     """The gate records the tree that the hook looks up."""
 
@@ -370,6 +467,44 @@ class QualityRecordTest(HookRepository):
         self.assertIn("system Linux\n", (records / measured).read_text())
         self.assertIn("system Darwin\n", (records / "macos" / measured).read_text())
         self.assertEqual(self.hook(), 0)
+
+    def test_markdown_changes_can_reuse_both_gate_records(self):
+        self.select_system("Darwin")
+        self.commit()
+        self.write("tests/check.sh", "exit 0\n")
+        self.record_pass("Darwin")
+        self.record_pass("Linux")
+        self.write_readme("edited after the gate\n")
+        self.write("docs/guide.md", "# Guide\n")
+        self.assertEqual(self.hook(), 0)
+        self.write("tests/check.sh", "exit 1\n")
+        self.git("add", "-A")
+        result = self.staged_hook()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("has no macOS pass record", result.stderr)
+        self.assertIn("has not passed make quality", result.stderr)
+
+    def test_a_record_cannot_reuse_a_check_of_unstaged_markdown(self):
+        self.select_system("Darwin")
+        self.commit()
+        for name in (COLLABORATION_TEST, COLLABORATION_DOC):
+            path = self.repo / name
+            self.write(name, path.read_text().replace("claim", "claim-task"))
+        working = subprocess.run([sys.executable, "tools/check_markdown.py"], cwd=self.repo,
+                                 env=self.env, capture_output=True, text=True)
+        self.assertEqual(working.returncode, 0, working.stderr)
+        self.record_pass("Darwin")
+        tree = self.record_pass("Linux")
+        self.git("add", "--", COLLABORATION_TEST)
+        staged = self.git("write-tree").strip()
+        self.assertNotEqual(staged, tree)
+        self.assertEqual(measured_tree(staged, repo=self.repo), measured_tree(tree, repo=self.repo))
+        result = self.staged_hook()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("Markdown checks: collaboration events failed", result.stderr)
+        self.git("add", "--", COLLABORATION_DOC)
+        result = self.staged_hook()
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 class MacOSCheckTest(HookRepository):

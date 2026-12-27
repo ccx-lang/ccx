@@ -82,30 +82,16 @@ def hidden(name):
     return any(part.startswith(".") for part in name.split("/")[1:])
 
 
-def fragments(root, tree=None):
-    """Parse the fragments in the working tree, or in the Git tree TREE."""
-    files = {}
-    if tree is None:
-        for path in sorted((root / "changes").glob("*")):
-            name = path.relative_to(root).as_posix()
-            if hidden(name):
-                continue
-            if not path.is_file() or path.is_symlink():
-                raise ChangeError(f"{name}: expected a Markdown change fragment")
-            files[name] = lambda path=path: path.read_text(encoding="utf-8")
-    else:
-        for entry in git(root, "ls-tree", "-r", "-z", tree, "--", "changes/").split("\0")[:-1]:
-            info, name = entry.split("\t", 1)
-            if hidden(name):
-                continue
-            if info.split()[0] not in ("100644", "100755"):
-                raise ChangeError(f"{name}: expected a Markdown change fragment")
-            files[name] = lambda name=name: git(root, "show", f"{tree}:{name}")
+def fragments(root):
+    """Parse the fragments under ROOT."""
     result = {}
-    for name, read in files.items():
-        if not FRAGMENT_NAME.fullmatch(name):
+    for path in sorted((root / "changes").glob("*")):
+        name = path.relative_to(root).as_posix()
+        if hidden(name):
+            continue
+        if not path.is_file() or path.is_symlink() or not FRAGMENT_NAME.fullmatch(name):
             raise ChangeError(f"{name}: expected a Markdown change fragment")
-        result[name] = parse_fragment(name, read())
+        result[name] = parse_fragment(name, path.read_text(encoding="utf-8"))
     return result
 
 
@@ -128,8 +114,8 @@ def preserve_fragments(root, base, previous):
         raise ChangeError("preserve existing change fragments: " + ", ".join(sorted(altered)))
 
 
-def check(root, base, tree=None):
-    pending = fragments(root, tree)
+def check(root, base):
+    pending = fragments(root)
     if base is not None:
         base = fork_point(root, base)
         previous = base_fragment_names(root, base)
@@ -304,9 +290,7 @@ def verify_release(root, version, base=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
-    compared = sub.add_parser("check").add_mutually_exclusive_group()
-    compared.add_argument("--base")
-    compared.add_argument("--tree", help="check the fragments of a Git tree instead of the working tree")
+    sub.add_parser("check").add_argument("--base")
     sub.add_parser("preview")
     sub.add_parser("release").add_argument("version")
     verify = sub.add_parser("verify-release")
@@ -317,7 +301,7 @@ def main():
         if hasattr(args, "version") and not re.fullmatch(VERSION, args.version):
             raise ChangeError("expected X.Y.Z or X.Y.Z-rc.N")
         if args.command == "check":
-            check(ROOT, args.base, args.tree)
+            check(ROOT, args.base)
         elif args.command == "preview":
             print(preview(ROOT))
         elif args.command == "release":

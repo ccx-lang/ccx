@@ -2,8 +2,8 @@
 """Committed performance records.
 
 Each commit that changes src/, targets/ or runtime/ adds one record under performance/records/,
-measured against its parent. The measured tree of a commit is its tree without the top-level
-performance/ directory, so adding the record does not change what was measured. The commands check
+measured against its parent. The measured tree omits the top-level performance/ directory and
+Markdown files at any depth. The commands check
 staged changes (pre-commit), pushed branches (pre-push) and pull requests (CI).
 """
 
@@ -37,18 +37,26 @@ PERF_TITLE = re.compile(r"perf(\([^)]*\))?!?:")
 UNRELATED = "shares no history with origin/main; run git fetch --unshallow origin, or git fetch origin main"
 
 
-def git(*args, repo=None, env=None, input=None):
+def git(*args, repo=None, env=None, input=None, text=True):
     return subprocess.run(["git", *args], cwd=repo, env=env, input=input, check=True, capture_output=True,
-                          text=True).stdout.strip()
+                          text=text).stdout.strip()
 
 
 def measured_tree(treeish, repo=None):
-    """The tree of TREEISH without its top-level performance/ directory."""
-    entries = git("ls-tree", treeish, repo=repo).splitlines()
-    kept = [entry for entry in entries if entry.split("\t", 1)[1] != "performance" or " tree " not in entry]
+    """The tree of TREEISH without its top-level performance/ directory or Markdown files."""
+    entries = git("ls-tree", "-r", "-z", "--full-tree", treeish, repo=repo, text=False).split(b"\0")[:-1]
+    kept = []
+    for entry in entries:
+        mode, _, path = entry.partition(b"\t")
+        if path.startswith(b"performance/") or (path.endswith(b".md") and not mode.startswith(b"160000 ")):
+            continue
+        kept.append(entry + b"\0")
     if len(kept) == len(entries):
         return git("rev-parse", f"{treeish}^{{tree}}", repo=repo)
-    return git("mktree", repo=repo, input="".join(entry + "\n" for entry in kept))
+    with tempfile.TemporaryDirectory() as temporary:
+        env = {**os.environ, "GIT_INDEX_FILE": str(Path(temporary) / "index")}
+        git("update-index", "-z", "--index-info", repo=repo, env=env, input=b"".join(kept), text=False)
+        return git("write-tree", repo=repo, env=env)
 
 
 def content_tree(repo=None):
@@ -176,8 +184,9 @@ def exists(treeish, path, repo=None):
 
 def changes(parent, new, repo=None):
     """(status, path) of every file that differs between PARENT (None: the empty tree) and NEW."""
-    output = git("diff", "--name-status", "--no-renames", parent or EMPTY_TREE, new, repo=repo)
-    return [tuple(line.split("\t", 1)) for line in output.splitlines() if line]
+    output = git("diff", "--name-status", "--no-renames", "-z", parent or EMPTY_TREE, new, repo=repo, text=False)
+    fields = iter(os.fsdecode(output).split("\0")[:-1])
+    return list(zip(fields, fields))
 
 
 def check_change(parent, new, branch, *, staged, require_history, repo=None, amended=None):
@@ -187,7 +196,7 @@ def check_change(parent, new, branch, *, staged, require_history, repo=None, ame
     against AMENDED is accepted as well. The pushed commit is checked against its real parent."""
     label = "staged change" if staged else new[:12]
     status = changes(parent, new, repo)
-    paths = [path for _, path in status]
+    paths = [path for _, path in status if not path.endswith(".md")]
     errors, added = [], []
     for kind, path in status:
         if not path.startswith(RECORD_DIR + "/"):
@@ -267,7 +276,7 @@ def check_range(base, head, branch, repo=None):
         fork = git("merge-base", base, head, repo=repo)
     except subprocess.CalledProcessError:
         return errors + [f"{branch}: {base[:12]} {UNRELATED}"]
-    paths = [path for _, path in changes(fork, head, repo)]
+    paths = [path for _, path in changes(fork, head, repo) if not path.endswith(".md")]
     if (any(path.startswith(CODE_PATHS) for path in paths) and gate_paths(paths, (fork, head), repo)
             and not any(error.endswith(SEPARATE) for error in errors)):
         errors.append(f"{branch}: {SEPARATE}")

@@ -76,7 +76,7 @@ make performance BASE=REV CANDIDATE=REV PERF_ARGS='--case vm'
 
 标题类型为 `perf` 的提交无论在哪个分支，结论都须为 `faster`、`compile_faster` 或 `size_o1`，`release/` 分支除外。提交钩子运行时还没有提交说明，这一项由推送钩子和 CI 检查。
 
-默认运行（候选取工作区且未指定 `--case`）正常结束后，工具把记录写入 `performance/records/<UTC 时间>-<被测 tree 前 12 位>.json`。被测 tree 是提交 tree 去掉顶层 `performance/` 目录后的 tree，工具、钩子和 CI 都按它比较，因此记录与改动放在同一个提交里不会改变被测内容，`make quality` 的通过记录也按被测 tree 登记。记录包含结论、分支、基线提交与被测 tree、候选被测 tree、宿主、种子、各产物每种布局的入口与模块内偏移、每个用例每种布局的逐对耗时、复测、对照、历史对比、编译时间、体积和各编译器的摘要，不含绝对路径。本机的 `build/performance/run-*/report.json` 另外保留每个配对的逐次样本、所在窗口的空闲率和排除原因。中断运行以 130 退出，不写记录，报告保留中断前已测完的配对。
+默认运行（候选取工作区且未指定 `--case`）正常结束后，工具把记录写入 `performance/records/<UTC 时间>-<被测 tree 前 12 位>.json`。被测 tree 是提交 tree 去掉顶层 `performance/` 目录和各级 `.md` 文件后的 tree，工具、钩子和 CI 都按它比较，因此记录与改动放在同一个提交里不会改变被测内容，`make quality` 和 `make check-macos` 的通过记录也按被测 tree 登记。记录包含结论、分支、基线提交与被测 tree、候选被测 tree、宿主、种子、各产物每种布局的入口与模块内偏移、每个用例每种布局的逐对耗时、复测、对照、历史对比、编译时间、体积和各编译器的摘要，不含绝对路径。本机的 `build/performance/run-*/report.json` 另外保留每个配对的逐次样本、所在窗口的空闲率和排除原因。中断运行以 130 退出，不写记录，报告保留中断前已测完的配对。
 
 改动 `src/`、`targets/` 或 `runtime/` 的每个提交都要带上以父提交为基线、以自己为候选的记录，有多份时以最新的一份为准。记录只增不改，未通过的尝试也随后续提交入库：同一基线和候选 tree 之前的运行，包括中断、失败和只测部分用例的运行，都列在报告和记录的 `attempts` 中，其中写过记录的尝试，记录要与决定结论的记录一起提交，否则钩子和 CI 拒绝。分支头提交的记录必须包含历史对比，中间提交可以用 `PERF_ARGS=--skip-history` 节省时间。负载和门禁工具（`benchmarks/`、基准清单引用的测试模块、`tools/performance_*`、`tools/benchmark_pair.py`、`tools/benchmark_loops.py`、`tools/benchmark_bootstrap.py` 和 `tools/hooks/`）的改动不能与代码改动放在同一分支。rebase 后各提交的被测 tree 改变，需要重新运行。修改提交（`git commit --amend`）时，pre-commit 也接受以 `HEAD^` 为基线的记录，推送时则按实际的父提交检查，所以应先 amend，在工作区与 `HEAD` 相同时运行 `make performance`（基线自动取 `HEAD^`），再 amend 加入记录。
 
@@ -106,8 +106,8 @@ Shell 回归入口及共用的 `runner.sh` 位于 `tests/` 根目录。回归输
 | 类别 | 依赖 | 检查 | CI 中的位置 | 本地门禁 |
 | --- | --- | --- | --- | --- |
 | 测试质量 | 源码与测试 | `src/` 与 `runtime/` 的源码行数上限、LLVM 行与分支覆盖率（排除测试源码及其 C 视图）、libFuzzer 与 ASan/UBSan、Clang 结构体布局对拍、预定义源码变异、自举、门禁与协作工具的单元测试 | Linux quality | 运行 |
-| 文档链接 | 文档与源码 | Markdown 文档的相对链接与标题锚点，拒绝行号链接 | 草稿 PR 和纯 Markdown PR 在 Change record 运行，其余在 Linux quality 运行 | `make check` 和门禁运行。只改 Markdown 的提交由提交钩子检查暂存内容的链接 |
-| 变更记录 | 源码与 PR 基线 | 变更片段的格式、保留已有片段及分支新增要求。汇总工具的测试使用临时 Git 仓库 | Change record 校验 PR，Linux quality 运行汇总、打包和安装工具测试 | 校验片段格式并运行工具测试。只改 Markdown 的提交由提交钩子校验暂存的片段 |
+| Markdown 检查 | 仓库 Markdown 和源码 | 文档链接、变更片段格式、事件工具测试和发布包测试，统一由 `tools/check_markdown.py` 运行 | 草稿 PR 和纯 Markdown PR 在 Change record 全部运行，其余在 Linux quality 运行 | `make check` 和门禁运行全部检查。钩子对含非 Markdown 改动的暂存内容运行全部四项。只改 Markdown 时检查链接，并按暂存路径选择其他三项 |
+| 变更记录 | 源码与 PR 基线 | 变更片段的格式、保留已有片段及分支新增要求。汇总工具的测试使用临时 Git 仓库 | Change record 校验 PR，Linux quality 运行汇总和安装工具测试 | 片段格式随 Markdown 检查验证。与基线的比较由 `tools/changelog.py check --base` 执行 |
 | 性能记录 | 源码与 PR 基线 | 改动代码的提交是否带有相符的性能记录、结论是否符合分支和提交类型、记录只增不改，以及代码与门禁改动分开 | Change record 校验 PR 的每个提交 | 提交钩子检查暂存的改动，推送钩子检查推送的分支。性能门禁本身在本机运行，不在 CI 中运行 |
 | 编译器回归 | 被测编译器二进制 | `make check` 的回归脚本，以及 RV64 `virt` 和 Wasm 回归。脚本为全部目标生成产物，核对黄金字节、诊断和运行结果，并在仓库外验证已安装编译器的目标查找 | 每种宿主版各一次：Linux quality 用 Linux 宿主版，macOS check 用 macOS 宿主版。每个 macOS 自举任务用各自的 Stage 3 运行 `make check` 中除 `build/unit` 外的脚本，x86-64 的 Stage 3 经 Rosetta 运行 | 本机宿主版 |
 | 宿主系统行为 | 宿主操作系统 | 运行时模块的文件、内存和进程接口，`ccx test` 的进程隔离、超时、信号、并发和进程组清理 | Linux quality 覆盖 Linux，macOS check 覆盖 macOS。Stage 3 驱动原生单测时，同时覆盖由 CCX 编译的测试驱动 | 本机系统 |
@@ -117,7 +117,7 @@ Shell 回归入口及共用的 `runner.sh` 位于 `tests/` 根目录。回归输
 
 表中的 macOS check、macOS 的自举和原生单测任务以及发布演练只在每周运行和手动运行中执行，PR 的 Compare outputs 只汇总三个 Linux 自举任务的语料。
 
-草稿 PR 还在审核，只运行 Change record：它校验文档链接、变更片段、分支提交和性能记录，其余任务都跳过。审核通过后标为可评审，`ready_for_review` 事件触发一次完整 CI。草稿期间跳过整个 Bootstrap 调用，三个 Linux 自举任务和 Compare outputs 的必需检查因此没有上报，标为可评审后要等完整 CI 上报它们，GitHub 才允许合并。是否为草稿在运行时向 GitHub 查询，重跑草稿期间开始的运行也按 PR 当前的状态执行，查询失败时按已标为可评审处理。
+草稿 PR 还在审核，只运行 Change record：它运行全部 Markdown 检查，并校验变更片段与基线的关系、分支提交和性能记录，其余任务都跳过。审核通过后标为可评审，`ready_for_review` 事件触发一次完整 CI。草稿期间跳过整个 Bootstrap 调用，三个 Linux 自举任务和 Compare outputs 的必需检查因此没有上报，标为可评审后要等完整 CI 上报它们，GitHub 才允许合并。是否为草稿在运行时向 GitHub 查询，重跑草稿期间开始的运行也按 PR 当前的状态执行，查询失败时按已标为可评审处理。
 
 已标为可评审的 PR 只改 Markdown 时，Change record 校验同样的内容，其余任务只上报、不执行。判断以 PR 基线提交和 CI 实际检出的被测提交为准，按原路径和新路径分别计入改名，删除也按原路径计入。基线缺少判断脚本或无法比较时，运行完整 CI。纯 Markdown 路径保留必需检查名称。Linux 自举矩阵逐项上报成功，Linux quality、Windows 执行和 Compare outputs 上报跳过。合并队列、每周运行、手动运行和包含其他文件改动的 PR 沿用完整检查。
 
@@ -149,7 +149,7 @@ x86-64 macOS 的自举、回归和原生单测都在 Apple 芯片上经 Rosetta 
 
 | 检查 | 工作流 | Runner | 平台与执行方式 | 内容 | 超时 | 上传产物 |
 | --- | --- | --- | --- | --- | --- | --- |
-| Change record | CI | `ubuntu-24.04` | 无 | 校验变更片段，普通 PR 保留旧片段并新增片段。所有 PR 均校验分支提交，拒绝合并提交和 `size-opt/` 分支，改动代码的提交须带有相符的性能记录。草稿和纯 Markdown PR 同时校验文档链接。发布分支名须为 `release/vX.Y.Z` 或 `release/vX.Y.Z-rc.N`，还核对同名 tag 是否已存在、源码版本和基线变更，合并标题缺少 PR 编号时经 GitHub API 查询。合并队列检查格式。`main` 要求同名检查通过并禁用 Rebase 合并 | 5 分钟 | 无 |
+| Change record | CI | `ubuntu-24.04` | 无 | 校验变更片段，普通 PR 保留旧片段并新增片段。所有 PR 均校验分支提交，拒绝合并提交和 `size-opt/` 分支，改动代码的提交须带有相符的性能记录。草稿和纯 Markdown PR 运行全部 Markdown 检查。发布分支名须为 `release/vX.Y.Z` 或 `release/vX.Y.Z-rc.N`，还核对同名 tag 是否已存在、源码版本和基线变更，合并标题缺少 PR 编号时经 GitHub API 查询。合并队列检查格式。`main` 要求同名检查通过并禁用 Rebase 合并 | 5 分钟 | 无 |
 | Linux quality | CI | `ubuntu-24.04-arm` | AArch64 原生运行，RV64 和 x86-64 经 QEMU 用户态运行。要求 `riscv64 aarch64 x86_64 clang` 运行器 | 完整 `make quality`：CCX 单元测试、自举工具单元测试、原生单测与 IR 变异、RV64 Linux 执行回归、RV64 `virt` 的 QEMU 系统回归、Wasm 验证与执行、IR 指令回归、九个整数基准的校验值、线程计时和机器码回归、Clang 结构体布局对拍、LLVM 行与分支覆盖率、libFuzzer 与 ASan/UBSan 的 20,000 次输入、预定义源码变异。随后用 Clang 20 构建宿主版，交叉生成 Windows 回归程序 | 30 分钟 | `linux-quality`：门禁日志、覆盖率报告。`windows-x64-programs`：PE 程序及 PDB |
 | macOS check | 本机提交检查。CI 每周和手动运行 | 本机 macOS，或 CI 的 `macos-15`、Xcode 26.1 | ARM64 原生运行，x86-64 经 Rosetta 运行。要求 `macos-arm64 macos-x86_64 clang` 运行器 | `make check-macos` 运行安装器文件锁与中断恢复测试，以及 `CCX_NATIVE_SCOPE=full` 的宿主版 `make check`。通过后登记被测 tree 的 macOS 通过记录 | CI 为 30 分钟 | `macos-check`：检查日志、变异日志 |
 | Windows x64 PE execution | CI，在 Linux quality 之后运行 | `windows-2025` | x64 原生运行 | 运行 Linux quality 生成的 `imports`、`modules`、`mixed`、`dllimport`、`boolean`、`nullptr`、`empty_initializers`、`static_assertions`、`managed-heap` 和 `call-registers`，退出状态须为 42。`call-registers` 覆盖跨调用寄存器与 Windows 展开。`pdb-symbols` 用 DbgHelp 分别在普通查找和仅公共符号模式下，按名称和实际加载地址查找 CCX 与 C 函数，退出状态须为 42。`unreachable` 须以 `STATUS_ILLEGAL_INSTRUCTION` 终止 | 10 分钟 | 无 |

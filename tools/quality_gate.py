@@ -16,7 +16,6 @@ import sys
 import tempfile
 
 import c_view
-import doc_links
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -98,14 +97,6 @@ def check_source_lengths(root=ROOT):
         listing = ", ".join(f"{path} ({lines} lines)" for path, lines in found)
         raise GateError(f"sources over {SOURCE_LIMIT} lines must first be split by responsibility "
                         f"(AGENTS.md, source organization): {listing}")
-
-
-def check_doc_links(root=ROOT):
-    problems = doc_links.check(doc_links.working_tree(root))
-    if problems:
-        listing = "\n".join(str(problem) for problem in problems)
-        raise GateError(f"{len(problems)} broken document link{'s' if len(problems) > 1 else ''} "
-                        f"(tools/doc_links.py):\n{listing}")
 
 
 def executable(program, llvm_bin=None):
@@ -1060,7 +1051,7 @@ def view_flags(views):
 
 def run(args, report):
     check_source_lengths()
-    check_doc_links()
+    command([sys.executable, "tools/check_markdown.py"], report / "markdown.log")
     clang = executable("clang", args.llvm_bin)
     cov = executable("llvm-cov", args.llvm_bin)
     profdata = executable("llvm-profdata", args.llvm_bin)
@@ -1107,16 +1098,14 @@ def run(args, report):
     command([unit], report / "unit.log", env)
     for test in ("tests/tools/bootstrap_linux_test.py", "tests/tools/output_corpus_test.py", "tests/tools/native_scope_test.py",
                  "tests/tools/doc_links_test.py", "tests/tools/pre_commit_test.py", "tests/tools/pre_push_test.py",
-                 "tests/tools/changelog_test.py", "tests/tools/package_release_test.py",
+                 "tests/tools/changelog_test.py",
                  "tests/tools/c_view_test.py", "tests/tools/host_view_parts_test.py", "tests/tools/quality_gate_test.py",
-                 "tests/tools/collaboration_events_test.py",
                  "tests/tools/benchmark_pair_test.py",
                  "tests/tools/performance_verdict_test.py",
                  "tests/tools/performance_build_test.py",
                  "tests/tools/performance_records_test.py",
                  "tests/tools/performance_gate_test.py"):
         command([sys.executable, test], report / "bootstrap-tools.log", env)
-    command([sys.executable, "tools/changelog.py", "check"], report / "bootstrap-tools.log", env)
     command([sys.executable, "tests/tools/install_test.py"], report / "install.log", env)
     invalid_pass_log = report / "invalid-ir-pass.log"
     command([unit, "invalid-ir-pass"], invalid_pass_log, env, expected=1)
@@ -1232,8 +1221,8 @@ def content_tree():
 def record_pass(tree, report=None, *, check_macos=False):
     """Record that TREE passed, for tools/hooks/pre-commit in any worktree of this repository.
 
-    The record names the measured tree, TREE without the top-level performance/ directory, so a
-    performance record that `make performance` adds later keeps the pass."""
+    The record names the measured tree, TREE without Markdown files or the top-level performance/
+    directory, so a Markdown-only edit or a later performance record keeps the pass."""
     from performance_records import measured_tree
     common = git_output("rev-parse", "--git-common-dir")
     if not tree or not common:

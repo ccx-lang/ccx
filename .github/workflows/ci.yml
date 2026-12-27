@@ -62,11 +62,12 @@ jobs:
             markdown_only=true
           fi
           echo "markdown-only=$markdown_only" >> "$GITHUB_OUTPUT"
-      - name: Check change fragments
+      - name: Check change fragments and Markdown
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
           GH_TOKEN: ${{ github.token }}
           HEAD_BRANCH: ${{ github.head_ref }}
+          CHECK_MARKDOWN: ${{ steps.changes.outputs.draft == 'true' || steps.changes.outputs.markdown-only == 'true' }}
         run: |
           if [[ "$HEAD_BRANCH" == release/* ]]; then
             tag=${HEAD_BRANCH#release/}
@@ -74,10 +75,16 @@ jobs:
             [[ "$tag" =~ ^v$number\.$number\.$number(-rc\.$number)?$ ]] ||
               { echo 'Expected a release/vX.Y.Z or release/vX.Y.Z-rc.N branch' >&2; exit 1; }
             python3 tools/changelog.py verify-release --base "$BASE" -- "${tag#v}"
-          elif [ -z "$BASE" ]; then
-            python3 tools/changelog.py check
-          else
-            python3 tools/changelog.py check --base "$BASE"
+            BASE=
+          fi
+          base_args=()
+          if [ -n "$BASE" ]; then
+            base_args=(--base "$BASE")
+          fi
+          if [ "$CHECK_MARKDOWN" = true ]; then
+            python3 tools/check_markdown.py "${base_args[@]}"
+          elif [[ "$HEAD_BRANCH" != release/* ]]; then
+            python3 tools/changelog.py check "${base_args[@]}"
           fi
       - name: Check performance records
         if: github.event_name == 'pull_request'
@@ -96,10 +103,6 @@ jobs:
             tools=$tools/tools
           fi
           python3 "$tools/performance_records.py" check-range --base "$BASE" --head "$HEAD" --branch "$HEAD_BRANCH"
-      - name: Check documentation links
-        if: ${{ !cancelled() && (steps.changes.outputs.draft == 'true' || steps.changes.outputs.markdown-only == 'true') }}
-        run: python3 tools/doc_links.py
-
   linux:
     name: Linux quality
     needs: change-record

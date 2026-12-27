@@ -233,8 +233,8 @@ meta 事实只用于证明运行时检查冗余和改进诊断。消费者要明
 
 ## 提交门禁
 
-- 每次创建 Git 提交前，必须对拟提交内容运行完整的 `make quality` 并通过。门禁按被测内容的 git tree 记录通过结果，启用 `git config core.hooksPath tools/hooks` 后，没有通过记录的暂存内容无法提交。相对 HEAD 只改动 Markdown 文件的提交不需要运行门禁。门禁中读取这些文件的只有文档链接检查和 `changes/` 下的变更片段，所以钩子对这类提交用 `python3 tools/doc_links.py --tree` 检查暂存内容的文档链接，改动片段时再用 `python3 tools/changelog.py check --tree` 校验暂存的片段。完整门禁包括 `src/` 与 `runtime/` 的源码行数上限、Markdown 文档的相对链接与锚点、CCX 单元测试、CCX 原生单元测试与 IR 变异测试、RV64 Linux 执行回归、RV64 `virt` 的 QEMU 系统执行回归、Wasm 独立验证与执行回归、IR 指令回归、Clang 结构体布局对拍、LLVM 行与分支覆盖率、libFuzzer 与 ASan/UBSan 的默认 20,000 次输入，以及预定义的源码变异测试。`make check` 用于日常验证，原生单测默认不含变异得分。
-- 改动 `src/`、`targets/` 或 `runtime/` 的提交还要带上性能记录。运行 `make performance`，把它写入 `performance/records/` 的记录与改动放在同一个提交里。`make quality` 按被测 tree（提交 tree 去掉顶层 `performance/` 目录）登记通过结果，所以加入记录不影响已有的通过记录。提交钩子检查记录与暂存的改动是否相符、结论是否符合分支类型。运行性能门禁期间不要同时启动自己的其他重负载任务，例如 `make quality`。宿主上已有其他程序运行时照常运行门禁，不另设负载门槛等待：门禁按空闲 CPU 少开测量单元或暂停，受负载影响的配对、噪声超限的比较和编译计时在宿主空闲时重测。共用的 1 小时期限到期，或安静宿主上的重测达到次数上限仍不能确定时，判为 `unreliable`。只在判为 `unreliable` 时等宿主空闲后重跑，不结束或暂停其他程序。
+- 每次创建 Git 提交前，必须对拟提交内容运行完整的 `make quality` 并通过。门禁按被测内容的 git tree 记录通过结果，启用 `git config core.hooksPath tools/hooks` 后，没有通过记录的暂存内容无法提交。钩子先用 `tools/check_markdown.py` 检查暂存内容。相对 HEAD 改动任何非 Markdown 文件时，钩子运行全部四项。只改 Markdown 时，钩子检查文档链接，并在改动 `changes/`、协作文档或打包使用的 Markdown 时运行对应检查。纯 Markdown 提交通过这些检查即可提交。完整门禁包括 `src/` 与 `runtime/` 的源码行数上限、四项 Markdown 检查、CCX 单元测试、CCX 原生单元测试与 IR 变异测试、RV64 Linux 执行回归、RV64 `virt` 的 QEMU 系统执行回归、Wasm 独立验证与执行回归、IR 指令回归、Clang 结构体布局对拍、LLVM 行与分支覆盖率、libFuzzer 与 ASan/UBSan 的默认 20,000 次输入，以及预定义的源码变异测试。`make check` 用于日常验证，原生单测默认不含变异得分。
+- 改动 `src/`、`targets/` 或 `runtime/` 中非 Markdown 文件的提交还要带上性能记录。运行 `make performance`，把它写入 `performance/records/` 的记录与改动放在同一个提交里。`make quality` 按被测 tree（提交 tree 去掉顶层 `performance/` 目录和各级 `.md` 文件）登记通过结果，所以加入记录不影响已有的通过记录。提交钩子检查记录与暂存的改动是否相符、结论是否符合分支类型。运行性能门禁期间不要同时启动自己的其他重负载任务，例如 `make quality`。宿主上已有其他程序运行时照常运行门禁，不另设负载门槛等待：门禁按空闲 CPU 少开测量单元或暂停，受负载影响的配对、噪声超限的比较和编译计时在宿主空闲时重测。共用的 1 小时期限到期，或安静宿主上的重测达到次数上限仍不能确定时，判为 `unreliable`。只在判为 `unreliable` 时等宿主空闲后重跑，不结束或暂停其他程序。
 - 本地缺少 LLVM、QEMU 或 Wasm 验证与运行工具时，先补齐验证环境或在具备工具的环境中验证同一份改动。门禁失败或缺项时先保留改动，完成验证后再提交。提交前如有修改，重新运行门禁。实际命令和报告目录见 [docs/design/compiler.md](docs/design/compiler.md#开发门禁)。
 - 在 macOS 上提交时，钩子还要求同一份内容有 macOS 通过记录，纯 Markdown 提交除外。把门禁放在 Linux 虚拟机或容器中时，先在 macOS 上运行 `make check-macos`，通过后再运行 `make quality`。在 macOS 上运行的 `make quality` 同时提供两种通过记录。未标注系统的旧记录只算门禁通过。命令见[在本机验证 macOS](docs/design/compiler.md#在本机验证-macos)。没有 Mac 可用时，在 PR 正文中写明。
 - 在隔离环境运行门禁时，从拟提交的 Git tree 导出到干净目录，并在运行前核对两端的树哈希。覆盖复制源码会遗漏删除操作，使重命名前的文件继续参与测试。
@@ -244,7 +244,7 @@ meta 事实只用于证明运行时检查冗余和改进诊断。消费者要明
 
 ## 推送与 PR
 
-每项改动在功能分支上进行，经 PR 合入 `main`。普通 PR 在 `changes/` 新增一个 Markdown 变更片段，按 `- 部分 | 类型 | 内容` 记录改动，并保留目标分支已有的所有片段。合并日期和 PR 编号由发布工具取得。仓库及 `main` 的 Ruleset 只允许 GitHub merge commit 和 squash merge，合并时保留提交标题中的 PR 编号。提交前可用 `python3 tools/changelog.py check --base origin/main` 检查。发布分支 `release/vX.Y.Z` 或 `release/vX.Y.Z-rc.N` 按[发布规则](docs/release.md#变更记录)验证，免加片段。预发布保留已有片段，正式发布将片段汇总进版本小节后移除。草稿 PR 的推送只运行 Change record。PR 标为可评审后，CI 在每次推送时验证分支最新提交与 `main` 合并后的结果。macOS 任务和发布演练不在 PR 中运行，每周六对 `main` 运行一次。GitHub 的 macOS runner 很难分配到，macOS 上的问题要在本机开发和审核时解决：实现者提交前运行 macOS check，PR 改动 Mach-O、macOS 使用的运行时和目标描述或 `bootstrap-macos.ccx` 时，审核者在本机运行 macOS 自举和 x86-64 完整原生单测，命令见[在本机验证 macOS](docs/design/compiler.md#在本机验证-macos)。不为此手动运行完整 CI，没有 Mac 可用时才用 `gh workflow run ci.yml --ref BRANCH` 手动运行。各任务的平台、内容、超时和产物见 [CI 测试矩阵](docs/ci.md)。新增、移动或删除检查时，按[检查分类与放置](docs/ci.md#检查分类与放置)确定它在本地门禁和 CI 中的位置，不得减少原有覆盖。
+每项改动在功能分支上进行，经 PR 合入 `main`。普通 PR 在 `changes/` 新增一个 Markdown 变更片段，按 `- 部分 | 类型 | 内容` 记录改动，并保留目标分支已有的所有片段。合并日期和 PR 编号由发布工具取得。仓库及 `main` 的 Ruleset 只允许 GitHub merge commit 和 squash merge，合并时保留提交标题中的 PR 编号。提交前可用 `python3 tools/changelog.py check --base origin/main` 检查。发布分支 `release/vX.Y.Z` 或 `release/vX.Y.Z-rc.N` 按[发布规则](docs/release.md#变更记录)验证，免加片段。预发布保留已有片段，正式发布将片段汇总进版本小节后移除。草稿 PR 和纯 Markdown PR 只在 Change record 运行实际检查，包括 `tools/check_markdown.py` 的全部检查。含其他改动的 PR 标为可评审后，CI 在每次推送时验证分支最新提交与 `main` 合并后的结果。macOS 任务和发布演练不在 PR 中运行，每周六对 `main` 运行一次。GitHub 的 macOS runner 很难分配到，macOS 上的问题要在本机开发和审核时解决：实现者提交前运行 macOS check，PR 改动 Mach-O、macOS 使用的运行时和目标描述或 `bootstrap-macos.ccx` 时，审核者在本机运行 macOS 自举和 x86-64 完整原生单测，命令见[在本机验证 macOS](docs/design/compiler.md#在本机验证-macos)。不为此手动运行完整 CI，没有 Mac 可用时才用 `gh workflow run ci.yml --ref BRANCH` 手动运行。各任务的平台、内容、超时和产物见 [CI 测试矩阵](docs/ci.md)。新增、移动或删除检查时，按[检查分类与放置](docs/ci.md#检查分类与放置)确定它在本地门禁和 CI 中的位置，不得减少原有覆盖。
 
 推送钩子 `tools/hooks/pre-push` 检查推送分支从与 `origin/main` 的分叉点起的每个提交：改动代码的提交须带有相符的性能记录，结论符合分支类型，`perf` 类型提交的结论须为 `faster`、`compile_faster` 或 `size_o1`，分支头提交的记录包含历史对比。钩子拒绝推送 `size-opt/` 分支、合并提交，以及同时改动代码和负载或门禁工具（`benchmarks/`、基准清单引用的测试模块、`tools/performance_*`、`tools/benchmark_pair.py`、`tools/benchmark_loops.py`、`tools/benchmark_bootstrap.py` 和 `tools/hooks/`）的分支。CI 的 Change record 任务用 PR 基线修订版中的检查工具运行同样的检查，`--no-verify` 只能跳过本地钩子。
 
@@ -254,7 +254,7 @@ PR 标题遵循[提交标题格式](#提交格式与规范)，只写一个主范
 
 | CI 任务 | 内容 |
 | --- | --- |
-| Change record | 校验 PR 的变更片段和代码提交的性能记录，发布分支另验版本和发布说明 |
+| Change record | 校验 PR 的变更片段和代码提交的性能记录，草稿和纯 Markdown PR 运行全部 Markdown 检查，发布分支另验版本和发布说明 |
 | Release rehearsal | 每周和手动运行：自举和输出比对通过后打包五个 Stage 3，并在对应平台验证归档 |
 | Linux quality | AArch64 Ubuntu 上的完整 `make quality`，RV64 与 x86-64 产物经 QEMU 用户态运行 |
 | macOS check | 每周和手动运行：两个 Mach-O 目标的 `make check`，x86-64 经 Rosetta 运行 |
