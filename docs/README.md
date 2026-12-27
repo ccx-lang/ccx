@@ -20,3 +20,4 @@
 | [release.md](release.md) | 流程 | 版本号、变更记录和发布步骤 |
 | [ci.md](ci.md) | 流程 | CI 测试矩阵、检查分类与放置、本机性能门禁 |
 | [collaboration/](collaboration/README.md) | 流程 | 角色分工下的任务交接：共同约定、状态标签，以及开发主管、实现者和审核者各自的规则 |
+| [collaboration/idle-prompts.md](collaboration/idle-prompts.md) | 流程 | 开发主管的空闲提示及处理方向 |

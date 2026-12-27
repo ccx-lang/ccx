@@ -53,6 +53,14 @@ Issue 或 PR 加上 `status:blocked` 时，读评论中写明的原因，能裁�
 状态标签加在了不适用的事项上，例如 `status:review` 加在 Issue 上，不需要处理。
 <!-- /steps -->
 
+## 空闲时
+
+监听一段时间没有事件时，会给出一条[空闲提示](idle-prompts.md)。
+
+<!-- steps: idle -->
+手上有没做完的事时接着做，忽略这条提示。否则先运行 `python3 tools/collaboration_events.py lead pending`，有漏掉的事项先处理，再按提示做。其他角色的门禁运行期间，自己和子 Agent 都不运行构建和测试等重负载。发现的问题由主管复现确认，再按 `docs/collaboration/lead.md` 的「排期」开 Issue 记录，不打断正在进行的任务。没有值得做的就结束，不凑数。
+<!-- /steps -->
+
 ## 写 Issue
 
 使用[任务模板](../../.github/ISSUE_TEMPLATE/task.md)。
