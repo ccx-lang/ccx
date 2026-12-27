@@ -8,8 +8,7 @@ are refused: they go stale as soon as the code above them moves. Text in fenced 
 spans is not read. Indented code blocks are read like other text, because they cannot be told apart
 from continued list items without a full Markdown parser.
 
-Without --tree the tool reads the working tree, leaving out files that Git ignores; with --tree it
-reads a Git tree, such as the staged tree of a commit."""
+In a Git checkout the tool reads tracked files and untracked files that Git does not ignore."""
 
 import argparse
 from dataclasses import dataclass
@@ -88,23 +87,6 @@ def working_tree(root):
             base = Path(directory).relative_to(root).as_posix()
             files.update(name if base == "." else f"{base}/{name}" for name in names)
     return Tree(files, lambda path: (root / path).read_text(encoding="utf-8"))
-
-
-def git_tree(root, tree):
-    """The files of the Git tree TREE in the repository at ROOT."""
-    files = [name for name in git(root, "ls-tree", "-r", "-z", "--name-only", tree).decode().split("\0") if name]
-    documents = [path for path in files if path.endswith(".md")]
-    texts = {}
-    if documents:
-        output = subprocess.run(["git", "cat-file", "--batch"], cwd=root, check=True, capture_output=True,
-                                input="".join(f"{tree}:{path}\n" for path in documents).encode()).stdout
-        offset = 0
-        for path in documents:
-            header_end = output.index(b"\n", offset)
-            size = int(output[offset:header_end].split()[2])
-            texts[path] = output[header_end + 1:header_end + 1 + size].decode("utf-8")
-            offset = header_end + 1 + size + 1
-    return Tree(files, texts.__getitem__)
 
 
 def without_code_spans(text):
@@ -280,10 +262,8 @@ def problem(tree, document, target, anchors_of):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("root", nargs="?", default=str(ROOT), help="repository directory (default: this repository)")
-    parser.add_argument("--tree", help="check this Git tree of the repository instead of its working tree")
     args = parser.parse_args(argv)
-    tree = git_tree(args.root, args.tree) if args.tree else working_tree(args.root)
-    problems = check(tree)
+    problems = check(working_tree(args.root))
     for found in problems:
         print(found, file=sys.stderr)
     if problems:

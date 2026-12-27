@@ -84,6 +84,6 @@ python3 tools/collaboration_events.py ROLE watch --codex   # 把需要处理的�
 `main` 要求分支与它同步才能合并。Change record 检查和推送钩子拒绝含合并提交的功能分支。GitHub 的 Update branch 要么产生合并提交，要么在服务器上变基而绕过本地门禁和性能记录，所以不使用。PR 落后于 `main` 而不能合并，或与 `main` 冲突时：
 
 1. 主管在 PR 中说明需要同步，PR 已是可评审状态时先转回草稿，标签改为 `status:changes`。
-2. 实现者把分支变基到最新的 `main`。对实现者来说，这是「不改写已审核的提交」的唯一例外。改动代码的提交按 AGENTS.md 重跑门禁并补入新的性能记录，再用 `git push --force-with-lease` 推送。
+2. 实现者把分支变基到最新的 `main`。对实现者来说，这是「不改写已审核的提交」的唯一例外。`main` 新合入的内容只有 Markdown 文件时，变基后原有的完整门禁、macOS 检查和性能记录继续有效，直接使用原记录并检查暂存的 Markdown。合入其他文件改动时按 AGENTS.md 重跑门禁，需要性能记录的提交补入新记录。完成后用 `git push --force-with-lease` 推送。
 3. 实现者在 PR 中贴出变基前后的头提交和 `git range-diff` 的摘要，说明冲突怎样解决，正文中的性能结论随新记录更新，再把标签改回 `status:review`。变基后性能结论不再符合分支类型而无法推送时，标签改为 `status:blocked` 并说明，由主管决定后续。
 4. `range-diff` 中除新增的性能记录外只有上下文变化时，不必复审，主管核对新记录的结论后，按[放行与合并](lead.md#放行与合并)重新放行。出现冲突解决或其他内容变化时，主管派审核者只复审这些差异。

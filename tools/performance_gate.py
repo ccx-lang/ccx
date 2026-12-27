@@ -196,7 +196,7 @@ class Workspace:
         return records.git("branch", "--show-current", repo=self.root)
 
     def compiler(self, rev):
-        # Key the build by the measured tree, so revisions that differ only in records share it.
+        # Revisions that differ only in Markdown or performance records share a build.
         tree = self.measured(rev)
         name = f"{rev} ({tree[:12]})"
         compiler = build.build_compiler(tree, self.cache, self.target, name)

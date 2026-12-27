@@ -70,8 +70,30 @@ class MeasuredTreeTest(Repository):
 
     def test_measured_tree_keeps_a_nested_performance_directory(self):
         plain = self.commit({"src/a.ccx": "a"})
-        nested = self.commit({"docs/performance/x.md": "x"})
+        nested = self.commit({"docs/performance/x.json": "x"})
         self.assertNotEqual(measured_tree(plain, repo=self.repo), measured_tree(nested, repo=self.repo))
+
+    def test_markdown_changes_share_a_tree_from_any_directory(self):
+        plain = self.commit({"src/a.ccx": "a", "README.md": "old", "docs/deleted.md": "gone"})
+        (self.repo / "docs/deleted.md").unlink()
+        edited = self.commit({"README.md": "new", "docs/指南\t.md": "added", "new.md": "added"})
+        measured = measured_tree(plain, repo=self.repo)
+        self.assertEqual(measured_tree(edited, repo=self.repo), measured)
+        self.assertEqual(measured_tree(edited, repo=self.repo / "docs"), measured)
+        self.assertEqual(self.git("ls-tree", "-r", "--name-only", measured), "src/a.ccx")
+
+    def test_measured_tree_keeps_other_files_and_detects_source_renames(self):
+        plain = self.commit({"src/a.ccx": "a", "LICENSE": "before", ".github/ci.yml": "before"})
+        measured = measured_tree(plain, repo=self.repo)
+        for name in ("LICENSE", ".github/ci.yml", "docs/image.png", "docs/NOTE.MD", "performance"):
+            with self.subTest(name=name):
+                self.git("checkout", "-q", "--detach", plain)
+                edited = self.commit({name: "changed"})
+                self.assertNotEqual(measured_tree(edited, repo=self.repo), measured)
+        self.git("checkout", "-q", "--detach", plain)
+        self.git("mv", "src/a.ccx", "src/a.md")
+        renamed = self.commit({})
+        self.assertNotEqual(measured_tree(renamed, repo=self.repo), measured)
 
 
 class WorkloadPathsTest(Repository):

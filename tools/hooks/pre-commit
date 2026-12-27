@@ -1,21 +1,15 @@
 #!/bin/sh
 # Require quality, a macOS check on Darwin, and a performance record for code changes.
-# The gates record the measured tree, the staged tree without the top-level
-# performance/ directory, so the record that `make performance` adds afterwards keeps the pass.
-# A commit that changes only Markdown files needs no gate run. Of the gate's checks only the document
-# links and the change fragments in changes/ read these files, so the hook checks the links of the
-# staged tree and the staged fragments itself.
+# The gates record the measured tree, which omits Markdown and the top-level performance/ directory.
+# The Markdown checks run on the staged snapshot before the hook looks for gate records.
 # Enable with `git config core.hooksPath tools/hooks`; `git commit --no-verify` skips the check.
 set -eu
 tree=$(git write-tree)
+python3 -B tools/check_markdown.py --staged "$tree"
 # Both paths of a renamed file count, whatever the rename settings, so renaming a source to
 # Markdown still needs a record.
 if git rev-parse -q --verify HEAD > /dev/null &&
     [ -z "$(git diff --cached --name-only --no-renames HEAD -- . ':(exclude)*.md')" ]; then
-    python3 -B tools/doc_links.py --tree "$tree" || exit 1
-    if [ -n "$(git diff --cached --name-only --no-renames HEAD -- changes/)" ]; then
-        python3 tools/changelog.py check --tree "$tree" || exit 1
-    fi
     exit 0
 fi
 if ! system=$(uname -s) || [ -z "$system" ]; then

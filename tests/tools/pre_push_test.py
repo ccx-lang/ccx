@@ -139,6 +139,35 @@ class PrePushTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(sha[:12], result.stderr)
 
+    def test_rebase_reuses_record_when_main_changes_only_markdown(self):
+        self.code_commit(record="faster")
+        [record] = (self.repo / "performance/records").glob("*.json")
+        original = record.read_bytes()
+        for filename, expect in (("src/指南.md", 0), ("docs/other.txt", 1)):
+            with self.subTest(filename=filename):
+                self.git("checkout", "-q", "main")
+                self.write(filename, "new baseline\n")
+                self.git("add", "-A")
+                self.git("commit", "-qm", "advance main")
+                self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+                self.git("checkout", "-q", "topic")
+                self.git("rebase", "main")
+                self.assertEqual(record.read_bytes(), original)
+                direct = subprocess.run([sys.executable, "tools/performance_records.py", "check-range", "--base",
+                                         "main", "--head", "HEAD", "--branch", "perf/x"], cwd=self.repo,
+                                        env=self.env, capture_output=True, text=True)
+                for result in (direct, self.push("perf/x")):
+                    self.assertEqual(result.returncode, expect, result.stderr)
+                    if expect:
+                        self.assertIn("no performance record", result.stderr)
+
+    def test_markdown_in_source_directories_needs_no_performance_record(self):
+        self.write("src/指南.md", "guide\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "document source")
+        result = self.push("docs/x")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_records_are_append_only(self):
         self.code_commit(record="faster")
         [path] = (self.repo / "performance" / "records").glob("*.json")

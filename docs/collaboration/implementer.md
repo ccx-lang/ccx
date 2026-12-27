@@ -28,7 +28,7 @@ Issue 带子任务列表时，从第一个未勾选且没有开放 PR 的子任�
 <!-- /steps -->
 
 <!-- steps: check-comments -->
-每次启动门禁之前，以及门禁通过后、推送和回复之前，各运行一次 `python3 tools/collaboration_events.py implementer pending`，先读完并处理列出的新评论。出现回退 Issue 时先做回退。启动门禁之前还要 `git fetch`，`main` 有新提交时先变基，否则合并前要重跑门禁。PR 已经审核过时，变基照 `docs/collaboration/README.md` 的「与 main 同步」第 2、3 条做。门禁因主机繁忙等原因要等很久时，在 Issue 中评论一次在等什么、怎样继续，免得被当成停住了。
+每次启动门禁之前，以及门禁通过后、推送和回复之前，各运行一次 `python3 tools/collaboration_events.py implementer pending`，先读完并处理列出的新评论。出现回退 Issue 时先做回退。启动门禁之前还要 `git fetch`，`main` 有新提交时先变基。`main` 只合入 Markdown 时，已有的门禁和性能记录继续有效。PR 已经审核过时，变基照 `docs/collaboration/README.md` 的「与 main 同步」第 2、3 条做。门禁因主机繁忙等原因要等很久时，在 Issue 中评论一次在等什么、怎样继续，免得被当成停住了。
 <!-- /steps -->
 
 <!-- steps: open-pr -->

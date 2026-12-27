@@ -87,18 +87,6 @@ class ChangelogTest(unittest.TestCase):
         self.write("changes/.added.md.swp", "swap")
         changelog.check(self.root, base)
 
-    def test_check_staged_tree(self):
-        self.write("changes/staged.md", "- wrong | 修复 | 内容\n")
-        self.write("changes/.hidden.md", "- wrong | 修复 | 内容\n")
-        self.git("add", ".")
-        tree = self.git("write-tree").strip()
-        self.write("changes/staged.md", "- 文档 | 修复 | 内容。\n")
-        changelog.check(self.root, None)
-        with self.assertRaisesRegex(changelog.ChangeError, "staged.md:1: unknown part"):
-            changelog.check(self.root, None, tree)
-        self.git("add", ".")
-        changelog.check(self.root, None, self.git("write-tree").strip())
-
     def test_check_compares_with_the_fork_point(self):
         self.integrate()
         self.git("branch", "behind")

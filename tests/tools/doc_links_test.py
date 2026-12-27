@@ -146,22 +146,6 @@ class TreeTest(Documents):
         return subprocess.run(["git", "-c", "user.name=test", "-c", "user.email=test@example.invalid", *arguments],
                               cwd=self.root, env=environment, check=True, capture_output=True, text=True).stdout
 
-    def test_a_git_tree_counts_its_own_files_and_text(self):
-        self.git("init", "-q")
-        self.write("b.md", "# 标题\n")
-        self.write("a.md", "[乙](b.md#标题)\n")
-        self.git("add", "-A")
-        tree = self.git("write-tree").strip()
-        # The working tree changes after staging: the tree still holds the old text and b.md.
-        (self.root / "b.md").unlink()
-        self.write("a.md", "[缺失](missing.md)\n")
-        self.write("c.md", "[缺失](missing.md)\n")
-        self.assertEqual([str(problem) for problem in doc_links.check(doc_links.git_tree(self.root, tree))], [])
-        self.write("d.md", "[乙](b.md)\n")
-        self.git("add", "d.md")
-        tree = self.git("write-tree").strip()
-        self.assertEqual([str(problem) for problem in doc_links.check(doc_links.git_tree(self.root, tree))], [])
-
     def test_a_git_work_tree_leaves_out_ignored_files(self):
         self.git("init", "-q")
         self.write(".gitignore", "build/\n")
