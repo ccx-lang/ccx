@@ -377,6 +377,16 @@ static int coverage_division(const types::Operation *op, types::int64_t a, types
     return 1;
 }
 
+static int fold_scalar_operands(const types::Operation *op, types::int64_t lhs, types::int64_t rhs,
+                                types::int64_t *answer)
+{
+    types::Operation folded = *op;
+    folded.args[0].name[0] = folded.args[1].name[0] = 0;
+    folded.args[0].data.integer = lhs;
+    folded.args[1].data.integer = rhs;
+    return abi::ir_fold_operation(&folded, answer) || coverage_division(op, lhs, rhs, answer);
+}
+
 /* Evaluate a source condition using only literal operands and pure scalar IR operations.
    A small budget bounds work for long expressions and shared definitions. */
 static int coverage_constant(const types::Function *f, const types::Value *value,
@@ -399,11 +409,7 @@ static int coverage_constant(const types::Function *f, const types::Value *value
     if (!coverage_constant(f, &op->args[0], &lhs, budget) ||
         (op->kind != types::CAST && !coverage_constant(f, &op->args[1], &rhs, budget)))
         return 0;
-    types::Operation folded = *op;
-    folded.args[0].name[0] = folded.args[1].name[0] = 0;
-    folded.args[0].data.integer = lhs;
-    folded.args[1].data.integer = rhs;
-    return abi::ir_fold_operation(&folded, answer) || coverage_division(op, lhs, rhs, answer);
+    return fold_scalar_operands(op, lhs, rhs, answer);
 }
 
 static int coverage_truth(Frontend *c, Expr expr, types::Value value)

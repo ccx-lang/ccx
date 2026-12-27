@@ -33,56 +33,101 @@ static void reject_bound(Frontend *c, source::Location loc, const char *message)
         queue_bound(c, (BoundError){loc, message, (unsigned)c->block});
 }
 
-static int bound_condition(const types::Function *fn, const types::Value *value,
-                           const unsigned char *reachable, unsigned *budget)
-{
-    types::int64_t literal;
-    if (coverage_constant(fn, value, &literal, budget))
-        return literal ? COVERAGE_NONZERO : COVERAGE_ZERO;
-    if (!*budget)
-        return COVERAGE_DYNAMIC;
-    int id = abi::ir_value(fn, value->name);
-    if (id < 0 || fn->def[id].block < 0)
-        return COVERAGE_DYNAMIC;
-    int operation = fn->def[id].order;
-    if (operation >= 0) {
-        const types::Operation *op = &fn->op[operation];
-        if (op->kind != types::COMPARE || op->args[1].name[0] || op->args[1].data.integer)
-            return COVERAGE_DYNAMIC;
-        if (abi::strcmp(op->name, "eq") && abi::strcmp(op->name, "ne"))
-            return COVERAGE_DYNAMIC;
-        int truth = bound_condition(fn, &op->args[0], reachable, budget);
-        if (truth && op->name[0] == 'e')
-            return truth == COVERAGE_ZERO ? COVERAGE_NONZERO : COVERAGE_ZERO;
-        return truth;
-    }
+enum { BOUND_TRUTH, BOUND_VALUE, BOUND_CONSTANT_OPERANDS };
 
-    /* Logical and conditional expressions join through block parameters.
-       Consider only incoming values from predecessors that can execute. */
-    unsigned join = (unsigned)fn->def[id].block;
-    unsigned argument = (unsigned)id - fn->block[join].param_base;
-    int result = COVERAGE_DYNAMIC;
+typedef struct {
+    const types::Function *fn;
+    const unsigned char *reachable;
+    const types::uint16_t *selectors;
+} BoundFlow;
+
+static int bound_value(const BoundFlow *flow, const types::Value *value, int mode,
+                       types::int64_t *answer, unsigned *budget);
+
+/* A source expression join is constant only when its selector and all
+   operands are constant. This test also visits arms that will be skipped. */
+static int bound_merge(const BoundFlow *flow, unsigned join, unsigned argument, int mode,
+                       types::int64_t *answer, unsigned *budget)
+{
+    const types::Function *fn = flow->fn;
+    int operands = mode == BOUND_CONSTANT_OPERANDS;
+    if (operands) {
+        unsigned selector = flow->selectors[join];
+        if (!selector || !bound_value(flow, &fn->op[selector - 1].args[0], mode, answer, budget))
+            return 0;
+    }
+    int found = 0;
     for (unsigned b = 0; b < fn->blocks; ++b) {
         const types::Block *block = &fn->block[b];
-        if (!reachable[b] || block->end <= block->first)
+        if ((!operands && !flow->reachable[b]) || block->end <= block->first)
             continue;
         const types::Operation *term = &fn->op[block->end - 1];
         if (term->kind != types::BR || term->payload.edges[0].block != join + 1)
             continue;
         const types::Edge *edge = &term->payload.edges[0];
-        if (argument >= edge->argc)
-            return COVERAGE_DYNAMIC;
-        int truth = bound_condition(fn, &edge->args[argument], reachable, budget);
-        if (!truth || (result && result != truth))
-            return COVERAGE_DYNAMIC;
-        result = truth;
+        types::int64_t incoming;
+        if (argument >= edge->argc || !bound_value(flow, &edge->args[argument], mode, &incoming, budget))
+            return 0;
+        if (!operands && found && *answer != incoming)
+            return 0;
+        *answer = incoming;
+        found = 1;
     }
-    return result;
+    return found;
 }
 
-static void bound_reachable(const types::Function *fn, const unsigned char *previous,
-                            unsigned char *visited)
+static int bound_value(const BoundFlow *flow, const types::Value *value, int mode,
+                       types::int64_t *answer, unsigned *budget)
 {
+    if (!value->name[0]) {
+        *answer = mode == BOUND_TRUTH ? value->data.integer != 0 : value->data.integer;
+        return 1;
+    }
+    if (!*budget)
+        return 0;
+    --*budget;
+    const types::Function *fn = flow->fn;
+    int id = abi::ir_value(fn, value->name);
+    if (id < 0 || fn->def[id].block < 0)
+        return 0;
+    const types::Definition *def = &fn->def[id];
+    if (def->order < 0)
+        return bound_merge(flow, (unsigned)def->block,
+                           (unsigned)id - fn->block[def->block].param_base, mode, answer, budget);
+    const types::Operation *op = &fn->op[def->order];
+    if (op->kind != types::BINARY && op->kind != types::COMPARE && op->kind != types::CAST)
+        return 0;
+    if (mode == BOUND_TRUTH) {
+        /* Keep the existing truth-only shortcut, including for a skipped
+           variable operand. Other operators need the full constant value. */
+        if (op->kind == types::COMPARE && !op->args[1].name[0] && !op->args[1].data.integer &&
+            (!abi::strcmp(op->name, "eq") || !abi::strcmp(op->name, "ne"))) {
+            if (!bound_value(flow, &op->args[0], BOUND_TRUTH, answer, budget))
+                return 0;
+            if (op->name[0] == 'e')
+                *answer = !*answer;
+            return 1;
+        }
+        if (!bound_value(flow, value, BOUND_CONSTANT_OPERANDS, answer, budget) ||
+            !bound_value(flow, value, BOUND_VALUE, answer, budget))
+            return 0;
+        *answer = *answer != 0;
+        return 1;
+    }
+    types::int64_t lhs, rhs = 0;
+    if (!bound_value(flow, &op->args[0], mode, &lhs, budget) ||
+        (op->kind != types::CAST && !bound_value(flow, &op->args[1], mode, &rhs, budget)))
+        return 0;
+    if (mode == BOUND_CONSTANT_OPERANDS) {
+        *answer = 0;
+        return 1;
+    }
+    return fold_scalar_operands(op, lhs, rhs, answer);
+}
+
+static void bound_reachable(const BoundFlow *flow, unsigned char *visited)
+{
+    const types::Function *fn = flow->fn;
     abi::memset(visited, 0, types::MAX_BLOCKS);
     visited[0] = 1;
     unsigned queue[types::MAX_BLOCKS] = {0}, count = 1;
@@ -94,10 +139,12 @@ static void bound_reachable(const types::Function *fn, const unsigned char *prev
         unsigned first = 0, end = term->kind == types::BR ? 1 : 0;
         if (term->kind == types::CBR) {
             unsigned budget = NESTING_LIMIT;
-            int truth = bound_condition(fn, &term->args[0], previous, &budget);
+            types::int64_t truth;
+            int known = coverage_constant(fn, &term->args[0], &truth, &budget);
+            budget = NESTING_LIMIT;
             end = 2;
-            if (truth) {
-                first = truth == COVERAGE_NONZERO ? 0 : 1;
+            if (known || bound_value(flow, &term->args[0], BOUND_TRUTH, &truth, &budget)) {
+                first = truth ? 0 : 1;
                 end = first + 1;
             }
         }
@@ -119,10 +166,11 @@ static void finish_bounds(Frontend *c)
     if (!checks->count)
         return;
     unsigned char previous[types::MAX_BLOCKS], visited[types::MAX_BLOCKS];
+    BoundFlow flow = {c->fn, previous, checks->selectors};
     abi::memset(visited, 1, sizeof visited);
     do {
         abi::memcpy(previous, visited, sizeof previous);
-        bound_reachable(c->fn, previous, visited);
+        bound_reachable(&flow, visited);
     } while (abi::memcmp(previous, visited, sizeof previous));
     for (unsigned i = 0; i < checks->count; ++i) {
         const BoundError *error = &checks->errors[i];
