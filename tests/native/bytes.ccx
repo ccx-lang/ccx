@@ -4,6 +4,7 @@ import runtime.bytes as bytes;
 
 extern "C" void *ccx_runtime_memmove(void *dest, const void *src, unsigned long size);
 extern "C" int ccx_runtime_memcmp(const void *a, const void *b, unsigned long size);
+extern "C" unsigned ccx_diagnostic_detail_chunk(const char **text, char *out, unsigned capacity);
 
 #test
 #mutate[module bytes, comparison]
@@ -26,4 +27,70 @@ void moves_overlapping_bytes(void)
     assert(ccx_runtime_memcmp(data, "aabcdf", sizeof data) == 0);
     assert(ccx_runtime_memmove(data, data + 1, 5) == data);
     assert(ccx_runtime_memcmp(data, "abcdff", sizeof data) == 0);
+}
+
+static void expect_detail(const char *text, const char *expected)
+{
+    char actual[32] = {0};
+    unsigned length = 0;
+    while (expected[length])
+        ++length;
+    assert(ccx_diagnostic_detail_chunk(&text, actual, sizeof actual) == length);
+    assert(!*text);
+    for (unsigned i = 0; i < length; ++i)
+        assert(actual[i] == expected[i]);
+}
+
+#test
+#mutate[module bytes, comparison]
+void escapes_diagnostic_control_boundaries(void)
+{
+    expect_detail("\x01", "\\x01");
+    expect_detail("\x1F", "\\x1F");
+    expect_detail("\n\t", "\\n\\t");
+    expect_detail(" ~", " ~");
+    expect_detail("\x7F", "\\x7F");
+    expect_detail("\xC2\x80", "\\u0080");
+    expect_detail("\xC2\x9F", "\\u009F");
+    expect_detail("\xC2\xA0", "\xC2\xA0");
+    expect_detail("\xD8\x9B", "\xD8\x9B");
+    expect_detail("\xD8\x9C", "\\u061C");
+    expect_detail("\xD8\x9D", "\xD8\x9D");
+    expect_detail("\xE2\x80\x8D", "\xE2\x80\x8D");
+    expect_detail("\xE2\x80\x8E", "\\u200E");
+    expect_detail("\xE2\x80\x8F", "\\u200F");
+    expect_detail("\xE2\x80\x90", "\xE2\x80\x90");
+    expect_detail("\xE2\x80\xA9", "\xE2\x80\xA9");
+    expect_detail("\xE2\x80\xAA", "\\u202A");
+    expect_detail("\xE2\x80\xAE", "\\u202E");
+    expect_detail("\xE2\x80\xAF", "\xE2\x80\xAF");
+    expect_detail("\xE2\x81\xA5", "\xE2\x81\xA5");
+    expect_detail("\xE2\x81\xA6", "\\u2066");
+    expect_detail("\xE2\x81\xA9", "\\u2069");
+    expect_detail("\xE2\x81\xAA", "\xE2\x81\xAA");
+}
+
+#test
+#mutate[module bytes, comparison]
+void preserves_utf8_width_boundaries_and_escapes_invalid_bytes(void)
+{
+    expect_detail("\xDF\xBF", "\xDF\xBF");
+    expect_detail("\xE0\xA0\x80", "\xE0\xA0\x80");
+    expect_detail("\xEF\xBF\xBF", "\xEF\xBF\xBF");
+    expect_detail("\xF0\x90\x80\x80", "\xF0\x90\x80\x80");
+    expect_detail("\xF4\x8F\xBF\xBF", "\xF4\x8F\xBF\xBF");
+    expect_detail("\x80.", "\\x80.");
+    expect_detail("\xED\xA0\x80", "\\xED\\xA0\\x80");
+    expect_detail("\xED\xBF\xBF", "\\xED\\xBF\\xBF");
+}
+
+#test
+#mutate[module bytes, comparison]
+void leaves_room_for_complete_diagnostic_escapes(void)
+{
+    const char *text = "a\xE2\x80\xAE";
+    char out[12] = "............";
+    assert(ccx_diagnostic_detail_chunk(&text, out, 6) == 1);
+    assert(out[0] == 'a' && out[6] == '.');
+    expect_detail(text, "\\u202E");
 }

@@ -31,38 +31,6 @@ static const uint64_t module_punctuation[4] = {
     (1ULL << ('{' - 64)) | (1ULL << ('|' - 64)) | (1ULL << ('}' - 64)) | (1ULL << ('~' - 64))
 };
 
-static int source_codepoint(const unsigned char *text)
-{
-    unsigned code = text[0], length, minimum;
-    if (code < 0x80)
-        return (int)code;
-    if (code >= 0xC2 && code <= 0xDF) {
-        code &= 0x1F;
-        length = 2;
-        minimum = 0x80;
-    } else if (code >= 0xE0 && code <= 0xEF) {
-        code &= 0x0F;
-        length = 3;
-        minimum = 0x800;
-    } else if (code >= 0xF0 && code <= 0xF4) {
-        code &= 7;
-        length = 4;
-        minimum = 0x10000;
-    } else {
-        return -1;
-    }
-    for (unsigned i = 1; i < length; ++i) {
-        unsigned byte = text[i];
-        /* A NUL terminator is also a non-continuation. Stop before reading beyond it. */
-        if ((byte & 0xC0) != 0x80)
-            return -1;
-        code = (code << 6) | (byte & 0x3F);
-    }
-    if (code < minimum || (code >= 0xD800 && code <= 0xDFFF) || code > 0x10FFFF)
-        return -1;
-    return (int)code;
-}
-
 #attr[noreturn]
 static void unexpected_source_character(Location loc, const char *at)
 {
@@ -73,7 +41,7 @@ static void unexpected_source_character(Location loc, const char *at)
         detail[0] = (char)byte;
         abi::fail(loc, "unexpected character", detail);
     }
-    int code = source_codepoint((const unsigned char *)at);
+    int code = source::ccx_utf8_codepoint((const unsigned char *)at);
     if (code < 0) {
         detail[0] = '0';
         detail[1] = 'x';

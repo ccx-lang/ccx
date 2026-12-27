@@ -232,16 +232,20 @@ expect_text "PASS tests.lexer::recognizes_offsetof_keyword"
 expect_text "PASS tests.lexer::recognizes_unreachable_keyword"
 expect_text "PASS tests.lexer::rejects_truncated_utf8"
 expect_text "PASS tests.lexer::reports_a_stray_backslash"
-expect_text "Result: 32 passed, 0 failed, 0 errors"
+expect_text "PASS tests.lexer::reports_a_stray_backtick"
+expect_text "PASS tests.lexer::reports_the_codepoint_before_utf8_surrogates"
+expect_text "PASS tests.lexer::reports_the_codepoint_after_utf8_surrogates"
+expect_text "PASS tests.lexer::escapes_diagnostics_across_runtime_chunks"
+expect_text "Result: 36 passed, 0 failed, 0 errors"
 run_tests tests/native/lexer.build --mutate --min-mutation-score=100
-result=$(run_tests tests/native/bytes.build --mutate --min-mutation-score=75)
+result=$(run_tests tests/native/bytes.build --mutate --min-mutation-score=97)
 case "$result" in
-    *"Mutation binaries: 1"*"Mutation score: 75% (3 killed, 1 survived, 0 uncovered, 0 errors)"*) ;;
+    *"Mutation binaries: 1"*"Mutation score: 97% (35 killed, 1 survived, 0 uncovered, 0 errors)"*) ;;
     *) fail "bytes mutation score" ;;
 esac
-result=$(run_tests tests/native/bytes.build --mutate --mutation-batch-size=2 --min-mutation-score=75)
+result=$(run_tests tests/native/bytes.build --mutate --mutation-batch-size=18 --min-mutation-score=97)
 case "$result" in
-    *"Mutation binaries: 2"*"Mutation score: 75% (3 killed, 1 survived, 0 uncovered, 0 errors)"*) ;;
+    *"Mutation binaries: 2"*"Mutation score: 97% (35 killed, 1 survived, 0 uncovered, 0 errors)"*) ;;
     *) fail "split bytes mutation score" ;;
 esac
 report=$(printf '%s\n' "$result" | sed -n 's/^Tests: //p')

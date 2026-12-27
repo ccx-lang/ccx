@@ -2,10 +2,9 @@ module tests.strings;
 
 /*
  * The C string and memory functions of runtime/string.ccx and the byte primitives of
- * runtime/bytes.ccx that they wrap. The Linux builds of the compiler link these modules and the
- * macOS builds use libSystem instead, so this suite imports them on every target and tests the
- * CCX definitions on macOS as well. The checks read results with their own loops rather than
- * with the functions under test.
+ * runtime/bytes.ccx that they wrap. The macOS compiler uses libSystem for the C string and
+ * memory functions. This suite imports both modules on every target to test the CCX definitions.
+ * The checks read results with their own loops.
  *
  * Equivalent mutants that survive by design:
  * - ccx_runtime_memmove: "d <= s" -> "d < s" copies backwards when both are equal, with the same
@@ -17,6 +16,8 @@ import runtime.bytes as bytes;
 
 typedef unsigned long size_t;
 
+extern "C" void *ccx_runtime_memmove(void *dest, const void *src, size_t n);
+extern "C" int ccx_runtime_memcmp(const void *left, const void *right, size_t n);
 extern "C" void *memcpy(void *dest, const void *src, size_t n);
 extern "C" void *memmove(void *dest, const void *src, size_t n);
 extern "C" void *memset(void *dest, int byte, size_t n);
@@ -61,7 +62,8 @@ static int sign(int value)
 
 #test
 #mutate[module strings, arithmetic, comparison, branch, unary, constant, delete, return, pointer]
-#mutate[module bytes, arithmetic, comparison, branch, constant, delete, return]
+#mutate[ccx_runtime_memmove, arithmetic, comparison, branch, constant, delete, return]
+#mutate[ccx_runtime_memcmp, arithmetic, comparison, branch, constant, delete, return]
 void copies_and_fills_memory(void)
 {
     fence();
@@ -81,7 +83,8 @@ void copies_and_fills_memory(void)
 
 #test
 #mutate[module strings, arithmetic, comparison, branch, unary, constant, delete, return, pointer]
-#mutate[module bytes, arithmetic, comparison, branch, constant, delete, return]
+#mutate[ccx_runtime_memmove, arithmetic, comparison, branch, constant, delete, return]
+#mutate[ccx_runtime_memcmp, arithmetic, comparison, branch, constant, delete, return]
 void moves_overlapping_memory(void)
 {
     fence();
@@ -99,7 +102,8 @@ void moves_overlapping_memory(void)
 
 #test
 #mutate[module strings, arithmetic, comparison, branch, unary, constant, delete, return, pointer]
-#mutate[module bytes, arithmetic, comparison, branch, constant, delete, return]
+#mutate[ccx_runtime_memmove, arithmetic, comparison, branch, constant, delete, return]
+#mutate[ccx_runtime_memcmp, arithmetic, comparison, branch, constant, delete, return]
 void compares_and_searches_memory(void)
 {
     static const char haystack[] = "ab\0c\xff" "b";
@@ -125,7 +129,8 @@ void compares_and_searches_memory(void)
 
 #test
 #mutate[module strings, arithmetic, comparison, branch, unary, constant, delete, return, pointer]
-#mutate[module bytes, arithmetic, comparison, branch, constant, delete, return]
+#mutate[ccx_runtime_memmove, arithmetic, comparison, branch, constant, delete, return]
+#mutate[ccx_runtime_memcmp, arithmetic, comparison, branch, constant, delete, return]
 void measures_and_compares_strings(void)
 {
     static const char embedded[] = "ab\0cd";
@@ -161,7 +166,8 @@ void measures_and_compares_strings(void)
 
 #test
 #mutate[module strings, arithmetic, comparison, branch, unary, constant, delete, return, pointer]
-#mutate[module bytes, arithmetic, comparison, branch, constant, delete, return]
+#mutate[ccx_runtime_memmove, arithmetic, comparison, branch, constant, delete, return]
+#mutate[ccx_runtime_memcmp, arithmetic, comparison, branch, constant, delete, return]
 void copies_and_appends_strings(void)
 {
     fence();
@@ -182,7 +188,8 @@ void copies_and_appends_strings(void)
 
 #test
 #mutate[module strings, arithmetic, comparison, branch, unary, constant, delete, return, pointer]
-#mutate[module bytes, arithmetic, comparison, branch, constant, delete, return]
+#mutate[ccx_runtime_memmove, arithmetic, comparison, branch, constant, delete, return]
+#mutate[ccx_runtime_memcmp, arithmetic, comparison, branch, constant, delete, return]
 void searches_strings(void)
 {
     static const char text[] = "abcabc\xff";

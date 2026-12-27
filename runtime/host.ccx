@@ -33,6 +33,15 @@ static void diagnostic(const char *text)
     host_platform_stderr(text, abi::strlen(text));
 }
 
+static void diagnostic_detail(const char *text)
+{
+    char buffer[256];
+    while (*text) {
+        unsigned length = source::ccx_diagnostic_detail_chunk(&text, buffer, sizeof buffer);
+        host_platform_stderr(buffer, length);
+    }
+}
+
 static char *decimal_digits(unsigned value, char *end)
 {
     char *begin = end;
@@ -76,7 +85,7 @@ extern "C" void host_diagnostic(Location loc, const char *message, const char *d
     diagnostic(message);
     if (detail) {
         diagnostic(": ");
-        diagnostic(detail);
+        diagnostic_detail(detail);
     }
     diagnostic("\n");
 }

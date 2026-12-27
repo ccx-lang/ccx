@@ -31,3 +31,82 @@ extern "C" int ccx_runtime_memcmp(const void *left, const void *right, size_t n)
             return a[i] - b[i];
     return 0;
 }
+
+/* Decode one code point from a NUL-terminated string. */
+extern "C" int ccx_utf8_codepoint(const unsigned char *text)
+{
+    unsigned code = text[0], length, minimum;
+    if (code < 0x80)
+        return (int)code;
+    if (code >= 0xC2 && code <= 0xDF) {
+        code &= 0x1F;
+        length = 2;
+        minimum = 0x80;
+    } else if (code >= 0xE0 && code <= 0xEF) {
+        code &= 0x0F;
+        length = 3;
+        minimum = 0x800;
+    } else if (code >= 0xF0 && code <= 0xF4) {
+        code &= 7;
+        length = 4;
+        minimum = 0x10000;
+    } else {
+        return -1;
+    }
+    for (unsigned i = 1; i < length; ++i) {
+        unsigned byte = text[i];
+        /* A NUL terminator is also a non-continuation. Stop before reading beyond it. */
+        if ((byte & 0xC0) != 0x80)
+            return -1;
+        code = (code << 6) | (byte & 0x3F);
+    }
+    if (code < minimum || (code >= 0xD800 && code <= 0xDFFF) || code > 0x10FFFF)
+        return -1;
+    return (int)code;
+}
+
+static int unicode_control(int code)
+{
+    return (code >= 0x80 && code <= 0x9F) || code == 0x061C ||
+           code == 0x200E || code == 0x200F ||
+           (code >= 0x202A && code <= 0x202E) || (code >= 0x2066 && code <= 0x2069);
+}
+
+static void hex_escape(char *out, char kind, unsigned digits, unsigned code)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    out[0] = '\\';
+    out[1] = kind;
+    while (digits) {
+        out[1 + digits] = hex[code & 15];
+        code >>= 4;
+        --digits;
+    }
+}
+
+/* Encode complete characters and escapes into caller-provided storage. */
+extern "C" unsigned ccx_diagnostic_detail_chunk(const char **text, char *out, unsigned capacity)
+{
+    const unsigned char *cursor = (const unsigned char *)*text;
+    unsigned used = 0;
+    while (*cursor && capacity - used >= 6) {
+        int code = ccx_utf8_codepoint(cursor);
+        unsigned length = code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
+        if (code == '\n' || code == '\t') {
+            out[used++] = '\\';
+            out[used++] = code == '\n' ? 'n' : 't';
+        } else if (code < 0x20 || code == 0x7F) {
+            hex_escape(out + used, 'x', 2, cursor[0]);
+            used += 4;
+        } else if (unicode_control(code)) {
+            hex_escape(out + used, 'u', 4, (unsigned)code);
+            used += 6;
+        } else {
+            for (unsigned i = 0; i < length; ++i)
+                out[used++] = (char)cursor[i];
+        }
+        cursor += length;
+    }
+    *text = (const char *)cursor;
+    return used;
+}
