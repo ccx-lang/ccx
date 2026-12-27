@@ -60,6 +60,7 @@ EXPECTED_STEPS = {
         "pull-ended": ("tick-subtask", "clean-up"),
         "pull-opened": ("pull-opened",),
         "external-comment": ("external-comment",),
+        "idle": ("idle",),
     },
 }
 
@@ -484,6 +485,175 @@ class PositionTest(Events):
         self.assertIn("labeled status:ready", headlines(watcher)[0])
 
 
+class IdlePromptTest(Events):
+    def setUp(self):
+        super().setUp()
+        self.prompts = self.state.parent.parent / "prompts.md"
+        self.prompts.write_text("# Intro\n\nFor readers only.\n\n## First?\n\nFirst body.\n\n"
+                                "## Second?\n\nSecond body.\n\n## Third?\n\nThird body.\n")
+        patch = mock.patch.object(events, "IDLE_PROMPTS", self.prompts)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def at(self, time):
+        self.clock.time = f"2026-12-25T{time}Z"
+
+    def prompt(self, watcher, title):
+        notices = watcher.poll()
+        self.assertEqual([notice.action for notice in notices], ["idle"])
+        self.assertEqual(notices[0].line.splitlines()[2], title)
+        return notices[0].line
+
+    def test_watch_prints_the_complete_prompt_once_at_thirty_minutes(self):
+        watcher = self.started("lead")
+        self.at("08:29:59")
+        self.assertEqual(watch_once(watcher), "")
+        self.at("08:30:00")
+        out = mock.Mock(wraps=StringIO())
+        events.watch(watcher, 60, out=out, polls=1)
+        actions = expected_steps("lead")
+        out.write.assert_called_once_with(
+            "主管已连续 1800 秒没有收到事件。\n\nFirst?\n\nFirst body.\n"
+            f"{actions['idle']}\n{actions['watch-next']}\n")
+        self.assertEqual(watch_once(watcher), "")
+
+    def test_twenty_minute_restarts_keep_the_timer_and_rotation(self):
+        self.started("lead")
+        self.at("08:20:00")
+        second_process = self.watcher("lead")
+        self.assertEqual(second_process.poll(), [])
+        self.at("08:30:00")
+        self.prompt(second_process, "First?")
+        self.at("08:40:00")
+        third_process = self.watcher("lead")
+        self.assertEqual(third_process.poll(), [])
+        self.at("09:00:00")
+        self.prompt(third_process, "Second?")
+
+    def test_event_wins_at_the_deadline_and_resumes_from_the_next_prompt(self):
+        self.started("lead")
+        self.at("08:30:00")
+        self.prompt(self.watcher("lead"), "First?")
+        self.at("09:00:00")
+        self.github.updated = [issue(9, ["status:in-progress"])]
+        self.assertEqual([notice.action for notice in self.watcher("lead").poll()], ["in-progress"])
+        self.at("09:29:59")
+        self.assertEqual(self.watcher("lead").poll(), [])
+        self.at("09:30:00")
+        self.prompt(self.watcher("lead"), "Second?")
+
+    def test_rotation_stops_after_one_cycle_and_resumes_after_an_event(self):
+        watcher = self.started("lead")
+        for time, title in (("08:30:00", "First?"), ("09:00:00", "Second?"), ("09:30:00", "Third?")):
+            self.at(time)
+            self.prompt(watcher, title)
+        self.at("10:00:00")
+        self.assertEqual(self.watcher("lead").poll(), [])
+        self.at("10:30:00")
+        self.github.updated = [issue(9, ["status:blocked"])]
+        self.assertEqual([notice.action for notice in watcher.poll()], ["blocked"])
+        self.at("11:00:00")
+        self.prompt(self.watcher("lead"), "First?")
+
+    def test_reloading_the_document_adds_edits_and_removes_prompts(self):
+        self.started("lead")
+        self.at("08:30:00")
+        self.prompt(self.watcher("lead"), "First?")
+        self.prompts.write_text("# Replacement\n\n## First?\n\nEdited first.\n\n"
+                                "## Third?\n\nEdited third.\n\n## Fourth?\n\nNew body.\n")
+        watcher = self.watcher("lead")
+        self.at("09:00:00")
+        self.assertIn("Edited third.", self.prompt(watcher, "Third?"))
+        self.at("09:30:00")
+        self.assertIn("New body.", self.prompt(watcher, "Fourth?"))
+        self.at("10:00:00")
+        self.assertEqual(watcher.poll(), [])
+
+        self.prompts.write_text("## Fifth?\n\nReplacement for the deleted last prompt.\n")
+        self.prompt(self.watcher("lead"), "Fifth?")
+
+    def test_missing_empty_or_bodyless_file_fails_without_advancing_the_position(self):
+        self.started("lead")
+        before = self.state.read_bytes()
+        with mock.patch.object(events, "gh_api", self.github), \
+                mock.patch.dict(os.environ, {"CODEX_THREAD_ID": ""}):
+            for contents, error in ((None, "No such file"), ("# Intro", "no idle prompts"),
+                                    ("## Empty?\n\n", "empty idle prompt")):
+                with self.subTest(contents=contents):
+                    if contents is None:
+                        self.prompts.unlink()
+                    else:
+                        self.prompts.write_text(contents)
+                    for command in ("watch", "wait"):
+                        with mock.patch.object(events, "print", create=True) as output:
+                            result = events.main(["lead", command, "--repo", REPO, "--state", str(self.state)])
+                        self.assertEqual(result, events.FAILED)
+                        self.assertIn(error, output.call_args.args[0])
+                        self.assertEqual(self.state.read_bytes(), before)
+
+    def test_legacy_lead_position_starts_timing_on_its_first_new_poll(self):
+        self.started("implementer")
+        self.at("11:00:00")
+        watcher = self.watcher("lead")
+        self.assertEqual(watcher.poll(), [])
+        self.at("11:29:59")
+        self.assertEqual(watcher.poll(), [])
+        self.at("11:30:00")
+        self.prompt(watcher, "First?")
+
+    def test_implementer_and_disabled_lead_have_no_prompts(self):
+        for role, seconds in (("implementer", 1), ("lead", 0)):
+            with self.subTest(role=role):
+                self.started(role)
+                watcher = events.Watcher(events.ROLES[role], REPO, self.github, self.state,
+                                         self.clock, idle=seconds)
+                self.at("12:00:00")
+                self.assertEqual(watch_once(watcher), "")
+
+    def test_wait_returns_the_configured_prompt_with_continuation_steps(self):
+        self.started("lead")
+        watcher = events.Watcher(events.ROLES["lead"], REPO, self.github, self.state, self.clock, idle=120)
+        self.at("08:01:59")
+        out = StringIO()
+        status = events.wait(watcher, 1, timeout=1, sleep=lambda _: self.at("08:02:00"), out=out)
+        self.assertEqual(status, 0)
+        actions = expected_steps("lead")
+        self.assertEqual(out.getvalue(), "主管已连续 120 秒没有收到事件。\n\nFirst?\n\nFirst body.\n"
+                         f"{actions['idle']}\n{actions['wait-next']}\n")
+
+    def test_codex_retries_an_idle_prompt_without_consuming_it_early(self):
+        watcher = self.started("lead")
+        self.at("08:30:00")
+        before = self.state.read_bytes()
+        send = mock.Mock(side_effect=events.DeliveryError("retry"))
+        with self.assertRaises(events.DeliveryError):
+            events.CodexDelivery(watcher, send, lambda _: False).poll()
+        self.assertEqual(self.state.read_bytes(), before)
+        send.side_effect = None
+        delivery = events.CodexDelivery(self.watcher("lead"), send, lambda _: False)
+        delivery.poll()
+        message = send.call_args.args[0]
+        self.assertEqual(send.call_args_list[0].args[0], message)
+        actions = expected_steps("lead")
+        self.assertEqual(message, "主管已连续 1800 秒没有收到事件。\n\nFirst?\n\nFirst body.\n"
+                         f"{actions['idle']}\n\n{actions['codex-next']}")
+        delivery.poll()
+        self.assertEqual(send.call_count, 2)
+
+    def test_disabling_codex_drops_a_pending_idle_prompt(self):
+        watcher = self.started("lead")
+        self.at("08:30:00")
+        failed = mock.Mock(side_effect=events.DeliveryError("retry"))
+        with self.assertRaises(events.DeliveryError):
+            events.CodexDelivery(watcher, failed, lambda _: False).poll()
+        disabled = events.Watcher(events.ROLES["lead"], REPO, self.github, self.state, self.clock, idle=0)
+        send = mock.Mock()
+        delivery = events.CodexDelivery(disabled, send, lambda _: False)
+        delivery.poll()
+        send.assert_not_called()
+        self.assertFalse(delivery.pending.exists())
+
+
 class CommandTest(Events):
     def run_wait(self, role, edits, timeout=None):
         """Run `wait` with a sleep that applies the next edit before the next poll."""
@@ -679,12 +849,12 @@ class ActionTest(Events):
             with self.subTest(role=role):
                 self.assertEqual(events.read_actions(events.ROLES[role]), expected_steps(role))
 
-    def test_idle_watch_is_silent_and_pending_prefers_the_leads_monitor(self):
+    def test_pending_prefers_the_leads_monitor(self):
         watcher = self.started("lead")
         out = StringIO()
-        events.watch(watcher, 60, out=out, sleep=lambda _: None, polls=3)
-        self.assertEqual(out.getvalue(), "")
+        previous = self.state.read_bytes()
         events.pending(events.ROLES["lead"], REPO, self.github, out)
+        self.assertEqual(self.state.read_bytes(), previous)
         guidance = out.getvalue()
         self.assertLess(guidance.index("lead watch"), guidance.index("lead wait"))
         self.assertIn("lead watch --codex", guidance)
@@ -1058,8 +1228,9 @@ with Path("QUEUES").open("a") as f:
         result = self.run_cli(["wait", "--timeout", "0"], state=state, role=role)
         self.assertEqual(result.returncode, events.TIMED_OUT, result.stderr)
 
-    def start_listener(self, thread, state=None, script=None, **overrides):
-        result = self.run_cli(["watch", "--codex"], thread=thread, state=state, script=script, **overrides)
+    def start_listener(self, thread, state=None, script=None, role="implementer", options=(), **overrides):
+        result = self.run_cli(["watch", "--codex", *options], role=role, thread=thread, state=state,
+                              script=script, **overrides)
         self.assertEqual(result.returncode, 0, result.stderr)
         line = re.fullmatch(r"Codex listener PID ([0-9]+); log (.+)\n", result.stdout)
         self.assertIsNotNone(line, result.stdout)
@@ -1239,6 +1410,19 @@ with Path("QUEUES").open("a") as f:
                 self.assertIn("codex queue is unavailable", result.stderr)
                 self.assertIn("implementer wait", result.stderr)
                 self.assertEqual(self.state.read_bytes(), previous)
+
+    def test_lead_codex_worker_uses_the_prompt_snapshot_and_the_idle_flag(self):
+        self.prime(role="lead")
+        self.start_listener("lead", role="lead", options=("--idle", "1"))
+        prompt = events.ROOT / events.IDLE_PROMPTS
+        copied = events.runtime_path(self.state) / events.IDLE_PROMPTS
+        self.assertEqual(copied.read_bytes(), prompt.read_bytes())
+        messages = self.until(lambda: self.records(self.queues), "lead worker did not send an idle prompt")
+        self.assertEqual(messages[0]["thread"], "lead")
+        message = messages[0]["message"]
+        self.assertIn("当前方向把控得对吗？", message)
+        self.assertIn(expected_steps("lead")["idle"], message)
+        self.assertTrue(message.endswith(expected_steps("lead")["codex-next"]))
 
     def test_source_worktree_can_be_removed_and_lead_watch_keeps_running(self):
         repo = self.directory / "repo"

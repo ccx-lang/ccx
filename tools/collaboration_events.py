@@ -10,7 +10,8 @@ implementer follows only the pull requests that it signed.
 
 `wait` polls until at least one event arrives, prints the events and exits, so that an agent without
 background notifications runs it again after handling them. `watch` prints events as they arrive
-until it is stopped, and `watch --codex` queues events into an existing Codex session.
+until it is stopped, and `watch --codex` queues events into an existing Codex session. The lead
+also gets rotating prompts from docs/collaboration/idle-prompts.md during a period without events.
 `pending` prints the issues and pull requests that wait on the role now. Run it
 when a session starts: an event that an earlier session received but did not handle is not reported
 again.
@@ -20,6 +21,7 @@ in between and the worktrees of one repository share it. The first run only reco
 and nothing from before it is reported."""
 
 import argparse
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import errno
@@ -52,6 +54,8 @@ LABEL_KINDS = {"status:ready": "issue", "status:in-progress": "issue", "status:c
                "status:review": "pull", "status:approved": "pull"}
 STEP_START = re.compile(r"<!-- steps: ([a-z-]+) -->")
 STEP_END = "<!-- /steps -->"
+IDLE_PROMPTS = Path("docs/collaboration/idle-prompts.md")
+IDLE_SECONDS = 1800
 
 
 @dataclass(frozen=True)
@@ -86,6 +90,7 @@ ACTION_STEPS = {
         "approved": ("release",),
         "pull-ended": ("tick-subtask", "clean-up"),
         "issue-closed": ("clean-up",),
+        "idle": ("idle",),
     },
 }
 
@@ -145,7 +150,7 @@ def read_actions(role, root=ROOT):
     if role.own_pulls_only:
         required.add("pending-comment")
     else:
-        required.update({"pull-opened", "review-changes", "review-passed", "external-comment"})
+        required.update({"pull-opened", "review-changes", "review-passed", "external-comment", "idle"})
     recipes = {action: ACTION_STEPS[role.name].get(action, (action,)) for action in required}
     used = {name for names in recipes.values() for name in names}
     if missing := used.difference(fragments):
@@ -153,6 +158,22 @@ def read_actions(role, root=ROOT):
     if unused := fragments.keys() - used:
         raise ValueError(f"unused step fragments in {path}: {', '.join(sorted(unused))}")
     return {action: "\n\n".join(fragments[name] for name in names) for action, names in recipes.items()}
+
+
+def read_idle_prompts(path):
+    sections = re.split(r"^##[ \t]+([^\n]+)$", path.read_text(encoding="utf-8"), flags=re.M)
+    if len(sections) == 1:
+        raise ValueError(f"no idle prompts in {path}")
+    prompts = []
+    occurrences = Counter()
+    for heading, body in zip(sections[1::2], sections[2::2]):
+        title, text = heading.strip(), body.strip()
+        if not title or not text:
+            raise ValueError(f"empty idle prompt {title!r} in {path}")
+        occurrences[title] += 1
+        # A heading survives edits to its body. Distinguish repeated headings by occurrence.
+        prompts.append(([title, occurrences[title]], text))
+    return prompts
 
 
 def write_notices(out, notices, actions, next_action):
@@ -254,13 +275,15 @@ def comment_notice(role, account, number, what, entry, inherited=None, pending=F
 class Watcher:
     """Turns the changes of one repository since the saved position into a role's events."""
 
-    def __init__(self, role, repo, api, state_path, clock=utc_now):
+    def __init__(self, role, repo, api, state_path, clock=utc_now, idle=IDLE_SECONDS):
         self.role = role
         self.repo = repo
         self.api = api
         self.state_path = Path(state_path)
         self.clock = clock
         self.actions = read_actions(role)
+        self.idle = idle if role.name == "lead" else 0
+        self.prompts = read_idle_prompts(ROOT / IDLE_PROMPTS) if self.idle else []
 
     def poll(self, before_save=None):
         """Return new events and advance the position. Run delivery before committing an updated
@@ -270,7 +293,9 @@ class Watcher:
         if not self.state_path.exists():
             items = {str(entry["number"]): {"labels": status_labels(entry)}
                      for entry in self.api(f"repos/{self.repo}/issues?state=open&per_page=100")}
-            self.save({"since": started, "floor": started, "items": items, "seen": []})
+            state = {"since": started, "floor": started, "items": items, "seen": []}
+            self.append_idle_notice([], state)
+            self.save(state)
             return []
         previous = self.state_path.read_bytes()
         state = json.loads(previous)
@@ -321,6 +346,7 @@ class Watcher:
                     if (review.get("body") or "").strip() and (review.get("submitted_at") or "") >= since:
                         notices += self.comment_event(f"review:{review['id']}", str(entry["number"]), "review",
                                                       review, seen, state["seen"])
+        self.append_idle_notice(notices, state)
         for notice in notices:
             if notice.action not in self.actions:
                 raise ValueError(f"missing event action {notice.action!r} for {self.role.name}")
@@ -330,6 +356,35 @@ class Watcher:
             before_save(notices, state, sha256(previous).hexdigest())
         self.save(state)
         return notices
+
+    def append_idle_notice(self, notices, state):
+        if self.role.name != "lead":
+            return
+        checked = self.clock()
+        idle = state.setdefault("idle", {"since": checked})
+        if notices:
+            idle.update(since=checked, shown=[])
+            idle.pop("last_at", None)
+            return
+        if not self.prompts:
+            return
+        now = datetime.strptime(checked, FORMAT)
+        last_at = datetime.strptime(idle.get("last_at", idle["since"]), FORMAT)
+        if (now - last_at).total_seconds() < self.idle:
+            return
+
+        last = idle.get("last")
+        start = next((index + 1 for index, (key, _) in enumerate(self.prompts) if key == last), 0)
+        shown = idle.setdefault("shown", [])
+        for key, text in self.prompts[start:] + self.prompts[:start]:
+            if key in shown:
+                continue
+            shown.append(key)
+            idle.update(last=key, last_at=checked)
+            seconds = int((now - datetime.strptime(idle["since"], FORMAT)).total_seconds())
+            message = f"主管已连续 {seconds} 秒没有收到事件。\n\n{key[0]}\n\n{text}"
+            notices.append(Notice(message, "idle", delivery_line=message))
+            break
 
     def item_events(self, entry, items, since, seen, order):
         number = str(entry["number"])
@@ -386,7 +441,7 @@ def write_json(path, data):
 
 
 def wait(watcher, interval, timeout=None, sleep=time.sleep, out=sys.stdout, err=sys.stderr):
-    """Poll until events arrive and print them. Return 0 after events, TIMED_OUT when `timeout`
+    """Poll until there is a notice. Return 0 after notices, TIMED_OUT when `timeout`
     seconds pass without any, and FAILED after FAILURES polls in a row fail."""
     waited = 0
     failures = 0
@@ -450,8 +505,8 @@ def codex_message(role, notices, actions):
             continue
         if notice.delivery_line is None:
             raise ValueError(f"missing delivery header for {notice.action!r}")
-        # The terminal headline also contains a title, comment excerpt or author. Only this
-        # header, built from the event kind, number and GitHub URL, may become a user message.
+        # GitHub events use only their kind, number and URL. Idle notices come from the local
+        # prompt document.
         blocks.append(f"{notice.delivery_line}\n{actions[notice.action]}")
     if not blocks:
         return None
@@ -489,7 +544,8 @@ class CodexDelivery:
         if message := codex_message(self.watcher.role, notices, self.watcher.actions):
             # Label transitions come from snapshots and can disappear before a retry. Keep
             # the sanitized batch itself beside the position so a replacement can retry it.
-            write_json(self.pending, {"previous": previous, "next": state, "message": message})
+            write_json(self.pending, {"previous": previous, "next": state, "message": message,
+                                      "idle": notices[0].action == "idle"})
             self.deliver(message)
 
     def poll(self):
@@ -498,7 +554,8 @@ class CodexDelivery:
             path = self.watcher.state_path
             # A crash after saving the cursor, or a foreground poll after shutdown, can
             # leave a staged batch whose cursor has already been superseded.
-            if path.exists() and sha256(path.read_bytes()).hexdigest() == batch["previous"]:
+            if (not batch.get("idle") or self.watcher.idle) and path.exists() \
+                    and sha256(path.read_bytes()).hexdigest() == batch["previous"]:
                 self.deliver(batch["message"])
                 self.watcher.save(batch["next"])
         else:
@@ -620,20 +677,22 @@ def runtime_path(state):
     return position_path(state, ".codex-runtime")
 
 
-def snapshot_listener(root, role):
+def snapshot_listener(root, role, idle):
     script = root / "tools" / "collaboration_events.py"
     doc = Path("docs") / "collaboration" / f"{role.name}.md"
     script.parent.mkdir(parents=True, exist_ok=True)
     (root / doc).parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(__file__, script)
     shutil.copyfile(ROOT / doc, root / doc)
+    if idle:
+        shutil.copyfile(ROOT / IDLE_PROMPTS, root / IDLE_PROMPTS)
     return script
 
 
 def start_codex_listener(watcher, interval, owner, thread, codex):
     root = runtime_path(watcher.state_path)
     log_path = position_path(watcher.state_path, ".codex.log")
-    script = snapshot_listener(root, watcher.role)
+    script = snapshot_listener(root, watcher.role, watcher.idle)
     stop_path = root / "stop"
     try:
         os.mkfifo(stop_path, 0o600)
@@ -646,6 +705,7 @@ def start_codex_listener(watcher, interval, owner, thread, codex):
             with os.fdopen(write_fd, "wb", buffering=0) as started, log_path.open("ab") as log:
                 command = [sys.executable, "-B", str(script), watcher.role.name, "watch", "--codex",
                            "--repo", watcher.repo, "--state", str(watcher.state_path), "--interval", str(interval),
+                           "--idle", str(watcher.idle),
                            "--worker", str(owner.fileno()), str(started.fileno()), codex]
                 child = subprocess.Popen(command, cwd=root, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                                          start_new_session=True, pass_fds=(owner.fileno(), started.fileno()))
@@ -660,7 +720,7 @@ def start_codex_listener(watcher, interval, owner, thread, codex):
     return child.pid, log_path
 
 
-def run_codex_listener(role, repo, state, interval, worker, thread):
+def run_codex_listener(role, repo, state, interval, worker, thread, idle):
     if ROOT != runtime_path(state):
         raise ValueError("a Codex listener must run from its snapshot")
     owner_fd, ready_fd, codex = worker
@@ -686,7 +746,7 @@ def run_codex_listener(role, repo, state, interval, worker, thread):
 
             previous_handler = signal.signal(signal.SIGTERM, lambda *_: os.write(stop_fd, b"\0"))
             try:
-                watcher = Watcher(role, repo, api, state)
+                watcher = Watcher(role, repo, api, state, idle=idle)
                 ready.write(b"1")
                 ready.close()
                 watch_codex(watcher, interval, lambda message: queue_message(codex, thread, message),
@@ -771,10 +831,14 @@ def main(argv=None):
     parser.add_argument("--repo", help="OWNER/NAME (default: the repository of this checkout)")
     parser.add_argument("--state", help="position file (default: ccx-collaboration/ROLE.json in the Git common directory)")
     parser.add_argument("--interval", type=int, default=60, help="seconds between polls (default: 60)")
+    parser.add_argument("--idle", type=int, default=IDLE_SECONDS,
+                        help=f"seconds without events before a lead prompt (default: {IDLE_SECONDS}, 0: disabled)")
     parser.add_argument("--timeout", type=int, help=f"wait: give up after this many seconds with status {TIMED_OUT}")
     parser.add_argument("--codex", action="store_true", help="watch: deliver events to the current Codex session")
     parser.add_argument("--worker", nargs=3, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.idle < 0:
+        parser.error("--idle must be nonnegative")
     if args.codex and args.command != "watch":
         parser.error("--codex is only valid with watch")
     role = ROLES[args.role]
@@ -790,9 +854,9 @@ def main(argv=None):
         if args.worker is not None:
             if not args.codex or not thread:
                 parser.error("invalid Codex listener worker")
-            run_codex_listener(role, repo, state, args.interval, args.worker, thread)
+            run_codex_listener(role, repo, state, args.interval, args.worker, thread, args.idle)
             return 0
-        watcher = None if plain_watch_in_codex else Watcher(role, repo, gh_api, state)
+        watcher = None if plain_watch_in_codex else Watcher(role, repo, gh_api, state, idle=args.idle)
         state.parent.mkdir(parents=True, exist_ok=True)
         with position_path(state, ".owner").open("a+") as owner:
             with position_path(state, ".startup").open("a") as startup:
