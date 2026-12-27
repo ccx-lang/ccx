@@ -1,16 +1,23 @@
 #!/usr/bin/env python3
-"""Checks how the quality gate finds the module that a source file belongs to, how it limits the
-length of compiler and runtime sources, and how it reports broken document links."""
+"""Check the quality gate's source limits, document links, and required runners."""
 
 from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 
-from quality_gate import GateError, check_doc_links, check_source_lengths, module_file, oversized_sources  # noqa: E402
+from quality_gate import (GateError, check_doc_links, check_source_lengths, module_file,  # noqa: E402
+                          oversized_sources, required_checks)
+
+
+class RequiredChecksTest(unittest.TestCase):
+    def test_darwin_requires_both_macos_runners(self):
+        with mock.patch("quality_gate.platform.system", return_value="Darwin"):
+            self.assertCountEqual(required_checks({}), ["riscv64", "clang", "macos-arm64", "macos-x86_64"])
 
 
 class ModuleFileTest(unittest.TestCase):

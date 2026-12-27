@@ -831,7 +831,7 @@ python3 tools/coverage.py build/bytes.map build/test/run-XXXXXX/result-*.profile
 
 宿主文件读写、诊断、缓存和系统 ABI 绑定均使用 CCX。宿主构建按自身平台选择 Linux 或 Darwin 绑定，macOS 自举清单选择相同的 Darwin 模块，并直接生成供 Apple `ld` 验证的编译器对象。Linux 静态自举清单继续链接系统调用运行时。编译器单元测试直接导入 CCX 类型与 ABI 模块，在宿主门禁中转成 C 执行。libFuzzer 驱动使用 C 的 `setjmp` 和 `longjmp`，从同一组 CCX 模块生成所需声明。[宿主运行时](../../runtime/host.ccx) · [平台绑定](../../runtime/host_platform.ccx) · [macOS 自举清单](../../bootstrap-macos.ccx) · [单元测试](../../tests/unit/unit.ccx)
 
-提交前运行 `make quality`。开发环境需要 Python 3.8+、一套含 `clang`、libFuzzer、ASan、UBSan、`llvm-cov`、`llvm-profdata` 和 `llvm-objcopy` 的 LLVM，以及 RV64 Linux 或能够运行 RV64 Linux ELF 的程序。把 LLVM 放进 `PATH` 时会选取对应工具，也可以显式指定工具目录。门禁会使用原生 RV64 Linux 或从 `PATH` 发现 `qemu-riscv64`。自定义运行器接收一个 ELF 路径并返回该程序的退出状态。`ccx test` 在超时或被中断时结束运行器所在的整个进程组。运行器若经 `docker run` 启动程序，应加 `--init`。否则程序是容器中的 1 号进程，不会因 `SIGTERM` 结束，客户端随后被 `SIGKILL` 结束时，挂起的测试会留在容器中，需用 `docker ps` 检查并清理。
+提交前运行 `make quality`。开发环境需要 Python 3.8+、一套含 `clang`、libFuzzer、ASan、UBSan、`llvm-cov`、`llvm-profdata` 和 `llvm-objcopy` 的 LLVM，以及 RV64 Linux 或能够运行 RV64 Linux ELF 的程序。在 macOS 上运行完整门禁还需要装有 Rosetta 的 Apple 芯片 Mac。把 LLVM 放进 `PATH` 时会选取对应工具，也可以显式指定工具目录。门禁会使用原生 RV64 Linux 或从 `PATH` 发现 `qemu-riscv64`。自定义运行器接收一个 ELF 路径并返回该程序的退出状态。`ccx test` 在超时或被中断时结束运行器所在的整个进程组。运行器若经 `docker run` 启动程序，应加 `--init`。否则程序是容器中的 1 号进程，不会因 `SIGTERM` 结束，客户端随后被 `SIGKILL` 结束时，挂起的测试会留在容器中，需用 `docker ps` 检查并清理。
 
 裸机启动门禁另需 `qemu-system-riscv64`。默认从 `PATH` 查找，也可通过 `QEMU_SYSTEM_RISCV64` 指定可执行文件。使用 `make check-rv64-virt` 单独运行。完整门禁的 `rv64-virt.log` 记录 QEMU 版本、装载参数、退出状态、超时和串口输出。ELF 与各场景的原始日志位于对应报告的 `rv64-virt/`。
 
@@ -866,7 +866,7 @@ LDFLAGS=-Wl,-ld_classic make quality \
 
 每次运行生成独立的 `build/quality/run-*` 目录，包括测试日志、LLVM JSON 与 HTML 覆盖率、fuzz 语料及崩溃样本目录。门禁、`tests/native_test.sh` 和 `make coverage-native` 各自只保留最新的 `CCX_KEEP_REPORTS` 份报告目录，默认 10 份。`make clean-reports` 删除全部报告，直接运行 `ccx test` 产生的 `build/test/run-*` 也由它清理。门禁失败返回非零状态。覆盖率来自插桩宿主版。自举阶段保留无外部工具的编译路径。AArch64 和 x86-64 Linux 可执行对应目标的回归，其他宿主可通过 `--aarch64-runner` 或 `--x86-64-runner` 指定运行器。将 `--compiler-under-test ./ccx-stage2` 加入 `QUALITY_ARGS` 后，门禁会用指定的编译器重复编译与执行回归，记录在 `candidate.log`。
 
-门禁开始时按 `git add -A` 的范围计算被测内容的 git tree。通过且运行期间内容未变时，把该 tree 记录到 Git 公共目录的 `ccx-quality/` 中，同一仓库的各工作树共享这些记录。`tools/hooks/pre-commit` 拒绝暂存内容没有通过记录的提交，用 `git config core.hooksPath tools/hooks` 启用。暂存内容相对 HEAD 只改动 `.md` 文件时，钩子不要求通过记录。门禁中读取这些文件的只有文档链接检查和 `changes/` 下的变更片段，所以钩子用 `tools/doc_links.py --tree` 检查暂存内容的文档链接，改动片段时再用 `tools/changelog.py check --tree` 校验暂存的片段。改名按原路径和新路径分别判断，把源码改名为 Markdown 仍需通过记录。只提交部分改动时，应让门禁检查的内容与暂存内容一致。[提交钩子](../../tools/hooks/pre-commit)
+`make quality` 和 `make check-macos` 开始时按 `git add -A` 的范围计算被测内容的 Git tree，计算记录键时去掉顶层 `performance/` 目录。检查通过且被测内容未变时，将通过记录写入 Git 公共目录，各工作树共享。完整门禁在 `ccx-quality/` 记录运行系统和报告，macOS 通过记录另存于 `ccx-quality/macos/`。`tools/hooks/pre-commit` 要求暂存内容有完整门禁记录，在 macOS 上还要求 macOS 通过记录。标注系统为 `Darwin` 的完整门禁记录也满足 macOS 要求。用 `git config core.hooksPath tools/hooks` 启用钩子。暂存内容相对 HEAD 只改动 `.md` 文件时，钩子用 `tools/doc_links.py --tree` 检查暂存内容的文档链接，改动片段时再用 `tools/changelog.py check --tree` 校验暂存的片段。改名按原路径和新路径分别判断，把源码改名为 Markdown 仍需通过记录。只提交部分改动时，应让检查的内容与暂存内容一致。[提交钩子](../../tools/hooks/pre-commit)
 
 ### GitHub 合并门禁
 
@@ -897,7 +897,7 @@ test "$status" -eq 42
 
 回归脚本共用一套执行策略。Linux 宿主直接运行同架构的 ELF。其他架构依次使用 `QEMU_RISCV64`、`QEMU_AARCH64`、`QEMU_X86_64` 指定的运行器和 `PATH` 中的 `qemu-riscv64`、`qemu-aarch64`、`qemu-x86_64`。macOS 产物经 `/usr/bin/arch` 运行。外部对象互操作使用 `CCX_TEST_CLANG` 或 `CCX_MACHO_CLANG` 指定的 Clang，未指定时使用 `PATH` 中的 `clang`，并按该 Clang 支持的架构逐项检查。无法执行的检查在标准错误打印 `SKIP` 行，其余检查照常运行。`CCX_REQUIRE_RUNNERS` 列出不得跳过的类别，以空格分隔，也可写 `all`。类别有 Linux 执行的 `riscv64`、`aarch64`、`x86_64`，Mach-O 执行的 `macos-arm64`、`macos-x86_64`，以及外部 Clang 对象的 `clang`。[共享执行策略](../../tests/runner.sh)
 
-下例要求 `make check` 必须执行 RV64 产物。单独验证词法单测和 IR 变异时，用 `--runner` 指定同一个运行器。完整门禁通过 `QEMU_RISCV64` 或 `--rv64-runner` 选择运行器并传给测试脚本。门禁另把 RV64、`clang`，以及宿主原生或已提供运行器的 Linux 架构加入 `CCX_REQUIRE_RUNNERS`。
+下例要求 `make check` 必须执行 RV64 产物。单独验证词法单测和 IR 变异时，用 `--runner` 指定同一个运行器。完整门禁通过 `QEMU_RISCV64` 或 `--rv64-runner` 选择运行器并传给测试脚本。门禁另把 RV64、`clang`，以及宿主原生或已提供运行器的 Linux 架构加入 `CCX_REQUIRE_RUNNERS`。在 macOS 上运行 `make quality` 时还会加入 `macos-arm64` 和 `macos-x86_64`，要求两个 Mach-O 架构都能执行。
 
 ```sh
 export QEMU_RISCV64="$(command -v qemu-riscv64)"
@@ -957,10 +957,10 @@ export CCX_REQUIRE_RUNNERS='macos-arm64 macos-x86_64 clang'
 **macOS check。** 容器或 Linux 虚拟机中的门禁交叉生成 Mach-O 产物并检查 macOS 自举清单的容量余量。Mach-O 产物的执行、宿主版和 `install.sh` 在 macOS 上的行为由本机检查覆盖。运行这样的门禁之前，实现者先对同一份内容运行：
 
 ```sh
-python3 tests/tools/install_test.py && CCX_NATIVE_SCOPE=full make check
+make check-macos
 ```
 
-直接在 macOS 上运行 `make quality` 已经包含这些检查，不用另外运行。
+`make check-macos` 先运行安装器测试，再以 `CCX_NATIVE_SCOPE=full` 运行 `make check`，要求 `macos-arm64 macos-x86_64 clang`。在 macOS 上运行 `make quality` 也覆盖这些检查，同时登记完整门禁和 macOS 的通过结果。Intel Mac 无法执行 ARM64 Mach-O，运行 `make check-macos` 和 `make quality` 都会失败。
 
 **macOS 自举和 x86-64 完整原生单测。** PR 改动 Mach-O、macOS 使用的运行时和目标描述或 `bootstrap-macos.ccx`，或者读代码不能确定 macOS 上的结果时，审核者在自己的工作树中对头提交运行下面整段命令。任一步失败时它立即停止，退出状态为 0 才算通过：
 

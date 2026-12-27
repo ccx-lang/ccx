@@ -1,6 +1,6 @@
 #!/bin/sh
-# Refuse a commit whose staged tree has not passed `make quality`, or whose code change lacks its
-# performance record. The gate records the measured tree, the staged tree without the top-level
+# Require quality, a macOS check on Darwin, and a performance record for code changes.
+# The gates record the measured tree, the staged tree without the top-level
 # performance/ directory, so the record that `make performance` adds afterwards keeps the pass.
 # A commit that changes only Markdown files needs no gate run. Of the gate's checks only the document
 # links and the change fragments in changes/ read these files, so the hook checks the links of the
@@ -8,11 +8,6 @@
 # Enable with `git config core.hooksPath tools/hooks`; `git commit --no-verify` skips the check.
 set -eu
 tree=$(git write-tree)
-measured=$(python3 -B tools/performance_records.py measured-tree "$tree")
-records=$(git rev-parse --git-common-dir)/ccx-quality
-if [ -f "$records/$measured" ]; then
-    exec python3 -B tools/performance_records.py check-staged
-fi
 # Both paths of a renamed file count, whatever the rename settings, so renaming a source to
 # Markdown still needs a record.
 if git rev-parse -q --verify HEAD > /dev/null &&
@@ -23,10 +18,32 @@ if git rev-parse -q --verify HEAD > /dev/null &&
     fi
     exit 0
 fi
-cat >&2 <<MESSAGE
+if ! system=$(uname -s) || [ -z "$system" ]; then
+    printf '%s\n' 'pre-commit: cannot determine the operating system with uname -s.' >&2
+    exit 1
+fi
+measured=$(python3 -B tools/performance_records.py measured-tree "$tree")
+records=$(git rev-parse --git-common-dir)/ccx-quality
+quality=$records/$measured
+macos=$records/macos/$measured
+missing=0
+if [ "$system" = Darwin ] &&
+    ! { [ -f "$quality" ] && grep -Fxq 'system Darwin' "$quality"; } &&
+    ! { [ -f "$macos" ] && grep -Fxq 'system Darwin' "$macos"; }; then
+    cat >&2 <<MESSAGE
+pre-commit: the staged tree $tree (measured tree $measured) has no macOS pass record.
+Run make check-macos on macOS on exactly the content to commit.
+MESSAGE
+    missing=1
+fi
+if [ ! -f "$quality" ]; then
+    cat >&2 <<MESSAGE
 pre-commit: the staged tree $tree (measured tree $measured) has not passed make quality.
 Run make quality on exactly the content to commit: stage everything the gate saw,
 or set aside unrelated changes before running it. Passing trees are recorded in
 $records.
 MESSAGE
-exit 1
+    missing=1
+fi
+[ "$missing" -eq 0 ] || exit 1
+exec python3 -B tools/performance_records.py check-staged
