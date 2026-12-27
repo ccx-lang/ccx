@@ -1,0 +1,205 @@
+module ccx.c;
+
+enum { C_TYPE_NAME_SIZE = 128 };
+
+typedef struct {
+    char *text;
+    unsigned length;
+} TypeName;
+
+static void type_name_byte(TypeName *name, char byte)
+{
+    if (name->length < C_TYPE_NAME_SIZE)
+        name->text[name->length++] = byte;
+}
+
+static void type_name_text(TypeName *name, const char *text)
+{
+    while (*text && name->length < C_TYPE_NAME_SIZE)
+        name->text[name->length++] = *text++;
+}
+
+static void type_name_qualifiers(TypeName *name, int qualified, int before_type)
+{
+    if (qualified & QUAL_CONST)
+        type_name_text(name, "const");
+    if (qualified & QUAL_VOLATILE)
+        type_name_text(name, qualified & QUAL_CONST ? " volatile" : "volatile");
+    if (qualified && before_type)
+        type_name_byte(name, ' ');
+}
+
+static void type_name_tag(TypeName *name, const Frontend *c, const char *tag,
+                          const types::SourceModule *owner)
+{
+    if (!*tag) {
+        type_name_text(name, "<anonymous>");
+        return;
+    }
+    const char *separator = abi::strrchr(tag, '.');
+    if (owner && owner != c->unit) {
+        type_name_text(name, owner->name);
+        type_name_text(name, "::");
+    }
+    type_name_text(name, separator ? separator + 1 : tag);
+}
+
+static const char *scalar_type_name(CKind kind)
+{
+    switch (kind) {
+    case C_INT: return "int";
+    case C_UINT: return "unsigned int";
+    case C_LONG: return "long";
+    case C_ULONG: return "unsigned long";
+    case C_LLONG: return "long long";
+    case C_ULLONG: return "unsigned long long";
+    case C_SHORT: return "short";
+    case C_USHORT: return "unsigned short";
+    case C_CHAR: return "char";
+    case C_SCHAR: return "signed char";
+    case C_UCHAR: return "unsigned char";
+    case C_BOOL: return "bool";
+    case C_VOID: return "void";
+    case C_NULLPTR: return "nullptr";
+    default: return "<unknown type>";
+    }
+}
+
+static void write_type_name(TypeName *name, const Frontend *c, CType type);
+
+static void type_name_base(TypeName *name, const Frontend *c, const CTypeInfo *info)
+{
+    switch (info->kind) {
+    case C_RECORD: {
+        const Record *record = c->records.items[info->ref];
+        type_name_text(name, record->is_union ? "union " : "struct ");
+        type_name_tag(name, c, record->name, record->owner);
+        break;
+    }
+    case C_ENUM: {
+        const Enumeration *enumeration = &c->enums[info->ref];
+        type_name_text(name, "enum ");
+        type_name_tag(name, c, enumeration->name, enumeration->owner);
+        break;
+    }
+    case C_HEAP: case C_WEAK_HEAP: case C_SPAN:
+        type_name_text(name, info->kind == C_HEAP ? "heap " : info->kind == C_WEAK_HEAP ? "weak heap " : "span ");
+        write_type_name(name, c, info->ref);
+        break;
+    default:
+        type_name_text(name, scalar_type_name(info->kind));
+        break;
+    }
+}
+
+/* Print the base and the part before the omitted declarator name on the way back out.
+   A suffix around a pointer opens its parentheses here and closes them in the suffix walk. */
+static int type_name_prefix(TypeName *name, const Frontend *c, CType type, CKind outer, int array_qualifiers)
+{
+    const CTypeInfo *info = &c->types[type];
+    int qualified = info->qualified | array_qualifiers;
+    switch (info->kind) {
+    case C_POINTER:
+        if (type_name_prefix(name, c, info->ref, C_POINTER, 0))
+            type_name_byte(name, ' ');
+        type_name_byte(name, '*');
+        type_name_qualifiers(name, qualified, 0);
+        return qualified != 0;
+    case C_ARRAY: case C_FUNCTION: {
+        int array = info->kind == C_ARRAY;
+        CType element = array ? info->ref : c->function_types[info->ref].result;
+        int space = type_name_prefix(name, c, element, info->kind, array ? qualified : 0);
+        if (outer != C_POINTER)
+            return space;
+        if (space)
+            type_name_byte(name, ' ');
+        type_name_byte(name, '(');
+        return 0;
+    }
+    default:
+        type_name_qualifiers(name, qualified, 1);
+        type_name_base(name, c, info);
+        return 1;
+    }
+}
+
+static void write_type_name(TypeName *name, const Frontend *c, CType type)
+{
+    int space = type_name_prefix(name, c, type, C_VOID, 0);
+    CKind outer = C_VOID;
+    while (name->length < C_TYPE_NAME_SIZE) {
+        const CTypeInfo *info = &c->types[type];
+        if (info->kind == C_POINTER) {
+            type = info->ref;
+        } else if (info->kind == C_ARRAY) {
+            if (outer == C_POINTER)
+                type_name_byte(name, ')');
+            type_name_byte(name, '[');
+            if (info->extent) {
+                char extent[16];
+                decimal(extent, info->extent);
+                type_name_text(name, extent);
+            }
+            type_name_byte(name, ']');
+            type = info->ref;
+            space = 0;
+        } else if (info->kind == C_FUNCTION) {
+            const Prototype *signature = &c->function_types[info->ref];
+            if (outer == C_POINTER)
+                type_name_byte(name, ')');
+            else if (space)
+                type_name_byte(name, ' ');
+            type_name_byte(name, '(');
+            if (!signature->argc)
+                type_name_text(name, "void");
+            for (unsigned i = 0; i < signature->argc && name->length < C_TYPE_NAME_SIZE; ++i) {
+                if (i)
+                    type_name_text(name, ", ");
+                write_type_name(name, c, signature->args[i]);
+            }
+            type_name_byte(name, ')');
+            type = signature->result;
+            space = 0;
+        } else
+            break;
+        outer = info->kind;
+    }
+}
+
+static void type_name(const Frontend *c, CType type, char text[C_TYPE_NAME_SIZE])
+{
+    TypeName name = {text, 0};
+    write_type_name(&name, c, type);
+    if (name.length == C_TYPE_NAME_SIZE)
+        abi::memcpy(text + C_TYPE_NAME_SIZE - sizeof "...", "...", sizeof "...");
+    else
+        text[name.length] = 0;
+}
+
+#attr[noreturn]
+static void fail_conversion_types(const Frontend *c, source::Location loc, CType expected, CType found)
+{
+    char detail[2 * C_TYPE_NAME_SIZE + sizeof "expected , found "] = "expected ";
+    type_name(c, expected, detail + sizeof "expected " - 1);
+    abi::strcat(detail, ", found ");
+    type_name(c, found, detail + abi::strlen(detail));
+    abi::fail(loc, "incompatible C types", detail);
+}
+
+#attr[noreturn]
+static void fail_operand_types(const Frontend *c, source::Location loc, const char *message,
+                               CType left, CType right, const char *op)
+{
+    /* The constant evaluator shares the comparison and conditional rules with runtime expressions. */
+    if (c->constant_initializer)
+        abi::fail(loc, message, op);
+    char detail[2 * C_TYPE_NAME_SIZE + sizeof "<= between  and "] = "";
+    if (op) {
+        abi::strcpy(detail, op);
+        abi::strcat(detail, " between ");
+    }
+    type_name(c, left, detail + abi::strlen(detail));
+    abi::strcat(detail, " and ");
+    type_name(c, right, detail + abi::strlen(detail));
+    abi::fail(loc, message, detail);
+}

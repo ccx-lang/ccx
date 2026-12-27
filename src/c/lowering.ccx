@@ -263,7 +263,7 @@ static CType common_pointer(Frontend *c, CType left, CType right, int relational
     if (!relational && (kind(c, a) == C_VOID || kind(c, b) == C_VOID) &&
         kind(c, a) != C_FUNCTION && kind(c, b) != C_FUNCTION)
         return pointer(c, qualification(c, scalar(c, C_VOID), qualified));
-    abi::fail(loc, "incompatible pointer operands", nullptr);
+    fail_operand_types(c, loc, "incompatible pointer operands", left, right, nullptr);
 }
 
 static int pointer_assignable(Frontend *c, CType dest, CType from, source::Location loc)
@@ -333,7 +333,7 @@ static types::Value convert(Frontend *c, Expr expr, CType dest, source::Location
         if (discarded & QUAL_VOLATILE)
             abi::fail(loc, "discarded volatile qualifier", nullptr);
     }
-    abi::fail(loc, "incompatible C types", nullptr);
+    fail_conversion_types(c, loc, dest, from);
 }
 
 static Expr coverage_form(Expr expr, int flags)

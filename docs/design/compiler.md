@@ -567,6 +567,8 @@ cmp "$out/ccx-stage2" "$out/ccx-stage3"
 
 `src/c.ccx`、`src/code.ccx`、`src/optimize.ccx`、`src/build.ccx`、`src/elf.ccx`、`src/ir_write.ccx`、`src/ir_attributes.ccx`、`src/ir.ccx`、`src/target.ccx`、`src/macho.ccx` 和 `src/mutate.ccx` 按职能拆成模块分片后，主文件保留模块头、导入和公共状态，其余分片放在同名目录 `src/c/`、`src/code/`、`src/optimize/`、`src/build/`、`src/elf/`、`src/ir_write/`、`src/ir_attributes/`、`src/ir/`、`src/target/`、`src/macho/` 和 `src/mutate/`，由清单的 `module-part` 按顺序接在主文件后。读取自举清单的种子因此须支持 `module-part`，最低为用 `64d1055` 构建的种子。宿主构建的固定种子链已包含该提交。拆分只移动代码，同一编译器构建拆分前后的源码，五个目标的产物逐字节相同。
 
+`ccx.c` 的[类型诊断分片](../../src/c/type_names.ccx)在隐式转换或双操作数类型检查的报错路径读取前端类型表。它用声明的顺序写出指针、数组和函数，按记录或枚举的所属模块还原名称，并为每个类型保留有界的诊断文本。
+
 静态 Linux 自举的依赖边界设在 Linux 进程接口。编译器、描述解析器、机器码编码器、静态链接器和最小运行时都在仓库内。构建驱动由编译器自身读取项目清单并编译、链接各模块。自举和日常构建所需输入只有种子可执行文件、源码、目标描述和清单。运行时静态编入产物，提供文件操作、内存分配、字节操作和需要的软件算术辅助。各目标的启动和系统调用入口由同一编码器读取目标描述中的指令序列生成。
 
 | 阶段 | 操作 |

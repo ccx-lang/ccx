@@ -497,7 +497,10 @@ ccx.build::normal_path add.wrap.i64 1 -> add.wrap.i64 0" ] || fail "path mutants
 # such as section placement, link names and source locations. Every mutant is killed.
 result=$(run_tests tests/native/support/driver.build --mutate --min-mutation-score=100) || fail "driver mutants"
 expect_text "PASS ccx.build::keeps_source_anchors_in_the_object_view"
-expect_rows '^Baseline: 46 passed, 0 failed, 0 errors$' \
+expect_text "PASS ccx.c::spells_scalar_and_nested_declarator_types"
+expect_text "PASS ccx.c::qualifies_type_tags_by_defining_module"
+expect_text "PASS ccx.c::truncates_type_names_after_the_last_complete_fit"
+expect_rows '^Baseline: 49 passed, 0 failed, 0 errors$' \
     '^Mutation score: 100% \(157 killed, 0 survived, 0 uncovered, 0 errors\)$' \
     '^KILLED .* ccx\.build::test_runtime_module cbr -> swap successors by ccx\.build::configures_dumpability_in_the_linux_test_entry' \
     '^KILLED .* ccx\.c::define_numbered_value lt\.s -> lt-or-equal by ccx\.c::defines_numbered_values_after_rewind' \
