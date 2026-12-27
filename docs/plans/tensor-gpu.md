@@ -15,7 +15,7 @@
 - 内核采用混合来源：重算子调用厂商库，融合后的逐元素和归约运算由我们自己生成。
 - GPU 或 NPU 不可用、不支持或不划算时回退到 CPU。CPU 上优先使用 SIMD 多媒体指令集（AArch64 的 NEON，x86-64 的 SSE2、AVX2、AVX-512，RV64 的 RVV），标量实现是最后一级，也是对拍的参照。
 
-文中的语法只是示意，最终拼写要按语言规划另行确定。审核时的源码行号指 `f840375` 或 `8af3202`。[优化计划](optimization.md#meta-插入点与依赖) · [meta 与公共底座设计](../design/meta.md)
+文中的语法只是示意，最终拼写要按语言规划另行确定。[优化计划](optimization.md#meta-插入点与依赖) · [meta 与公共底座设计](../design/meta.md)
 
 ## 目录
 
@@ -54,13 +54,13 @@
 
 | 前提 | 现状 | 影响 |
 | --- | --- | --- |
-| 浮点 | 语言不含浮点（`docs/reference/language.md:344`）；IR 类型只有 `I32`、`I64`、`PTR`、`VOID`（`src/types.ccx:181`）。`docs/plans/language.md:285` 计划先做 Wasm，再做 AArch64 | 张量计算离不开 f32。第一个里程碑可以先做 int32 张量，让整条流水线不依赖浮点（见第 7 节） |
-| SIMD | IR 没有向量类型。所有目标包中唯一的 SIMD 是 Darwin 的 `opt.sum.i64` 区块，用写死的 v0–v7 编码 NEON 指令（`targets/aarch64-macos-lp64.target:34-67`）。x86-64、RV64 和 AArch64 Linux 的目标包都没有 SIMD 指令。现有寄存器分配器只分配通用寄存器 | CPU SIMD 变体依赖向量类型，可复用 P5、P7 的后端寄存器类和选指机制 |
-| 内存屏障 | 没有原子操作和内存屏障：`_Atomic` 不在语言范围内（`docs/reference/language.md:344`），`src` 和 `targets` 中也没有 fence 指令。`volatile` 已有 | 经驱动接口使用 GPU 时不需要，屏障由驱动负责；CCX 自己驱动硬件时必须补上（见 4.9 节） |
-| 函数属性写法 | `docs/plans/language.md:13` 规定函数属性采用声明前缀 `#attr[...]`，现有 `#test[exit=N]`、`#mutate[...]` 都是这种形式 | 张量标记沿用这一形式即可 |
+| 浮点 | 语言不含浮点（[语言参考](../reference/language.md#表达式与语句)）；IR 类型只有 `I32`、`I64`、`PTR`、`VOID`（[src/types.ccx](../../src/types.ccx) 的 `Type`）。[语言演进计划](language.md#能力缺口)先做 Wasm，再做 AArch64 | 张量计算离不开 f32。第一个里程碑可以先做 int32 张量，让整条流水线不依赖浮点（见第 7 节） |
+| SIMD | IR 没有向量类型。所有目标包中唯一的 SIMD 是 Darwin 的 `opt.sum.i64` 区块，用写死的 v0–v7 编码 NEON 指令（[aarch64-macos-lp64.target](../../targets/aarch64-macos-lp64.target)）。x86-64、RV64 和 AArch64 Linux 的目标包都没有 SIMD 指令。现有寄存器分配器只分配通用寄存器 | CPU SIMD 变体依赖向量类型，可复用 P5、P7 的后端寄存器类和选指机制 |
+| 内存屏障 | 没有原子操作和内存屏障：`_Atomic` 不在语言范围内（[语言参考](../reference/language.md#表达式与语句)），`src` 和 `targets` 中也没有 fence 指令。`volatile` 已有 | 经驱动接口使用 GPU 时不需要，屏障由驱动负责；CCX 自己驱动硬件时必须补上（见 4.9 节） |
+| 函数属性写法 | [语言演进计划](language.md#发展方向)规定函数属性采用声明前缀 `#attr[...]`，现有 `#test[exit=N]`、`#mutate[...]` 都是这种形式 | 张量标记沿用这一形式即可 |
 | `@` 记号 | CCX 源码中尚未使用，只在文本 IR 中表示符号 | 可以用作矩阵乘运算符 |
-| 动态库 | Mach-O 产物只能链接一个动态库，即 libSystem（`docs/design/compiler.md:165`）；Linux 产物是纯静态 ELF，共享库还在待办中（`docs/plans/todo.md:108`） | macOS 上通过 libSystem 的 `dlopen`、`dlsym` 在运行时加载 libobjc、Metal 和 MPS；Linux 上的 GPU 要等动态 ELF |
-| 结构体容量 | 记录表已按页分配，上限为 256 | M0 将记录表改为可超过现有上限，先按自举清单核对实际用量 |
+| 动态库 | Mach-O 产物只能链接一个动态库，即 libSystem（[平台库导入清单](../design/compiler.md#平台库导入清单)）；Linux 产物是纯静态 ELF，共享库还在[待办清单](todo.md)的「链接与互操作」中 | macOS 上通过 libSystem 的 `dlopen`、`dlsym` 在运行时加载 libobjc、Metal 和 MPS；Linux 上的 GPU 要等动态 ELF |
+| 结构体容量 | 记录表已按页分配，上限为 384 | M0 将记录表改为可超过现有上限，先按自举清单核对实际用量 |
 | 过渡种子 | M1 新增 CCX 源码语法 | M1 按仓库自举流程准备过渡种子 |
 
 ## 1. 语言层：张量算法标记
@@ -100,7 +100,7 @@ layer(a, w, bias, out);
 4. **参数不退化成指针。** 在标记函数里，`const float a[128][256]` 是带形状的只读视图，非 `const` 的数组参数是输出。
    - 参数写成普通数组的形式，不要求是 heap。
    - 调用方可以传数组、`heap` 所有者或 `span`。推荐传 heap，因为它可以零拷贝或常驻设备（见 4.5 节）。传栈数组或全局数组也可以，代价是每次调用都要拷入拷出（见第 8 节第 6 项）。
-   - 数组的形状在编译期核对；`heap` 和 `span` 的长度在调用时检查，不符就陷入。按 `docs/plans/language.md:30`，受管访问允许运行时检查。
+   - 数组的形状在编译期核对；`heap` 和 `span` 的长度在调用时检查，不符就陷入。按[语言演进计划](language.md#取舍原则)，受管访问允许运行时检查。
 5. **别名。** 输出与输入重叠时，结果等同于先算到临时张量再赋值。局部张量的别名在编译期就能排除；`heap` 和 `span` 在运行时检测重叠，重叠时改用临时缓冲。
 6. **第一版函数体的限制**（编译期检查）：
    - 只允许三种语句：局部张量声明（写成普通数组，存储由编译器决定，见 1.4 节）、整个张量赋值，以及调用其他标记函数（见第 7 条）。
@@ -319,7 +319,7 @@ MSL 源码在运行时由 `newLibraryWithSource:options:error:` 编译，这一�
 
 ### 4.5 以 heap 为载体：零拷贝与跨设备复制
 
-**heap 为什么天然适合做载体。** heap 句柄不是地址，而是"代次 << 32 | 槽号"。每次访问元素都要经过 `__ccx_heap_at(handle, index)` 查槽，再用 `slot->payload` 算出地址（`runtime/heap_abi.ccx`，`runtime/managed_heap.ccx:252-258`）。载荷换了位置，句柄照样有效。因此 heap 的存储既可以放在设备能直接访问的内存里，实现零拷贝；也可以在主机和设备之间迁移。程序看到的始终是同一个句柄，源码不用任何改动。
+**heap 为什么天然适合做载体。** heap 句柄不是地址，而是"代次 << 32 | 槽号"。每次访问元素都要经过 `__ccx_heap_at(handle, index)` 查槽，再用 `slot->payload` 算出地址（[runtime/heap_abi.ccx](../../runtime/heap_abi.ccx) 和 [runtime/managed_heap.ccx](../../runtime/managed_heap.ccx)）。载荷换了位置，句柄照样有效。因此 heap 的存储既可以放在设备能直接访问的内存里，实现零拷贝；也可以在主机和设备之间迁移。程序看到的始终是同一个句柄，源码不用任何改动。
 
 **机制：**
 
@@ -336,7 +336,7 @@ MSL 源码在运行时由 `newLibraryWithSource:options:error:` 编译，这一�
    - 独立显存：设备副本无效时，经驱动拷贝过去，走固定暂存区或直接 DMA。
    - 设备之间（例如 GPU 到 NPU）：优先点对点传输，不支持时经主机中转。
 5. **回到主机（读取也一样）。** 主机访问 heap 时，设备版的 `__ccx_heap_at` 先查驻留状态。主机副本有效就直接返回地址，这是快速路径，只多一次读取和比较；副本无效时，先等设备完成，把数据拷回，再返回地址。
-6. **区分读和写。** 现在的 `__ccx_heap_at` 返回的地址既用于读也用于写，运行时分不出主机有没有改数据。前端生成下标访问时（`src/c.ccx:3025`）要区分读和写：写访问和取地址改用写入口，由它把设备副本标为过期。在现有版本中，两个入口实现完全相同，不增加开销。
+6. **区分读和写。** 现在的 `__ccx_heap_at` 返回的地址既用于读也用于写，运行时分不出主机有没有改数据。前端生成下标访问时（[src/c/expressions.ccx 的 `heap_element`](../../src/c/expressions.ccx)）要区分读和写：写访问和取地址改用写入口，由它把设备副本标为过期。在现有版本中，两个入口实现完全相同，不增加开销。
 7. **借用期间不迁移。** `span` 借用、`foreach`、`__ccx_heap_data`，以及 #24 外提到循环外的地址，都直接持有载荷地址。在借用存续期间，载荷必须在主机侧有效，并且不能移动。规则如下：
    - 建立借用时，按读写意图检查一次。
    - 编译器不把外提的地址跨过对标记函数的调用，调用返回后重新解析。
@@ -371,7 +371,7 @@ MSL 源码在运行时由 `newLibraryWithSource:options:error:` 编译，这一�
 
 ### 4.9 底层支持：CCX 自己驱动硬件时
 
-**现状。** CCX 已有 `volatile`，可用于 MMIO，也有裸机目标 `riscv64-none-lp64`。但它没有任何内存屏障或原子操作：`_Atomic` 不在语言范围内（`docs/reference/language.md:344`），`src` 和 `targets` 中也没有 fence 指令。在弱内存序的 AArch64 和 RISC-V 上，只靠 `volatile` 不能保证"先写好 DMA 描述符、再写门铃"的顺序。
+**现状。** CCX 已有 `volatile`，可用于 MMIO，也有裸机目标 `riscv64-none-lp64`。但它没有任何内存屏障或原子操作：`_Atomic` 不在语言范围内（[语言参考](../reference/language.md#表达式与语句)），`src` 和 `targets` 中也没有 fence 指令。在弱内存序的 AArch64 和 RISC-V 上，只靠 `volatile` 不能保证"先写好 DMA 描述符、再写门铃"的顺序。
 
 **需要补的能力：**
 
