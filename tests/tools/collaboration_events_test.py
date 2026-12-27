@@ -528,7 +528,8 @@ class IdlePromptTest(Events):
         third_process = self.watcher("lead")
         self.assertEqual(third_process.poll(), [])
         self.at("09:00:00")
-        self.prompt(third_process, "Second?")
+        message = self.prompt(third_process, "Second?")
+        self.assertTrue(message.startswith("主管已连续 3600 秒没有收到事件。\n"))
 
     def test_event_wins_at_the_deadline_and_resumes_from_the_next_prompt(self):
         self.started("lead")
@@ -585,8 +586,10 @@ class IdlePromptTest(Events):
                     else:
                         self.prompts.write_text(contents)
                     for command in ("watch", "wait"):
-                        with mock.patch.object(events, "print", create=True) as output:
+                        with mock.patch.object(events, command, return_value=0) as listen, \
+                                mock.patch.object(events, "print", create=True) as output:
                             result = events.main(["lead", command, "--repo", REPO, "--state", str(self.state)])
+                        listen.assert_not_called()
                         self.assertEqual(result, events.FAILED)
                         self.assertIn(error, output.call_args.args[0])
                         self.assertEqual(self.state.read_bytes(), before)
@@ -608,7 +611,7 @@ class IdlePromptTest(Events):
                 watcher = events.Watcher(events.ROLES[role], REPO, self.github, self.state,
                                          self.clock, idle=seconds)
                 self.at("12:00:00")
-                self.assertEqual(watch_once(watcher), "")
+                self.assertEqual(watcher.poll(), [])
 
     def test_wait_returns_the_configured_prompt_with_continuation_steps(self):
         self.started("lead")
@@ -621,14 +624,16 @@ class IdlePromptTest(Events):
         self.assertEqual(out.getvalue(), "主管已连续 120 秒没有收到事件。\n\nFirst?\n\nFirst body.\n"
                          f"{actions['idle']}\n{actions['wait-next']}\n")
 
-    def test_codex_retries_an_idle_prompt_without_consuming_it_early(self):
+    def test_codex_recomputes_an_idle_prompt_without_consuming_it_early(self):
         watcher = self.started("lead")
         self.at("08:30:00")
         before = self.state.read_bytes()
         send = mock.Mock(side_effect=events.DeliveryError("retry"))
+        delivery = events.CodexDelivery(watcher, send, lambda _: False)
         with self.assertRaises(events.DeliveryError):
-            events.CodexDelivery(watcher, send, lambda _: False).poll()
+            delivery.poll()
         self.assertEqual(self.state.read_bytes(), before)
+        self.assertFalse(delivery.pending.exists())
         send.side_effect = None
         delivery = events.CodexDelivery(self.watcher("lead"), send, lambda _: False)
         delivery.poll()
@@ -640,18 +645,24 @@ class IdlePromptTest(Events):
         delivery.poll()
         self.assertEqual(send.call_count, 2)
 
-    def test_disabling_codex_drops_a_pending_idle_prompt(self):
-        watcher = self.started("lead")
+    def test_codex_checks_for_new_events_after_an_idle_prompt_delivery_fails(self):
+        watcher = self.started("lead", [issue(9, pull=True)])
         self.at("08:30:00")
-        failed = mock.Mock(side_effect=events.DeliveryError("retry"))
+        send = mock.Mock(side_effect=events.DeliveryError("retry"))
         with self.assertRaises(events.DeliveryError):
-            events.CodexDelivery(watcher, failed, lambda _: False).poll()
-        disabled = events.Watcher(events.ROLES["lead"], REPO, self.github, self.state, self.clock, idle=0)
-        send = mock.Mock()
-        delivery = events.CodexDelivery(disabled, send, lambda _: False)
+            events.CodexDelivery(watcher, send, lambda _: False).poll()
+
+        self.at("11:00:00")
+        self.github.updated = [issue(9, ["status:review"], pull=True)]
+        send.reset_mock(side_effect=True)
+        delivery = events.CodexDelivery(self.watcher("lead"), send, lambda _: False)
         delivery.poll()
-        send.assert_not_called()
-        self.assertFalse(delivery.pending.exists())
+        actions = expected_steps("lead")
+        send.assert_called_once_with(
+            f"#9 pull request labeled status:review https://github.com/{REPO}/issues/9\n"
+            f"{actions['review']}\n\n{actions['codex-next']}")
+        delivery.poll()
+        self.assertEqual(send.call_count, 1)
 
 
 class CommandTest(Events):
@@ -1420,7 +1431,8 @@ with Path("QUEUES").open("a") as f:
         messages = self.until(lambda: self.records(self.queues), "lead worker did not send an idle prompt")
         self.assertEqual(messages[0]["thread"], "lead")
         message = messages[0]["message"]
-        self.assertIn("当前方向把控得对吗？", message)
+        (title, _), text = events.read_idle_prompts(prompt)[0]
+        self.assertIn(f"\n\n{title}\n\n{text}\n", message)
         self.assertIn(expected_steps("lead")["idle"], message)
         self.assertTrue(message.endswith(expected_steps("lead")["codex-next"]))
 

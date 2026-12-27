@@ -542,10 +542,10 @@ class CodexDelivery:
         if self.stopping(0):
             raise ListenerStopped()
         if message := codex_message(self.watcher.role, notices, self.watcher.actions):
-            # Label transitions come from snapshots and can disappear before a retry. Keep
-            # the sanitized batch itself beside the position so a replacement can retry it.
-            write_json(self.pending, {"previous": previous, "next": state, "message": message,
-                                      "idle": notices[0].action == "idle"})
+            if notices[0].action != "idle":
+                # Label transitions can disappear before a retry. An idle prompt can be
+                # recomputed after polling for fresh events.
+                write_json(self.pending, {"previous": previous, "next": state, "message": message})
             self.deliver(message)
 
     def poll(self):
@@ -554,8 +554,7 @@ class CodexDelivery:
             path = self.watcher.state_path
             # A crash after saving the cursor, or a foreground poll after shutdown, can
             # leave a staged batch whose cursor has already been superseded.
-            if (not batch.get("idle") or self.watcher.idle) and path.exists() \
-                    and sha256(path.read_bytes()).hexdigest() == batch["previous"]:
+            if path.exists() and sha256(path.read_bytes()).hexdigest() == batch["previous"]:
                 self.deliver(batch["message"])
                 self.watcher.save(batch["next"])
         else:
