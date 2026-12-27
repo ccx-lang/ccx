@@ -106,7 +106,7 @@ Shell 回归入口及共用的 `runner.sh` 位于 `tests/` 根目录。回归输
 | 类别 | 依赖 | 检查 | CI 中的位置 | 本地门禁 |
 | --- | --- | --- | --- | --- |
 | 测试质量 | 源码与测试 | `src/` 与 `runtime/` 的源码行数上限、LLVM 行与分支覆盖率（排除测试源码及其 C 视图）、libFuzzer 与 ASan/UBSan、Clang 结构体布局对拍、预定义源码变异、自举、门禁与协作工具的单元测试 | Linux quality | 运行 |
-| Markdown 检查 | 仓库 Markdown 和源码 | 文档链接、变更片段格式、事件工具测试和发布包测试，统一由 `tools/check_markdown.py` 运行 | 草稿 PR 和纯 Markdown PR 在 Change record 全部运行，其余在 Linux quality 运行 | `make check` 和门禁运行全部检查。钩子对所有提交检查暂存内容的链接，其余三项在对应文件有暂存改动时运行 |
+| Markdown 检查 | 仓库 Markdown 和源码 | 文档链接、变更片段格式、事件工具测试和发布包测试，统一由 `tools/check_markdown.py` 运行 | 草稿 PR 和纯 Markdown PR 在 Change record 全部运行，其余在 Linux quality 运行 | `make check` 和门禁运行全部检查。钩子对含非 Markdown 改动的暂存内容运行全部四项。只改 Markdown 时检查链接，并按暂存路径选择其他三项 |
 | 变更记录 | 源码与 PR 基线 | 变更片段的格式、保留已有片段及分支新增要求。汇总工具的测试使用临时 Git 仓库 | Change record 校验 PR，Linux quality 运行汇总和安装工具测试 | 片段格式随 Markdown 检查验证。与基线的比较由 `tools/changelog.py check --base` 执行 |
 | 性能记录 | 源码与 PR 基线 | 改动代码的提交是否带有相符的性能记录、结论是否符合分支和提交类型、记录只增不改，以及代码与门禁改动分开 | Change record 校验 PR 的每个提交 | 提交钩子检查暂存的改动，推送钩子检查推送的分支。性能门禁本身在本机运行，不在 CI 中运行 |
 | 编译器回归 | 被测编译器二进制 | `make check` 的回归脚本，以及 RV64 `virt` 和 Wasm 回归。脚本为全部目标生成产物，核对黄金字节、诊断和运行结果，并在仓库外验证已安装编译器的目标查找 | 每种宿主版各一次：Linux quality 用 Linux 宿主版，macOS check 用 macOS 宿主版。每个 macOS 自举任务用各自的 Stage 3 运行 `make check` 中除 `build/unit` 外的脚本，x86-64 的 Stage 3 经 Rosetta 运行 | 本机宿主版 |

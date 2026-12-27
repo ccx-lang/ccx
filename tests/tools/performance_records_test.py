@@ -73,6 +73,13 @@ class MeasuredTreeTest(Repository):
         nested = self.commit({"docs/performance/x.json": "x"})
         self.assertNotEqual(measured_tree(plain, repo=self.repo), measured_tree(nested, repo=self.repo))
 
+    def test_measured_tree_keeps_a_gitlink_named_like_markdown(self):
+        base = self.commit({"src/a.ccx": "a", "README.md": "readme"})
+        self.git("update-index", "--add", "--cacheinfo", f"160000,{base},module.md")
+        measured = measured_tree(self.git("write-tree"), repo=self.repo)
+        self.assertEqual(self.git("ls-tree", measured, "--", "module.md"), f"160000 commit {base}\tmodule.md")
+        self.assertNotEqual(measured, measured_tree(base, repo=self.repo))
+
     def test_markdown_changes_share_a_tree_from_any_directory(self):
         plain = self.commit({"src/a.ccx": "a", "README.md": "old", "docs/deleted.md": "gone"})
         (self.repo / "docs/deleted.md").unlink()

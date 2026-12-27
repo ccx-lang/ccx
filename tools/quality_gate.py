@@ -1221,8 +1221,8 @@ def content_tree():
 def record_pass(tree, report=None, *, check_macos=False):
     """Record that TREE passed, for tools/hooks/pre-commit in any worktree of this repository.
 
-    The record names the measured tree, TREE without the top-level performance/ directory, so a
-    performance record that `make performance` adds later keeps the pass."""
+    The record names the measured tree, TREE without Markdown files or the top-level performance/
+    directory, so a Markdown-only edit or a later performance record keeps the pass."""
     from performance_records import measured_tree
     common = git_output("rev-parse", "--git-common-dir")
     if not tree or not common:

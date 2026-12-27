@@ -12,7 +12,7 @@ import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
-# The path patterns select checks for a staged commit. An empty tuple runs on every commit.
+# Path patterns select checks for a Markdown-only commit. An empty tuple runs on every commit.
 CHECKS = (
     ("document links", ("tools/doc_links.py",), ()),
     ("change fragments", ("tools/changelog.py", "check"), ("changes/*",)),
@@ -96,6 +96,9 @@ def main():
         return check(ROOT, base=args.base)
     try:
         changed = staged_changes(args.staged)
+        # A change to the readers can make unchanged Markdown fail on the staged tree.
+        if any(not path.endswith(".md") for path in changed):
+            changed = None
         local = set(os.fsdecode(git("rev-parse", "--local-env-vars")).splitlines())
         env = {name: value for name, value in os.environ.items() if name not in local}
         with tempfile.TemporaryDirectory() as directory:

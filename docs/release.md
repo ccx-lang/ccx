@@ -189,14 +189,14 @@ ccx-0.2.0-aarch64-linux-lp64/
 
 | 命令 | 作用 |
 | --- | --- |
-| `check [--base REF \| --tree TREE]` | 校验所有片段的格式、部分和类型，忽略隐藏文件。给出 `--base` 时与当前分支和该提交的分叉点比较，要求保留已有片段，并至少新增一个片段。`--tree` 改为校验 Git tree 中的片段，供提交钩子检查暂存内容。 |
+| `check [--base REF]` | 校验所有片段的格式、部分和类型，忽略隐藏文件。给出 `--base` 时与当前分支和该提交的分叉点比较，要求保留已有片段，并至少新增一个片段。|
 | `preview` | 按发布格式输出尚未发布的变更。 |
 | `release VERSION` | 汇总片段、更新版本常量并删除片段。 |
 | `verify-release VERSION [--base REF]` | 验证版本常量、片段和发布记录，并输出发布说明。有基线时，预发布保留片段，正式发布验证版本小节包含基线片段的变更。 |
 
 工具从 `main` 的第一父提交历史中，找到把片段带入 `main` 的合并提交。标题为 `Merge pull request #N from …` 时取 `N`，压缩合并时取标题末尾的 `(#N)`。日期取合并提交的提交日期，按 UTC 计。PR 作者不用手填编号和日期。合并时使用 GitHub 的 merge commit 或 squash merge，保留标题中的 PR 编号。合并时改掉了编号的，工具用 GitHub CLI 查询以该提交合并的 PR，这时需要联网，并在本地登录 `gh` 或在工作流中提供 `GH_TOKEN`。
 
-CI 的 Change record 任务在 PR 中运行 `check --base` 对比目标分支，在合并队列中只校验格式。`release/` 分支改为运行 `verify-release`，不要求新增片段。该任务是 `main` 的必需检查，docs/ci.md 的测试矩阵列出它的内容。本地门禁运行工具自身的测试，并校验现有片段的格式。只改 Markdown 的提交不运行门禁，由提交钩子校验其中暂存的片段。
+CI 的 Change record 任务在 PR 中运行 `check --base` 对比目标分支，在合并队列中只校验格式。`release/` 分支改为运行 `verify-release`，不要求新增片段。该任务是 `main` 的必需检查，docs/ci.md 的测试矩阵列出它的内容。本地门禁运行工具自身的测试，并校验现有片段的格式。提交钩子用 `tools/check_markdown.py` 校验暂存的片段。只改 Markdown 时，改动 `changes/` 才运行片段检查。
 
 ## 一键安装
 

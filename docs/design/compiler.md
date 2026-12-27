@@ -867,7 +867,7 @@ LDFLAGS=-Wl,-ld_classic make quality \
 
 每次运行生成独立的 `build/quality/run-*` 目录，包括测试日志、LLVM JSON 与 HTML 覆盖率、fuzz 语料及崩溃样本目录。门禁、`tests/native_test.sh` 和 `make coverage-native` 各自只保留最新的 `CCX_KEEP_REPORTS` 份报告目录，默认 10 份。`make clean-reports` 删除全部报告，直接运行 `ccx test` 产生的 `build/test/run-*` 也由它清理。门禁失败返回非零状态。覆盖率来自插桩宿主版。自举阶段保留无外部工具的编译路径。AArch64 和 x86-64 Linux 可执行对应目标的回归，其他宿主可通过 `--aarch64-runner` 或 `--x86-64-runner` 指定运行器。将 `--compiler-under-test ./ccx-stage2` 加入 `QUALITY_ARGS` 后，门禁会用指定的编译器重复编译与执行回归，记录在 `candidate.log`。
 
-`make quality` 和 `make check-macos` 开始时按 `git add -A` 的范围计算被测内容的 Git tree，计算记录键时去掉顶层 `performance/` 目录和各级 `.md` 文件。检查通过且被测内容未变时，将通过记录写入 Git 公共目录，各工作树共享。完整门禁在 `ccx-quality/` 记录运行系统和报告，macOS 通过记录另存于 `ccx-quality/macos/`。`tools/hooks/pre-commit` 要求暂存内容有完整门禁记录，在 macOS 上还要求 macOS 通过记录。标注系统为 `Darwin` 的完整门禁记录也满足 macOS 要求。用 `git config core.hooksPath tools/hooks` 启用钩子。钩子先导出暂存 tree 并运行 `tools/check_markdown.py`。文档链接每次都查，变更片段、事件工具和发布包的检查在对应文件相对 HEAD 有改动时运行。纯 Markdown 提交通过这些检查即可提交。改名按原路径和新路径分别判断，把源码改名为 Markdown 仍需通过记录。只提交部分改动时，应让检查的内容与暂存内容一致。[提交钩子](../../tools/hooks/pre-commit)
+`make quality` 和 `make check-macos` 开始时按 `git add -A` 的范围计算被测内容的 Git tree，计算记录键时去掉顶层 `performance/` 目录和各级 `.md` 文件。检查通过且被测内容未变时，将通过记录写入 Git 公共目录，各工作树共享。完整门禁在 `ccx-quality/` 记录运行系统和报告，macOS 通过记录另存于 `ccx-quality/macos/`。`tools/hooks/pre-commit` 要求暂存内容有完整门禁记录，在 macOS 上还要求 macOS 通过记录。标注系统为 `Darwin` 的完整门禁记录也满足 macOS 要求。用 `git config core.hooksPath tools/hooks` 启用钩子。钩子先导出暂存 tree 并运行 `tools/check_markdown.py`。相对 HEAD 改动任何非 Markdown 文件时运行全部四项。只改 Markdown 时，每次检查文档链接，其余三项在各自读取的文件有改动时运行。纯 Markdown 提交通过这些检查即可提交。改名按原路径和新路径分别判断，把源码改名为 Markdown 仍需通过记录。只提交部分改动时，应让检查的内容与暂存内容一致。[提交钩子](../../tools/hooks/pre-commit)
 
 ### GitHub 合并门禁
 
