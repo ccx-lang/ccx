@@ -1,6 +1,23 @@
 module ccx.c;
 
 #test
+#mutate[array_position, comparison, return]
+void classifies_constant_array_positions(void)
+{
+    assert(array_position((unsigned long long)-1, 4, 1, 0) == ARRAY_OUTSIDE);
+    assert(array_position(0, 4, 0, 1) == ARRAY_ELEMENT);
+    assert(array_position(3, 4, 0, 0) == ARRAY_ELEMENT);
+    assert(array_position(4, 4, 0, 0) == ARRAY_END);
+    assert(array_position(5, 4, 0, 0) == ARRAY_OUTSIDE);
+    assert(array_position(9223372036854775808ULL, 4, 0, 0) == ARRAY_OUTSIDE);
+    assert(array_position(18446744073709551615ULL, 4, 0, 1) == ARRAY_OUTSIDE);
+    assert(array_position((unsigned long long)-4, 4, 1, 1) == ARRAY_END);
+    assert(array_position((unsigned long long)-5, 4, 1, 1) == ARRAY_OUTSIDE);
+    assert(array_position(0, 1, 0, 0) == ARRAY_ELEMENT);
+    assert(array_position(1, 1, 0, 0) == ARRAY_END);
+}
+
+#test
 #mutate[function_attributes, return]
 void recognizes_function_attribute_prefixes(void)
 {

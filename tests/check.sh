@@ -40,6 +40,22 @@ fi
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 
+python3 tests/constant_array_bounds.py "$ccx" "$tmp/array-bounds"
+for case in riscv64:riscv64-linux-lp64 aarch64:aarch64-linux-lp64 x86_64:x86-64-linux-lp64; do
+    if find_linux_runner "${case%:*}"; then
+        for opt in O0 O1; do
+            ${linux_runner:+"$linux_runner"} "$tmp/array-bounds/${case#*:}-$opt"
+        done
+    fi
+done
+for case in arm64:aarch64-macos-lp64 x86_64:x86-64-macos-lp64; do
+    if find_macos_runner "${case%:*}"; then
+        for opt in O0 O1; do
+            /usr/bin/arch "-${case%:*}" "$tmp/array-bounds/${case#*:}-$opt"
+        done
+    fi
+done
+
 sh tests/bare_elf.sh "$ccx"
 sh tests/wasm.sh "$ccx" --compile-only
 sh tests/ir_attributes.sh "$ccx"
