@@ -4,7 +4,7 @@ import tests.heap_owner as owner;
 
 static unsigned long long storage[1024];
 static unsigned used, released_count;
-static unsigned long long released[16];
+static unsigned long long released[24];
 static unsigned long long *latest_payload;
 static unsigned initializations;
 
@@ -68,6 +68,8 @@ static heap char make(unsigned count)
     heap char data[count];
     return data;
 }
+
+static int check_typedef_exits(void);
 
 export int main(void)
 {
@@ -143,5 +145,86 @@ export int main(void)
     struct Pair assignment = assignment_result();
     if (comma.first != 20 || comma.second != 22 || assignment.first != 19 || assignment.second != 23)
         return 11;
+    return check_typedef_exits();
+}
+
+struct TypedefOwner { heap int data; };
+
+static int typedef_block(void)
+{
+    int value;
+    {
+        typedef struct TypedefOwner BlockOwner;
+        BlockOwner object = {owner::create(1)};
+        value = object.data[0];
+    }
+    return value;
+}
+
+static int typedef_loop(int leave_with_break)
+{
+    int value = 0;
+    for (int i = 0; i < 1; ++i) {
+        typedef struct TypedefOwner LoopOwner;
+        LoopOwner object = {owner::create(1)};
+        value = object.data[0];
+        if (leave_with_break)
+            break;
+        continue;
+    }
+    return value;
+}
+
+static int typedef_goto(void)
+{
+    int value;
+    {
+        typedef struct TypedefOwner GotoOwner;
+        GotoOwner object = {owner::create(1)};
+        value = object.data[0];
+        goto done;
+    }
+done:
+    return value;
+}
+
+static int typedef_switch(int choice)
+{
+    switch (choice) {
+        typedef struct TypedefOwner CaseOwner;
+    case 1: return 5;
+    default: return 6;
+    }
+}
+
+/* Keep this file-scope typedef after the block-scope fixtures. */
+typedef struct ReturnOwner { heap int data; } ReturnOwner;
+
+static int typedef_return(void)
+{
+    heap int data[1] = {42};
+    return data[0];
+}
+
+static int released_one_int(unsigned before)
+{
+    return released_count == before + 1 && released[before] == sizeof(int);
+}
+
+static int check_typedef_exits(void)
+{
+    unsigned before = released_count;
+    if (typedef_return() != 42 || !released_one_int(before))
+        return 14;
+    if (typedef_block() != 42 || !released_one_int(before + 1))
+        return 15;
+    if (typedef_loop(1) != 42 || !released_one_int(before + 2))
+        return 16;
+    if (typedef_loop(0) != 42 || !released_one_int(before + 3))
+        return 17;
+    if (typedef_goto() != 42 || !released_one_int(before + 4))
+        return 18;
+    if (typedef_switch(1) != 5 || typedef_switch(0) != 6 || released_count != before + 5)
+        return 19;
     return 42;
 }

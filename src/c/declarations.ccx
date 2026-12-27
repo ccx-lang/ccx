@@ -551,7 +551,7 @@ static void heap_cleanup(Frontend *c, unsigned scope, source::Location loc)
     unsigned i = c->local_count;
     while (i > scope) {
         const Local *entry = &c->locals[--i];
-        if (entry->object.lvalue != HEAP_ELEMENT && managed_object(c, entry->object.type))
+        if (!entry->alias && entry->object.lvalue != HEAP_ELEMENT && managed_object(c, entry->object.type))
             managed_fields(c, entry->object, 1, loc);
     }
 }
