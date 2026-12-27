@@ -1,6 +1,6 @@
 #!/bin/sh
-# Refuse a commit whose staged tree has not passed `make quality`, or whose code change lacks its
-# performance record. The gate records the measured tree, the staged tree without the top-level
+# Require quality, a macOS check on Darwin, and a performance record for code changes.
+# The gates record the measured tree, the staged tree without the top-level
 # performance/ directory, so the record that `make performance` adds afterwards keeps the pass.
 # A commit that changes only Markdown files needs no gate run. Of the gate's checks only the document
 # links and the change fragments in changes/ read these files, so the hook checks the links of the
@@ -8,11 +8,6 @@
 # Enable with `git config core.hooksPath tools/hooks`; `git commit --no-verify` skips the check.
 set -eu
 tree=$(git write-tree)
-measured=$(python3 -B tools/performance_records.py measured-tree "$tree")
-records=$(git rev-parse --git-common-dir)/ccx-quality
-if [ -f "$records/$measured" ]; then
-    exec python3 -B tools/performance_records.py check-staged
-fi
 # Both paths of a renamed file count, whatever the rename settings, so renaming a source to
 # Markdown still needs a record.
 if git rev-parse -q --verify HEAD > /dev/null &&
@@ -22,6 +17,21 @@ if git rev-parse -q --verify HEAD > /dev/null &&
         python3 tools/changelog.py check --tree "$tree" || exit 1
     fi
     exit 0
+fi
+measured=$(python3 -B tools/performance_records.py measured-tree "$tree")
+records=$(git rev-parse --git-common-dir)/ccx-quality
+quality=$records/$measured
+macos=$records/macos/$measured
+if [ -f "$quality" ]; then
+    if [ "$(uname -s)" = Darwin ] && ! grep -Fxq 'system Darwin' "$quality" &&
+        ! { [ -f "$macos" ] && grep -Fxq 'system Darwin' "$macos"; }; then
+        cat >&2 <<MESSAGE
+pre-commit: the staged tree $tree (measured tree $measured) has no macOS pass record.
+Run make check-macos on macOS on exactly the content to commit.
+MESSAGE
+        exit 1
+    fi
+    exec python3 -B tools/performance_records.py check-staged
 fi
 cat >&2 <<MESSAGE
 pre-commit: the staged tree $tree (measured tree $measured) has not passed make quality.

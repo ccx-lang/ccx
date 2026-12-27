@@ -866,7 +866,7 @@ LDFLAGS=-Wl,-ld_classic make quality \
 
 每次运行生成独立的 `build/quality/run-*` 目录，包括测试日志、LLVM JSON 与 HTML 覆盖率、fuzz 语料及崩溃样本目录。门禁、`tests/native_test.sh` 和 `make coverage-native` 各自只保留最新的 `CCX_KEEP_REPORTS` 份报告目录，默认 10 份。`make clean-reports` 删除全部报告，直接运行 `ccx test` 产生的 `build/test/run-*` 也由它清理。门禁失败返回非零状态。覆盖率来自插桩宿主版。自举阶段保留无外部工具的编译路径。AArch64 和 x86-64 Linux 可执行对应目标的回归，其他宿主可通过 `--aarch64-runner` 或 `--x86-64-runner` 指定运行器。将 `--compiler-under-test ./ccx-stage2` 加入 `QUALITY_ARGS` 后，门禁会用指定的编译器重复编译与执行回归，记录在 `candidate.log`。
 
-门禁开始时按 `git add -A` 的范围计算被测内容的 git tree。通过且运行期间内容未变时，把该 tree 记录到 Git 公共目录的 `ccx-quality/` 中，同一仓库的各工作树共享这些记录。`tools/hooks/pre-commit` 拒绝暂存内容没有通过记录的提交，用 `git config core.hooksPath tools/hooks` 启用。暂存内容相对 HEAD 只改动 `.md` 文件时，钩子不要求通过记录。门禁中读取这些文件的只有文档链接检查和 `changes/` 下的变更片段，所以钩子用 `tools/doc_links.py --tree` 检查暂存内容的文档链接，改动片段时再用 `tools/changelog.py check --tree` 校验暂存的片段。改名按原路径和新路径分别判断，把源码改名为 Markdown 仍需通过记录。只提交部分改动时，应让门禁检查的内容与暂存内容一致。[提交钩子](../../tools/hooks/pre-commit)
+`make quality` 和 `make check-macos` 开始时按 `git add -A` 的范围计算被测内容的 Git tree，计算记录键时去掉顶层 `performance/` 目录。检查通过且被测内容未变时，将通过记录写入 Git 公共目录，各工作树共享。完整门禁在 `ccx-quality/` 记录运行系统和报告，macOS 通过记录另存于 `ccx-quality/macos/`。`tools/hooks/pre-commit` 要求暂存内容有完整门禁记录，在 macOS 上还要求 macOS 通过记录。标注系统为 `Darwin` 的完整门禁记录也满足 macOS 要求。用 `git config core.hooksPath tools/hooks` 启用钩子。暂存内容相对 HEAD 只改动 `.md` 文件时，钩子用 `tools/doc_links.py --tree` 检查暂存内容的文档链接，改动片段时再用 `tools/changelog.py check --tree` 校验暂存的片段。改名按原路径和新路径分别判断，把源码改名为 Markdown 仍需通过记录。只提交部分改动时，应让检查的内容与暂存内容一致。[提交钩子](../../tools/hooks/pre-commit)
 
 ### GitHub 合并门禁
 
@@ -957,10 +957,10 @@ export CCX_REQUIRE_RUNNERS='macos-arm64 macos-x86_64 clang'
 **macOS check。** 容器或 Linux 虚拟机中的门禁交叉生成 Mach-O 产物并检查 macOS 自举清单的容量余量。Mach-O 产物的执行、宿主版和 `install.sh` 在 macOS 上的行为由本机检查覆盖。运行这样的门禁之前，实现者先对同一份内容运行：
 
 ```sh
-python3 tests/tools/install_test.py && CCX_NATIVE_SCOPE=full make check
+make check-macos
 ```
 
-直接在 macOS 上运行 `make quality` 已经包含这些检查，不用另外运行。
+`make check-macos` 先运行安装器测试，再以 `CCX_NATIVE_SCOPE=full` 运行 `make check`，要求 `macos-arm64 macos-x86_64 clang`。在 macOS 上运行 `make quality` 也覆盖这些检查，同时登记完整门禁和 macOS 的通过结果。
 
 **macOS 自举和 x86-64 完整原生单测。** PR 改动 Mach-O、macOS 使用的运行时和目标描述或 `bootstrap-macos.ccx`，或者读代码不能确定 macOS 上的结果时，审核者在自己的工作树中对头提交运行下面整段命令。任一步失败时它立即停止，退出状态为 0 才算通过：
 

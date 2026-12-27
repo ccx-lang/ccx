@@ -32,7 +32,7 @@ HOST_VIEW_REVISIONS = 747b8f0a460fcbb402876a39cccc1bb824595e5f \
 	64d1055d8ad5b756deecdcbbdc14d55b62040525
 HOST_MODULE_INTERFACES = src/location.ccx src/types.ccx src/abi.ccx targets/riscv64-linux-lp64.target
 
-.PHONY: all check check-rv64-virt check-wasm quality performance coverage-native clean clean-reports
+.PHONY: all check check-macos check-rv64-virt check-wasm quality performance coverage-native clean clean-reports
 .PRECIOUS: build/%.c.deps.h
 all: ccx
 
@@ -102,6 +102,9 @@ check: ccx build/unit
 	sh tests/pe.sh ./ccx
 	sh tests/optimize.sh ./ccx
 	sh tests/native_test.sh ./ccx
+
+check-macos:
+	$(PYTHON) tools/check_macos.py
 
 check-rv64-virt: ccx
 	$(PYTHON) tests/virt/rv64_virt.py ./ccx build/rv64-virt

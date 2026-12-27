@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parent.parent
 CORE = tuple(ROOT / "src" / f"{name}.ccx" for name in
              ("parse", "digest", "ir_write", "target", "ir", "ir_attributes", "optimize", "mutate", "code", "wasm", "elf", "macho", "coff", "pe", "pdb", "object", "c", "build"))
 HOST_OS = "darwin" if platform.system() == "Darwin" else "linux"
+MACOS_CHECK_RUNNERS = ("macos-arm64", "macos-x86_64", "clang")
 HOST_STREAMS = ROOT / "runtime/host_platform.ccx"
 BYTE_MODULE = ROOT / "runtime/bytes.ccx"
 HOST_RUNTIME = (ROOT / "runtime/host.ccx", HOST_STREAMS, BYTE_MODULE, ROOT / "runtime" / f"host_{HOST_OS}.ccx")
@@ -243,6 +244,8 @@ def host_impl(clang, compiler, report, env):
 def required_checks(env):
     """Return the regression-script checks this gate run must not skip."""
     checks = ["riscv64", "clang"]
+    if platform.system() == "Darwin":
+        checks = ["riscv64", *MACOS_CHECK_RUNNERS]
     for runner, machine in (("QEMU_AARCH64", "aarch64"), ("QEMU_X86_64", "x86_64")):
         if env.get(runner) or (platform.system() == "Linux" and platform.machine() == machine):
             checks.append(machine)
@@ -1226,7 +1229,7 @@ def content_tree():
         return git_output("write-tree", env=env)
 
 
-def record_pass(tree, report):
+def record_pass(tree, report=None, *, check_macos=False):
     """Record that TREE passed, for tools/hooks/pre-commit in any worktree of this repository.
 
     The record names the measured tree, TREE without the top-level performance/ directory, so a
@@ -1235,16 +1238,33 @@ def record_pass(tree, report):
     common = git_output("rev-parse", "--git-common-dir")
     if not tree or not common:
         print("No commit record: the sources are not in a git repository", flush=True)
-        return
+        return False
     measured = measured_tree(tree, repo=ROOT)
     content = content_tree()
     if not content or measured_tree(content, repo=ROOT) != measured:
         print("No commit record: the working tree changed while the gate ran", flush=True)
-        return
+        return False
     records = (ROOT / common).resolve() / "ccx-quality"
-    records.mkdir(exist_ok=True)
-    (records / measured).write_text(f"report {report}\nhead {git_output('rev-parse', 'HEAD')}\n")
-    print(f"Recorded passing tree {measured}", flush=True)
+    system = platform.system()
+    receipt = f"head {git_output('rev-parse', 'HEAD')}\nsystem {system}\n"
+    if report is not None:
+        receipt = f"report {report}\n" + receipt
+    # Keep the Darwin proof when a later Linux run records quality for the same tree.
+    if system == "Darwin":
+        write_pass(records / "macos", measured, receipt)
+    if not check_macos:
+        write_pass(records, measured, receipt)
+    kind = "macOS passing" if check_macos else "passing"
+    print(f"Recorded {kind} tree {measured}", flush=True)
+    return True
+
+
+def write_pass(directory, tree, receipt):
+    directory.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=directory) as temporary:
+        pending = Path(temporary) / "record"
+        pending.write_text(receipt)
+        pending.replace(directory / tree)
 
 
 def main():

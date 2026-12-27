@@ -1,7 +1,5 @@
 #!/usr/bin/env python3
-"""Checks that tools/hooks/pre-commit accepts a recorded tree or a change to Markdown files only, whose
-staged document links and change fragments it checks, and that a staged code change carries its
-performance record."""
+"""Check the quality and macOS pass records, Markdown exception, and performance records."""
 
 import json
 import os
@@ -31,6 +29,8 @@ class HookRepository(unittest.TestCase):
         self.env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
         self.env.update(HOME=str(self.repo), GIT_CONFIG_NOSYSTEM="1")
         self.git("init", "-q")
+        self.env["PATH"] = str(self.repo / ".git/bin") + os.pathsep + self.env["PATH"]
+        self.select_system("Linux")
         self.write("README.md", "readme\n")
         self.write("src/main.c", "int main(void) { return 0; }\n")
         # The hook runs the record tool of the working tree.
@@ -46,6 +46,10 @@ class HookRepository(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
 
+    def select_system(self, system):
+        self.write(".git/bin/uname", f"#!/bin/sh\nprintf '%s\\n' {system}\n")
+        (self.repo / ".git/bin/uname").chmod(0o755)
+
     def commit(self):
         self.git("add", "-A")
         self.git("commit", "-q", "--no-verify", "-m", "base")
@@ -59,11 +63,12 @@ class HookRepository(unittest.TestCase):
         return result.returncode
 
 
-    def record_quality(self):
-        """Record that the measured tree of the staged tree passed the gate."""
-        records = self.repo / ".git" / "ccx-quality"
-        records.mkdir(exist_ok=True)
-        (records / measured_tree(self.git("write-tree").strip(), repo=self.repo)).write_text("report test\n")
+    def record_quality(self, system=None, *, macos=False):
+        """Write a pass record for the measured tree of the staged tree."""
+        measured = measured_tree(self.git("write-tree").strip(), repo=self.repo)
+        directory = ".git/ccx-quality/macos" if macos else ".git/ccx-quality"
+        stamp = f"system {system}\n" if system else ""
+        self.write(f"{directory}/{measured}", "report test\n" + stamp)
 
     def stage_record(self, verdict="neutral", candidate_tree=None, base="HEAD"):
         """Stage a performance record of the staged code change against BASE."""
@@ -96,6 +101,44 @@ class PreCommitTest(HookRepository):
         self.git("add", "-A")
         self.record_quality()
         self.assertEqual(self.hook(), 0)
+
+    def test_darwin_rejects_linux_and_legacy_quality_records(self):
+        self.commit()
+        self.write("tests/check.sh", "exit 0\n")
+        self.git("add", "-A")
+        for system in ("Linux", None):
+            with self.subTest(system=system):
+                self.record_quality(system)
+                self.select_system("Linux")
+                self.assertEqual(self.staged_hook().returncode, 0)
+                self.select_system("Darwin")
+                result = self.staged_hook()
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("has no macOS pass record", result.stderr)
+                self.assertIn("Run make check-macos", result.stderr)
+
+    def test_darwin_accepts_macos_check_with_quality_for_the_same_tree(self):
+        self.select_system("Darwin")
+        self.commit()
+        self.write("tests/check.sh", "exit 0\n")
+        self.git("add", "-A")
+        self.record_quality("Darwin", macos=True)
+        self.assertEqual(self.staged_hook().returncode, 1)
+        self.record_quality("Linux")
+        self.assertEqual(self.staged_hook().returncode, 0)
+        self.write("tests/check.sh", "exit 1\n")
+        self.git("add", "-A")
+        self.record_quality("Linux")
+        self.assertIn("has no macOS pass record", self.staged_hook().stderr)
+
+    def test_darwin_accepts_quality_from_darwin_alone(self):
+        self.select_system("Darwin")
+        self.commit()
+        self.write("tests/check.sh", "exit 0\n")
+        self.git("add", "-A")
+        self.record_quality("Darwin")
+        result = self.staged_hook()
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_refuses_a_code_change_without_a_performance_record(self):
         self.commit()
@@ -174,11 +217,13 @@ class PreCommitTest(HookRepository):
         self.assertEqual(self.hook(), 1)
 
     def test_checks_staged_change_fragments(self):
+        self.select_system("Darwin")
         # The hook runs the change record tool of the working tree.
         self.write("tools/changelog.py", (ROOT / "tools" / "changelog.py").read_text())
         self.commit()
         self.write("changes/feature.md", "- 未知部分 | 新增 | 内容。\n")
         self.git("add", "-A")
+        self.record_quality("Linux")
         result = subprocess.run(["sh", str(HOOK)], cwd=self.repo, env=self.env, capture_output=True, text=True)
         self.assertEqual(result.returncode, 1)
         self.assertIn("changes/feature.md:1: unknown part", result.stderr)
@@ -264,10 +309,12 @@ class MarkdownOnlyCheckTest(HookRepository):
 class QualityRecordTest(HookRepository):
     """The gate records the tree that the hook looks up."""
 
-    def record_pass(self):
+    def record_pass(self, system="Linux"):
         import quality_gate
         environment = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
-        with mock.patch.object(quality_gate, "ROOT", self.repo), mock.patch.dict(os.environ, environment, clear=True):
+        with mock.patch.object(quality_gate, "ROOT", self.repo), \
+             mock.patch.object(quality_gate.platform, "system", return_value=system), \
+             mock.patch.dict(os.environ, environment, clear=True):
             tree = quality_gate.content_tree()
             # make performance writes its record while or after the gate runs.
             self.write("performance/records/20261219T000000Z-x.json", json.dumps(sample_record()))
@@ -280,9 +327,81 @@ class QualityRecordTest(HookRepository):
         self.write("performance/records/20261218T000000Z-y.json", json.dumps(sample_record()))
         tree = self.record_pass()
         records = self.repo / ".git" / "ccx-quality"
-        self.assertEqual([path.name for path in records.iterdir()], [measured_tree(tree, repo=self.repo)])
-        self.assertNotEqual(measured_tree(tree, repo=self.repo), tree)
+        measured = measured_tree(tree, repo=self.repo)
+        self.assertEqual([path.name for path in records.iterdir()], [measured])
+        self.assertIn("system Linux\n", (records / measured).read_text())
+        self.assertNotEqual(measured, tree)
         self.assertEqual(self.hook(), 0)
+
+    def test_linux_quality_preserves_a_previous_darwin_pass(self):
+        self.select_system("Darwin")
+        self.commit()
+        self.write("tests/check.sh", "exit 0\n")
+        self.record_pass("Darwin")
+        tree = self.record_pass("Linux")
+        records = self.repo / ".git" / "ccx-quality"
+        measured = measured_tree(tree, repo=self.repo)
+        self.assertIn("system Linux\n", (records / measured).read_text())
+        self.assertIn("system Darwin\n", (records / "macos" / measured).read_text())
+        self.assertEqual(self.hook(), 0)
+
+
+class MacOSCheckTest(HookRepository):
+    def run_check(self, run, *, system="Darwin"):
+        import check_macos
+        import quality_gate
+        with mock.patch.object(check_macos, "ROOT", self.repo), \
+             mock.patch.object(quality_gate, "ROOT", self.repo), \
+             mock.patch.object(check_macos.platform, "system", return_value=system), \
+             mock.patch.object(check_macos, "subprocess", mock.Mock(
+                 run=run, CalledProcessError=subprocess.CalledProcessError)), \
+             mock.patch.dict(os.environ, {**self.env, "CCX_NATIVE_SCOPE": "baseline",
+                                          "CCX_NATIVE_TARGET": "riscv64-linux-lp64",
+                                          "CCX_REQUIRE_RUNNERS": "", "MAKEFLAGS": "-i"}, clear=True):
+            return check_macos.main()
+
+    def test_check_runs_install_and_full_host_checks_and_records_only_macos(self):
+        self.commit()
+        run = mock.Mock()
+        self.assertEqual(self.run_check(run), 0)
+        self.assertEqual([call.args[0] for call in run.call_args_list],
+                         [[sys.executable, "tests/tools/install_test.py"], ["make", "check"]])
+        for call in run.call_args_list:
+            env = call.kwargs["env"]
+            self.assertEqual(env["CCX_NATIVE_SCOPE"], "full")
+            self.assertEqual(env["CCX_REQUIRE_RUNNERS"], "macos-arm64 macos-x86_64 clang")
+            self.assertNotIn("CCX_NATIVE_TARGET", env)
+            self.assertNotIn("MAKEFLAGS", env)
+            self.assertTrue(call.kwargs["check"])
+        measured = measured_tree("HEAD", repo=self.repo)
+        directory = self.repo / ".git/ccx-quality"
+        self.assertIn("system Darwin\n", (directory / "macos" / measured).read_text())
+        self.assertFalse((directory / measured).exists())
+
+    def test_failed_check_records_nothing(self):
+        self.commit()
+        for earlier_commands in ([], [None]):
+            with self.subTest(earlier_commands=earlier_commands):
+                error = subprocess.CalledProcessError(1, "failed command")
+                run = mock.Mock(side_effect=[*earlier_commands, error])
+                self.assertEqual(self.run_check(run), 1)
+                self.assertFalse((self.repo / ".git/ccx-quality").exists())
+
+    def test_changed_working_tree_records_nothing(self):
+        self.commit()
+
+        def edit_during_check(argv, **kwargs):
+            if argv == ["make", "check"]:
+                self.write("tests/check.sh", "exit 0\n")
+
+        self.assertEqual(self.run_check(edit_during_check), 1)
+        self.assertFalse((self.repo / ".git/ccx-quality").exists())
+
+    def test_linux_rejects_the_entry_point_before_running_checks(self):
+        run = mock.Mock()
+        self.assertEqual(self.run_check(run, system="Linux"), 1)
+        run.assert_not_called()
+        self.assertFalse((self.repo / ".git/ccx-quality").exists())
 
 
 if __name__ == "__main__":

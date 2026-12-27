@@ -1,0 +1,1 @@
+- 开发流程 | 新增 | 新增 `make check-macos`，在 macOS 上提交时要求暂存内容有 macOS 通过记录，纯 Markdown 提交除外。
