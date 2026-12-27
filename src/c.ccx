@@ -92,7 +92,10 @@ typedef struct {
 enum { LVALUE = 1, AGGREGATE_TEMPORARY = 2, AGGREGATE_VIEW = 3, HEAP_ELEMENT = 4, HEAP_VIEW = 5 };
 /* Keep the integer constant restriction even when the value is known. A span over a
    string literal uses read-only elements while the expression keeps its C array type. */
-enum { EXPR_THROUGH_POINTER = 1, EXPR_NOT_INTEGER_CONSTANT = 2, EXPR_STRING_LITERAL = 4 };
+enum {
+    EXPR_THROUGH_POINTER = 1, EXPR_NOT_INTEGER_CONSTANT = 2, EXPR_STRING_LITERAL = 4,
+    EXPR_ARRAY_END = 8, EXPR_ARRAY_END_LVALUE = 16
+};
 /* Keep logical chains from counting their combined result and retain the known truth of a
    conditional expression whose selected arm is constant even though its IR uses a merge. */
 enum { COVERAGE_DYNAMIC = 0, COVERAGE_LOGIC = 1, COVERAGE_NONZERO = 2, COVERAGE_ZERO = 4, COVERAGE_EFFECT = 8 };
@@ -191,6 +194,19 @@ typedef struct {
     int has_cold_trap;
 } SourceTrace;
 
+typedef struct {
+    source::Location loc;
+    const char *message;
+    unsigned block;
+} BoundError;
+
+typedef struct {
+    BoundError *errors;
+    BoundError *address;
+    unsigned count, capacity;
+    int skip;
+} BoundChecks;
+
 typedef struct Frontend {
     types::Parser *p;
     types::Module *module;
@@ -230,6 +246,7 @@ typedef struct Frontend {
     CType function_result;
     ControlFlow control;
     SourceTrace trace;
+    BoundChecks bounds;
     int block;
 } Frontend;
 

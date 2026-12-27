@@ -500,8 +500,9 @@ expect_text "PASS ccx.build::keeps_source_anchors_in_the_object_view"
 expect_text "PASS ccx.c::spells_scalar_and_nested_declarator_types"
 expect_text "PASS ccx.c::qualifies_type_tags_by_defining_module"
 expect_text "PASS ccx.c::truncates_type_names_after_the_last_complete_fit"
-expect_rows '^Baseline: 49 passed, 0 failed, 0 errors$' \
-    '^Mutation score: 100% \(157 killed, 0 survived, 0 uncovered, 0 errors\)$' \
+expect_text "PASS ccx.c::classifies_constant_array_positions"
+expect_rows '^Baseline: 50 passed, 0 failed, 0 errors$' \
+    '^Mutation score: 100% \(164 killed, 0 survived, 0 uncovered, 0 errors\)$' \
     '^KILLED .* ccx\.build::test_runtime_module cbr -> swap successors by ccx\.build::configures_dumpability_in_the_linux_test_entry' \
     '^KILLED .* ccx\.c::define_numbered_value lt\.s -> lt-or-equal by ccx\.c::defines_numbered_values_after_rewind' \
     '^KILLED .* ccx\.c::discard_temporary_globals lt\.u -> lt-or-equal by ccx\.c::finds_appended_symbols_after_reusing_a_global_slot' \

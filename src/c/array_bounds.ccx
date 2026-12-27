@@ -1,0 +1,198 @@
+module ccx.c;
+
+enum { ARRAY_OUTSIDE, ARRAY_ELEMENT, ARRAY_END };
+
+static int array_position(types::uint64_t bits, unsigned extent, int negative, int subtract)
+{
+    if (bits && negative != subtract)
+        return ARRAY_OUTSIDE;
+    types::uint64_t position = negative ? 0ULL - bits : bits;
+    if (position > extent)
+        return ARRAY_OUTSIDE;
+    return position == extent ? ARRAY_END : ARRAY_ELEMENT;
+}
+
+static void report_bound(source::Location loc, const char *message)
+{
+    abi::fail(loc, message, nullptr);
+}
+
+static void queue_bound(Frontend *c, BoundError error)
+{
+    BoundChecks *checks = &c->bounds;
+    if (checks->count == checks->capacity) {
+        checks->capacity = checks->capacity ? checks->capacity * 2 : 4;
+        checks->errors = abi::host_resize(checks->errors, checks->capacity * sizeof *checks->errors);
+    }
+    checks->errors[checks->count++] = error;
+}
+
+static void reject_bound(Frontend *c, source::Location loc, const char *message)
+{
+    if (!c->bounds.skip && c->block >= 0)
+        queue_bound(c, (BoundError){loc, message, (unsigned)c->block});
+}
+
+static int bound_condition(const types::Function *fn, const types::Value *value,
+                           const unsigned char *reachable, unsigned *budget)
+{
+    types::int64_t literal;
+    if (coverage_constant(fn, value, &literal, budget))
+        return literal ? COVERAGE_NONZERO : COVERAGE_ZERO;
+    if (!*budget)
+        return COVERAGE_DYNAMIC;
+    int id = abi::ir_value(fn, value->name);
+    if (id < 0 || fn->def[id].block < 0)
+        return COVERAGE_DYNAMIC;
+    int operation = fn->def[id].order;
+    if (operation >= 0) {
+        const types::Operation *op = &fn->op[operation];
+        if (op->kind != types::COMPARE || op->args[1].name[0] || op->args[1].data.integer)
+            return COVERAGE_DYNAMIC;
+        if (abi::strcmp(op->name, "eq") && abi::strcmp(op->name, "ne"))
+            return COVERAGE_DYNAMIC;
+        int truth = bound_condition(fn, &op->args[0], reachable, budget);
+        if (truth && op->name[0] == 'e')
+            return truth == COVERAGE_ZERO ? COVERAGE_NONZERO : COVERAGE_ZERO;
+        return truth;
+    }
+
+    /* Logical and conditional expressions join through block parameters.
+       Consider only incoming values from predecessors that can execute. */
+    unsigned join = (unsigned)fn->def[id].block;
+    unsigned argument = (unsigned)id - fn->block[join].param_base;
+    int result = COVERAGE_DYNAMIC;
+    for (unsigned b = 0; b < fn->blocks; ++b) {
+        const types::Block *block = &fn->block[b];
+        if (!reachable[b] || block->end <= block->first)
+            continue;
+        const types::Operation *term = &fn->op[block->end - 1];
+        if (term->kind != types::BR || term->payload.edges[0].block != join + 1)
+            continue;
+        const types::Edge *edge = &term->payload.edges[0];
+        if (argument >= edge->argc)
+            return COVERAGE_DYNAMIC;
+        int truth = bound_condition(fn, &edge->args[argument], reachable, budget);
+        if (!truth || (result && result != truth))
+            return COVERAGE_DYNAMIC;
+        result = truth;
+    }
+    return result;
+}
+
+static void bound_reachable(const types::Function *fn, const unsigned char *previous,
+                            unsigned char *visited)
+{
+    abi::memset(visited, 0, types::MAX_BLOCKS);
+    visited[0] = 1;
+    unsigned queue[types::MAX_BLOCKS] = {0}, count = 1;
+    for (unsigned i = 0; i < count; ++i) {
+        const types::Block *block = &fn->block[queue[i]];
+        if (block->end <= block->first)
+            continue;
+        const types::Operation *term = &fn->op[block->end - 1];
+        unsigned first = 0, end = term->kind == types::BR ? 1 : 0;
+        if (term->kind == types::CBR) {
+            unsigned budget = NESTING_LIMIT;
+            int truth = bound_condition(fn, &term->args[0], previous, &budget);
+            end = 2;
+            if (truth) {
+                first = truth == COVERAGE_NONZERO ? 0 : 1;
+                end = first + 1;
+            }
+        }
+        for (unsigned e = first; e < end; ++e) {
+            int next = abi::ir_edge_block(fn, &term->payload.edges[e]);
+            if (next >= 0 && !visited[next]) {
+                visited[next] = 1;
+                queue[count++] = (unsigned)next;
+            }
+        }
+    }
+}
+
+/* Gotos can reach a block even when the surrounding condition is false. Use
+   the completed graph, revisiting joins when a predecessor is eliminated. */
+static void finish_bounds(Frontend *c)
+{
+    BoundChecks *checks = &c->bounds;
+    if (!checks->count)
+        return;
+    unsigned char previous[types::MAX_BLOCKS], visited[types::MAX_BLOCKS];
+    abi::memset(visited, 1, sizeof visited);
+    do {
+        abi::memcpy(previous, visited, sizeof previous);
+        bound_reachable(c->fn, previous, visited);
+    } while (abi::memcmp(previous, visited, sizeof previous));
+    for (unsigned i = 0; i < checks->count; ++i) {
+        const BoundError *error = &checks->errors[i];
+        if (visited[error->block])
+            report_bound(error->loc, error->message);
+    }
+    checks->count = 0;
+}
+
+static void check_constant_bound(Frontend *c, const types::Value *index, const types::Value *extent,
+                                 const char *message, source::Location loc)
+{
+    types::int64_t position, count;
+    unsigned budget = NESTING_LIMIT;
+    if (!c->bounds.skip && coverage_constant(c->fn, index, &position, &budget) &&
+        coverage_constant(c->fn, extent, &count, &budget) &&
+        (types::uint64_t)position >= (types::uint64_t)count)
+        reject_bound(c, loc, message);
+}
+
+static int offset_from_array_end(Frontend *c, const types::Value *end, types::int64_t index,
+                                 int negative, unsigned stride)
+{
+    if (!negative)
+        return index ? ARRAY_OUTSIDE : ARRAY_END;
+
+    /* The tagged pointer used a single PTRADD from the array base. Its byte
+       offset recovers the extent when a further subscript moves backwards. */
+    int definition = abi::ir_value(c->fn, end->name);
+    if (definition >= 0 && c->fn->def[definition].order >= 0) {
+        const types::Operation *add = &c->fn->op[c->fn->def[definition].order];
+        types::int64_t displacement;
+        unsigned budget = NESTING_LIMIT;
+        if (add->kind == types::PTRADD && coverage_constant(c->fn, &add->args[1], &displacement, &budget) &&
+            displacement > 0 && 0ULL - (types::uint64_t)index > (types::uint64_t)displacement / stride)
+            return ARRAY_OUTSIDE;
+    }
+    return ARRAY_ELEMENT;
+}
+
+static int check_array_offset(Frontend *c, const types::Value *base, Expr offset, const types::Value *index,
+                              unsigned extent, unsigned stride, int subtract, source::Location loc)
+{
+    unsigned budget = NESTING_LIMIT;
+    types::int64_t bits;
+    if (c->bounds.skip || (offset.flags & EXPR_NOT_INTEGER_CONSTANT) ||
+        !coverage_constant(c->fn, index, &bits, &budget))
+        return ARRAY_ELEMENT;
+    int negative = bits < 0 && !unsigned_type(c, offset.type);
+    int position = extent ? array_position((types::uint64_t)bits, extent, negative, subtract) :
+                   offset_from_array_end(c, base, bits, negative, stride);
+    if (position == ARRAY_OUTSIDE)
+        reject_bound(c, loc, "array subscript is out of bounds");
+    return position;
+}
+
+/* Only an address-of operand can keep a one-past lvalue. Record its origin
+   while parsing the operand so member access and other uses cannot hide it. */
+static unsigned array_indirection(Frontend *c, Expr address)
+{
+    if (!(address.flags & EXPR_ARRAY_END) || c->bounds.skip || c->block < 0)
+        return 0;
+    BoundError error = {address.value.loc, "array subscript is out of bounds", (unsigned)c->block};
+    BoundError *operand = c->bounds.address;
+    if (!operand) {
+        queue_bound(c, error);
+        return 0;
+    }
+    if (operand->message)
+        queue_bound(c, *operand);
+    *operand = error;
+    return EXPR_ARRAY_END_LVALUE;
+}

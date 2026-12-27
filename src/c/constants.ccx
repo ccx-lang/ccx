@@ -99,7 +99,10 @@ static CType unevaluated_type(Frontend *c, source::Location loc)
     blocks = f->blocks;
     types::OperandPool operand_mark = f->operand_pool;
     c->coverage = nullptr;
+    int skip_bounds = c->bounds.skip;
+    c->bounds.skip = 1;
     t = unary(c).type;
+    c->bounds.skip = skip_bounds;
     c->coverage = coverage;
     discard_temporary_globals(c, globals);
     if (!temporary) {

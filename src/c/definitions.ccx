@@ -53,6 +53,7 @@ static void definition(Frontend *c, unsigned id, const Declarator *decl, unsigne
         c->end_block();
     }
     finish_heap_gotos(c);
+    finish_bounds(c);
     if (tail >= 0 && abi::ir_block_reachable(f, (unsigned)tail)) {
         types::Operation *op = &f->op[ending];
         if (f->no_return)
@@ -88,6 +89,26 @@ static types::int64_t pointer_constant_offset(Frontend *c, Expr index, CType ele
     return constant_signed_op(c, '*', signed_bits(value), layout(c, element, &alignment, loc), 1, loc);
 }
 
+typedef struct {
+    types::uint64_t low;
+    types::int64_t high;
+} StaticArrayIndex;
+
+/* Keep element units until the final range check. The high word counts
+   carries and sign extensions, and fits even for a file full of offsets. */
+static void add_static_array_index(Frontend *c, StaticArrayIndex *sum, Expr index, int subtract)
+{
+    types::uint64_t bits = constant_bits(c, index), previous = sum->low;
+    int negative = !unsigned_type(c, index.type) && signed_bits(bits) < 0;
+    if (subtract) {
+        sum->low -= bits;
+        sum->high += negative - (previous < bits);
+    } else {
+        sum->low += bits;
+        sum->high += (sum->low < previous) - negative;
+    }
+}
+
 static int static_address(Frontend *c, CType type, const types::Global *object,
                           unsigned char *bytes, source::Location loc)
 {
@@ -95,6 +116,9 @@ static int static_address(Frontend *c, CType type, const types::Global *object,
     const char *symbol;
     CType from;
     types::int64_t addend = 0;
+    StaticArrayIndex index = {0};
+    unsigned extent = 0;
+    source::Location index_loc = loc;
     int addressed;
 
     if (abi::boolean_keyword(p->text) != types::BOOL_KEYWORD_NONE || abi::nullptr_keyword(p->text) ||
@@ -104,6 +128,7 @@ static int static_address(Frontend *c, CType type, const types::Global *object,
     if (!addressed && is(c, "\"")) {
         unsigned id = string_object(c);
         symbol = c->module->globals[id].name;
+        extent = c->types[c->global_types[id]].extent;
         from = pointer(c, array_element(c, c->global_types[id]));
     } else if (identifier(p->text)) {
         types::Parser look = *p;
@@ -123,6 +148,8 @@ static int static_address(Frontend *c, CType type, const types::Global *object,
         if (global >= 0 && (addressed || kind(c, c->global_types[global]) == C_ARRAY)) {
             CType source = c->global_types[global];
             symbol = c->module->globals[global].name;
+            if (!addressed)
+                extent = c->types[source].extent;
             from = pointer(c, addressed ? source : array_element(c, source));
         } else if (function >= 0) {
             symbol = c->module->functions[function]->name;
@@ -139,21 +166,34 @@ static int static_address(Frontend *c, CType type, const types::Global *object,
         return 0;
     }
     if (addressed && kind(c, pointed(c, from, loc)) == C_ARRAY && abi::take(p, "[")) {
-        CType element = array_element(c, pointed(c, from, loc));
+        CType array = pointed(c, from, loc);
+        CType element = array_element(c, array);
+        extent = c->types[array].extent;
         from = pointer(c, element);
-        addend = pointer_constant_offset(c, constant_expression(c), element, loc);
+        index_loc = p->loc;
+        add_static_array_index(c, &index, constant_expression(c), 0);
         abi::expect(p, "]");
     }
     /* Each additive operand binds tighter than + and -, so the offsets apply from left to right. */
     while (is(c, "+") || is(c, "-")) {
         char op = p->text[0];
         CType element = pointed(c, from, loc);
-        types::int64_t offset;
         abi::next(p);
         if (kind(c, element) == C_FUNCTION || kind(c, element) == C_VOID)
             abi::fail(loc, "static pointer offset requires a complete object type", symbol);
-        offset = pointer_constant_offset(c, constant_binary(c, PREC_MULTIPLICATIVE), element, loc);
-        addend = constant_signed_op(c, op, addend, offset, 1, loc);
+        index_loc = p->loc;
+        Expr term = constant_binary(c, PREC_MULTIPLICATIVE);
+        if (extent)
+            add_static_array_index(c, &index, term, op == '-');
+        else
+            addend = constant_signed_op(c, op, addend, pointer_constant_offset(c, term, element, index_loc),
+                                       1, index_loc);
+    }
+    if (extent && (index.low || index.high)) {
+        if (index.high || index.low > extent)
+            report_bound(index_loc, "array subscript is out of bounds");
+        unsigned align, size = layout(c, pointed(c, from, loc), &align, index_loc);
+        addend = signed_bits(index.low * size);
     }
     if (!pointer_assignable(c, type, from, loc))
         abi::fail(loc, "incompatible static pointer initializer", symbol);

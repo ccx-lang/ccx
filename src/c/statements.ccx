@@ -439,9 +439,12 @@ static Expr probe_assignment_target(Frontend *c)
     types::Coverage *coverage = c->coverage;
     Expr target;
     c->coverage = nullptr;
+    int skip_bounds = c->bounds.skip;
+    c->bounds.skip = 1;
     enter_expression(c);
     target = conditional(c);
     --c->expression_depth;
+    c->bounds.skip = skip_bounds;
     c->coverage = coverage;
     c->unit->usage.reference_count = references;
     discard_temporary_globals(c, globals);
