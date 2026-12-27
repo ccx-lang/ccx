@@ -47,7 +47,10 @@ class HookRepository(unittest.TestCase):
         path.write_text(text)
 
     def select_system(self, system):
-        self.write(".git/bin/uname", f"#!/bin/sh\nprintf '%s\\n' {system}\n")
+        self.fake_uname(f"printf '%s\\n' {system}")
+
+    def fake_uname(self, command):
+        self.write(".git/bin/uname", f"#!/bin/sh\n{command}\n")
         (self.repo / ".git/bin/uname").chmod(0o755)
 
     def commit(self):
@@ -116,6 +119,29 @@ class PreCommitTest(HookRepository):
                 self.assertEqual(result.returncode, 1)
                 self.assertIn("has no macOS pass record", result.stderr)
                 self.assertIn("Run make check-macos", result.stderr)
+
+    def test_refuses_a_recorded_tree_when_uname_cannot_identify_the_system(self):
+        self.commit()
+        self.write("tests/check.sh", "exit 0\n")
+        self.git("add", "-A")
+        self.record_quality("Linux")
+        for command in ("exit 1", "exit 0"):
+            with self.subTest(command=command):
+                self.fake_uname(command)
+                result = self.staged_hook()
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("cannot determine the operating system with uname -s", result.stderr)
+
+    def test_darwin_lists_both_missing_records_in_run_order(self):
+        self.select_system("Darwin")
+        self.commit()
+        self.write("tests/check.sh", "exit 0\n")
+        self.git("add", "-A")
+        result = self.staged_hook()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("has no macOS pass record", result.stderr)
+        self.assertIn("has not passed make quality", result.stderr)
+        self.assertLess(result.stderr.index("Run make check-macos"), result.stderr.index("Run make quality"))
 
     def test_darwin_accepts_macos_check_with_quality_for_the_same_tree(self):
         self.select_system("Darwin")

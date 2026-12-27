@@ -18,25 +18,32 @@ if git rev-parse -q --verify HEAD > /dev/null &&
     fi
     exit 0
 fi
+if ! system=$(uname -s) || [ -z "$system" ]; then
+    printf '%s\n' 'pre-commit: cannot determine the operating system with uname -s.' >&2
+    exit 1
+fi
 measured=$(python3 -B tools/performance_records.py measured-tree "$tree")
 records=$(git rev-parse --git-common-dir)/ccx-quality
 quality=$records/$measured
 macos=$records/macos/$measured
-if [ -f "$quality" ]; then
-    if [ "$(uname -s)" = Darwin ] && ! grep -Fxq 'system Darwin' "$quality" &&
-        ! { [ -f "$macos" ] && grep -Fxq 'system Darwin' "$macos"; }; then
-        cat >&2 <<MESSAGE
+missing=0
+if [ "$system" = Darwin ] &&
+    ! { [ -f "$quality" ] && grep -Fxq 'system Darwin' "$quality"; } &&
+    ! { [ -f "$macos" ] && grep -Fxq 'system Darwin' "$macos"; }; then
+    cat >&2 <<MESSAGE
 pre-commit: the staged tree $tree (measured tree $measured) has no macOS pass record.
 Run make check-macos on macOS on exactly the content to commit.
 MESSAGE
-        exit 1
-    fi
-    exec python3 -B tools/performance_records.py check-staged
+    missing=1
 fi
-cat >&2 <<MESSAGE
+if [ ! -f "$quality" ]; then
+    cat >&2 <<MESSAGE
 pre-commit: the staged tree $tree (measured tree $measured) has not passed make quality.
 Run make quality on exactly the content to commit: stage everything the gate saw,
 or set aside unrelated changes before running it. Passing trees are recorded in
 $records.
 MESSAGE
-exit 1
+    missing=1
+fi
+[ "$missing" -eq 0 ] || exit 1
+exec python3 -B tools/performance_records.py check-staged
