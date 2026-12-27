@@ -203,9 +203,11 @@ static void switch_label(Frontend *c, source::Location loc)
     unsigned block, i;
     if (!selection)
         abi::fail(loc, "case or default label outside a switch", nullptr);
-    for (i = selection->scope; i < c->local_count; ++i)
-        if (managed_object(c, c->locals[i].object.type))
+    for (i = selection->scope; i < c->local_count; ++i) {
+        const Local *entry = &c->locals[i];
+        if (!entry->alias && managed_object(c, entry->object.type))
             abi::fail(loc, "switch label skips managed initialization", nullptr);
+    }
     block = c->new_block(loc);
     if (abi::take(c->p, "case")) {
         Expr label = constant_expression(c);

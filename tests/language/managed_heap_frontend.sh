@@ -69,6 +69,8 @@ reject 2:18 'goto skips managed initialization: next' \
     'int main(void) { goto next; heap int data[1]; next: return 0; }'
 reject 2:49 'switch label skips managed initialization' \
     'int main(void) { switch (1) { heap int data[1]; case 1: return 1; } return 0; }'
+reject 2:97 'switch label skips managed initialization' \
+    'struct Owner { heap int data; }; int main(void) { switch (1) { typedef struct Owner T; T owner; case 1: return 1; } return 0; }'
 reject 2:84 'heap owner is borrowed by a local span: view' \
     'heap int make(void); int main(void) { heap int data[1]; span int view = data; data = make(); return 0; }'
 reject 2:28 'span element types or qualifiers do not match' \
