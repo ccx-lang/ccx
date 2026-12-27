@@ -15,6 +15,7 @@
 | [plans/evolution.md](plans/evolution.md) | 计划 | 编译器自身的迭代计划和过渡种子记录 |
 | [plans/tensor-gpu.md](plans/tensor-gpu.md) | 计划 | 张量与 GPU 领域扩展的独立提案 |
 | [plans/todo.md](plans/todo.md) | 计划 | 待办清单 |
+| [history/meta-migration.md](history/meta-migration.md) | 历史 | meta 容器的迁移计划，已完成 |
 | [history/macos.md](history/macos.md) | 历史 | macOS ARM64 原生输出与自举计划，已完成 |
 | [history/test-build.md](history/test-build.md) | 历史 | 测试构建与发布隔离计划，已完成 |
 | [release.md](release.md) | 流程 | 版本号、变更记录和发布步骤 |
