@@ -241,3 +241,133 @@ void numbers_the_files_of_a_module(void)
     assert(source_file(&unit, second_path) == 2);
     assert(source_file(&unit, other_path) == 0);
 }
+
+static void expect_type_name(const Frontend *c, CType type, const char *expected)
+{
+    char text[C_TYPE_NAME_SIZE + 2];
+    text[0] = '<';
+    text[C_TYPE_NAME_SIZE + 1] = '>';
+    type_name(c, type, text + 1);
+    assert(!abi::strcmp(text + 1, expected));
+    assert(text[0] == '<' && text[C_TYPE_NAME_SIZE + 1] == '>');
+}
+
+#test
+void spells_scalar_and_nested_declarator_types(void)
+{
+    Frontend *c = abi::host_resize(nullptr, sizeof *c);
+    abi::memset(c, 0, sizeof *c);
+    static const struct { CKind kind; char name[sizeof "unsigned long long"]; } scalars[] = {
+        {C_INT, "int"}, {C_UINT, "unsigned int"}, {C_LONG, "long"}, {C_ULONG, "unsigned long"},
+        {C_LLONG, "long long"}, {C_ULLONG, "unsigned long long"}, {C_SHORT, "short"},
+        {C_USHORT, "unsigned short"}, {C_CHAR, "char"}, {C_SCHAR, "signed char"},
+        {C_UCHAR, "unsigned char"}, {C_BOOL, "bool"}, {C_VOID, "void"}, {C_NULLPTR, "nullptr"}
+    };
+    for (unsigned i = 0; i < sizeof scalars / sizeof scalars[0]; ++i)
+        expect_type_name(c, scalar(c, scalars[i].kind), scalars[i].name);
+
+    CType character = scalar(c, C_CHAR), integer = scalar(c, C_INT), wide = scalar(c, C_LONG);
+    CType letters = pointer(c, character);
+    CType readonly_character = qualification(c, character, QUAL_CONST);
+    CType readonly_pointer = qualification(c, letters, QUAL_CONST);
+    expect_type_name(c, letters, "char *");
+    expect_type_name(c, pointer(c, readonly_character), "const char *");
+    expect_type_name(c, readonly_pointer, "char *const");
+    expect_type_name(c, qualification(c, pointer(c, readonly_pointer), QUAL_VOLATILE), "char *const *volatile");
+    expect_type_name(c, pointer(c, qualification(c, character, QUAL_CONST | QUAL_VOLATILE)),
+                     "const volatile char *");
+
+    CType row = intern_extent(c, C_ARRAY, integer, 4, 0);
+    CType row_pointer = pointer(c, row);
+    expect_type_name(c, row, "int[4]");
+    expect_type_name(c, row_pointer, "int (*)[4]");
+    expect_type_name(c, intern_extent(c, C_ARRAY, row, 3, 0), "int[3][4]");
+    expect_type_name(c, intern_extent(c, C_ARRAY, row_pointer, 2, 0), "int (*[2])[4]");
+    expect_type_name(c, intern_extent(c, C_ARRAY, pointer(c, integer), 4, QUAL_CONST), "int *const[4]");
+    expect_type_name(c, intern_extent(c, C_ARRAY, integer, 0, 0), "int[]");
+
+    CType callback = pointer(c, function_type(c, &(Prototype){integer, 2, {integer, letters}}));
+    CType factory = function_type(c, &(Prototype){callback, 1, {wide}});
+    CType consumer = function_type(c, &(Prototype){scalar(c, C_VOID), 1, {callback}});
+    expect_type_name(c, callback, "int (*)(int, char *)");
+    expect_type_name(c, factory, "int (*(long))(int, char *)");
+    expect_type_name(c, pointer(c, factory), "int (*(*)(long))(int, char *)");
+    expect_type_name(c, pointer(c, consumer), "void (*)(int (*)(int, char *))");
+    expect_type_name(c, pointer(c, function_type(c, &(Prototype){integer, 0, {0}})), "int (*)(void)");
+
+    expect_type_name(c, intern(c, C_HEAP, integer, 0), "heap int");
+    expect_type_name(c, intern(c, C_WEAK_HEAP, integer, 0), "weak heap int");
+    expect_type_name(c, intern(c, C_SPAN, readonly_character, 0), "span const char");
+
+    abi::host_resize(c->types, 0);
+    abi::host_resize(c->function_types, 0);
+    abi::host_resize(c, 0);
+}
+
+#test
+void qualifies_type_tags_by_defining_module(void)
+{
+    Frontend *c = abi::host_resize(nullptr, sizeof *c);
+    types::SourceModule *left = abi::host_resize(nullptr, sizeof *left);
+    types::SourceModule *right = abi::host_resize(nullptr, sizeof *right);
+    source::Location loc = {"type_names.ccx", 1, 1};
+    char tag[types::NAME_SIZE];
+
+    abi::memset(c, 0, sizeof *c);
+    abi::strcpy(left->name, "util.counter");
+    abi::strcpy(right->name, "other.counter");
+
+    c->unit = left;
+    scoped_symbol(tag, left, "Counter", loc);
+    CType first = intern(c, C_RECORD, append_record(c, loc, tag), 0);
+    CType anonymous = intern(c, C_RECORD, append_record(c, loc, ""), 0);
+    scoped_symbol(tag, left, "Mode", loc);
+    append_enum(c, tag);
+    CType mode = intern(c, C_ENUM, 0, 0);
+
+    c->unit = right;
+    scoped_symbol(tag, right, "Counter", loc);
+    CType second = intern(c, C_RECORD, append_record(c, loc, tag), 0);
+    scoped_symbol(tag, right, "Choice", loc);
+    unsigned index = append_record(c, loc, tag);
+    c->records.items[index]->is_union = 1;
+    CType choice = intern(c, C_RECORD, index, 0);
+
+    expect_type_name(c, first, "struct util.counter::Counter");
+    expect_type_name(c, second, "struct Counter");
+    expect_type_name(c, anonymous, "struct <anonymous>");
+    expect_type_name(c, mode, "enum util.counter::Mode");
+    expect_type_name(c, choice, "union Choice");
+    c->unit = left;
+    expect_type_name(c, first, "struct Counter");
+    expect_type_name(c, second, "struct other.counter::Counter");
+    expect_type_name(c, mode, "enum Mode");
+    expect_type_name(c, choice, "union other.counter::Choice");
+
+    abi::host_resize(c->records.page, 0);
+    abi::host_resize(c->records.items, 0);
+    abi::host_resize(c->enums, 0);
+    abi::host_resize(c->types, 0);
+    abi::host_resize(right, 0);
+    abi::host_resize(left, 0);
+    abi::host_resize(c, 0);
+}
+
+#test
+void truncates_type_names_after_the_last_complete_fit(void)
+{
+    Frontend *c = abi::host_resize(nullptr, sizeof *c);
+    abi::memset(c, 0, sizeof *c);
+    CType type = scalar(c, C_INT);
+    char expected[C_TYPE_NAME_SIZE] = "int ";
+    for (unsigned i = sizeof "int " - 1; i + 1 < C_TYPE_NAME_SIZE; ++i) {
+        expected[i] = '*';
+        type = pointer(c, type);
+    }
+    expect_type_name(c, type, expected);
+    abi::memcpy(expected + C_TYPE_NAME_SIZE - sizeof "...", "...", sizeof "...");
+    expect_type_name(c, pointer(c, type), expected);
+
+    abi::host_resize(c->types, 0);
+    abi::host_resize(c, 0);
+}

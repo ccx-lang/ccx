@@ -296,7 +296,6 @@ void fail(const char *message);
 
 与各阶段并行的改进：
 
-- 类型不匹配的诊断写出双方类型，例如 `int` 与 `char *`。
 - 编译器不自动创建输出目录。
 - 发布包附带 [语言参考](../reference/language.md)。包内文档指向未附带文件的链接改为仓库地址。
 

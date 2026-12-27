@@ -7,6 +7,7 @@ sh tests/test_source.sh "$ccx"
 sh tests/module_parts.sh "$ccx"
 sh tests/source_usage.sh "$ccx"
 python3 tests/frontend_diagnostics.py "$ccx"
+python3 tests/type_diagnostic_cache.py "$ccx"
 python3 tests/file_diagnostics.py "$ccx"
 sh tests/copy_order.sh "$ccx"
 sh tests/leaf_registers.sh "$ccx" aarch64-linux-lp64

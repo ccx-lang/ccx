@@ -50,6 +50,32 @@ CASES = (
      r"2:1: static assertion failed: \xED\xA0\x80\xF0\x9F"),
     ("long_detail", MODULE + 'static_assert(0, "' + r"中文🙂\t\x1B" * 512 + '");\n',
      "2:1: static assertion failed: " + r"中文🙂\t\x1B" * 512),
+    ("pointer_to_int", MODULE + 'int main(void) { char *p = "x"; int n = p; return n; }\n',
+     "2:37: incompatible C types: expected int, found char *"),
+    ("wrong_struct_argument", MODULE + "struct A { int value; };\nstruct B { int value; };\n"
+     "int f(struct A *a);\nint main(void) { struct B b; return f(&b); }\n",
+     "5:37: incompatible C types: expected struct A *, found struct B *"),
+    ("void_initializer", MODULE + "void f(void);\nint main(void) { int n = f(); return n; }\n",
+     "3:22: incompatible C types: expected int, found void"),
+    ("pointer_integer_equality", MODULE + "int main(void) { int *p = nullptr; return p == 1; }\n",
+     "2:45: incompatible C types: int * and int"),
+    ("incompatible_pointer_equality", MODULE + "int main(void) { int a = 0; char c = 0; return &a == &c; }\n",
+     "2:51: incompatible pointer operands: int * and char *"),
+    ("incompatible_conditional", MODULE + 'int main(void) { int a = 1; char *s = "x"; return a ? s : a; }\n',
+     "2:53: unsupported conditional operands: char * and int"),
+    ("typedef_assignment", MODULE + "typedef char *Text;\ntypedef Text Alias;\n"
+     'int main(void) { int n = 0; Alias p = "x"; n = p; return n; }\n',
+     "4:46: incompatible C types: expected int, found char *"),
+    ("incompatible_return", MODULE + 'int main(void) { char *p = "x"; return p; }\n',
+     "2:33: incompatible C types: expected int, found char *"),
+    ("unsupported_comparison", MODULE + "int main(void) { return nullptr < nullptr; }\n",
+     "2:33: unsupported comparison operand types: < between nullptr and nullptr"),
+    ("pointer_subtraction", MODULE + "int main(void) { int a = 0; char c = 0; return &a - &c; }\n",
+     "2:51: pointer subtraction requires compatible element types: int * and char *"),
+    ("static_type_mismatch", MODULE + "int invalid = (int *)nullptr == (int)(bool)nullptr;\n"
+     "int main(void) { return invalid; }\n", "2:30: incompatible C types"),
+    ("static_invalid_relational", MODULE + "int invalid = nullptr < nullptr;\n"
+     "int main(void) { return invalid; }\n", "2:23: unsupported comparison operand types: <"),
 )
 
 VALID = r"""module diagnostics;

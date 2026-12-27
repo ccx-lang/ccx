@@ -688,7 +688,8 @@ static Expr arithmetic(Frontend *c, Expr left, Expr right, const char *symbol, s
         unsigned align, bytes = layout(c, lt, &align, loc);
         Expr distance;
         if (lt != rt)
-            abi::fail(loc, "pointer subtraction requires compatible element types", nullptr);
+            fail_operand_types(c, loc, "pointer subtraction requires compatible element types",
+                               left.type, right.type, nullptr);
         a = load(c, left, loc);
         b = load(c, right, loc);
         distance = compute(c, types::PTRDIFF, "sub.wrap.i64", wide, a, b, loc);
@@ -740,8 +741,8 @@ static CType comparison_type(Frontend *c, Expr left, Expr right, const char *sym
     if (equality && null_constant(c, left) && null_constant(c, right))
         return pointer(c, scalar(c, C_VOID));
     if (equality && (a == C_POINTER || b == C_POINTER))
-        abi::fail(loc, "incompatible C types", nullptr);
-    abi::fail(loc, "unsupported comparison operand types", symbol);
+        fail_operand_types(c, loc, "incompatible C types", left.type, right.type, nullptr);
+    fail_operand_types(c, loc, "unsupported comparison operand types", left.type, right.type, symbol);
 }
 
 static Expr comparison(Frontend *c, Expr left, Expr right, const char *symbol, source::Location loc)
@@ -883,7 +884,7 @@ static CType conditional_type(Frontend *c, Expr yes, Expr no, source::Location l
         return qualification(c, yes.type, 0);
     if (b == C_POINTER && null_constant(c, yes))
         return qualification(c, no.type, 0);
-    abi::fail(loc, "unsupported conditional operands", nullptr);
+    fail_operand_types(c, loc, "unsupported conditional operands", yes.type, no.type, nullptr);
 }
 
 static void conditional_result(Frontend *c, Expr value, CType type, unsigned join, source::Location loc)
