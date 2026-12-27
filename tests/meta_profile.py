@@ -577,10 +577,10 @@ def check_manifest_alignment(compiler, root, parted=False):
     record[alternative + 20:alternative + 24] = bytes(4)
     check_bad_pair(record)
 
-    # Change a different object to force re-selection on a hit for the paired
-    # loop object. The relocated pointer is used as a value, never dereferenced.
-    padding.write_text('module profile.a_padding; static char bytes[2] = {65, 66};\n'
-                       'static char *volatile anchor = bytes - 1;\n'
+    # A negative relocation addend forces re-selection on a cache hit for
+    # the paired loop object. The padding function only compares the pointer.
+    padding.write_text('module profile.a_padding; static char byte = 65;\n'
+                       'static char *volatile anchor = &byte - 1;\n'
                        'extern "C" int padding(void) { return anchor != nullptr ? 7 : 6; }\n')
     fallback = build(reuse=1)
     assert fallback == build(select=False, cached=False) and fallback != aligned
