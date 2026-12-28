@@ -65,11 +65,13 @@ static Expr primary(Frontend *c)
             abi::expect(p, ")");
             if (kind(c, owner.type) == C_SPAN) {
                 length = rvalue(wide, load(c, span_field(c, owner, 1, loc), loc));
+                release_borrow(c, owner.flags, loc);
             } else {
                 if (!heap_kind(kind(c, owner.type)) || kind(c, owner.type) == C_WEAK_HEAP || !owner.lvalue)
                     abi::fail(loc, "span_size requires a span or named heap owner", nullptr);
-                Expr handle = rvalue(wide, load(c, owner, loc));
+                Expr handle = rvalue(wide, load(c, without_borrow_reference(owner), loc));
                 length = heap_unary_call(c, "__ccx_heap_length", wide, handle, loc);
+                release_borrow(c, owner.flags, loc);
             }
             CType size = size_type(c, 1);
             return rvalue(size, convert(c, length, size, loc));
@@ -78,13 +80,21 @@ static Expr primary(Frontend *c)
             Expr source = assignment(c);
             CType element = span_element_type(c, source, loc);
             Expr view = span_bind(c, intern(c, C_SPAN, element, 0), source, loc);
+            BorrowStart use = {c->fn->operations, c->block};
             protect_borrow(c, view);
             abi::expect(p, ",");
             Expr start = assignment(c);
+            BorrowStart bound = borrow_start(c);
+            protect_borrow(c, start);
             abi::expect(p, ",");
             Expr count = assignment(c);
             abi::expect(p, ")");
+            unprotect_borrow(c, start);
             unprotect_borrow(c, view);
+            if ((view.flags >> BORROW_VALUE_SHIFT) && !(view.flags & BORROW_SLOT))
+                view = retain_across_effects(c, view, use, loc);
+            if ((start.flags >> BORROW_VALUE_SHIFT) && !(start.flags & BORROW_SLOT))
+                start = retain_across_effects(c, start, bound, loc);
             return span_subrange(c, view, start, count, loc);
         }
         abi::fail(loc, imported ? "module does not export identifier" : "unknown C identifier", id);
@@ -116,11 +126,15 @@ static Expr increment(Frontend *c, Expr dest, int subtract, int postfix, source:
     if ((dest.lvalue != LVALUE && dest.lvalue != HEAP_ELEMENT) || !modifiable(c, dest.type) ||
         (!integer_type(c, dest.type) && kind(c, dest.type) != C_POINTER))
         abi::fail(loc, "increment requires a modifiable integer or pointer object", nullptr);
+    unsigned borrow = dest.flags;
+    dest.flags &= EXPR_FLAGS_MASK;
     old = rvalue(dest.type, load(c, dest, loc));
     one = rvalue(scalar(c, C_INT), integer(loc, 1));
     new_value = arithmetic(c, old, one, subtract ? "-" : "+", loc, &loc, &loc);
     updated = convert(c, new_value, dest.type, loc);
     store(c, dest, updated, loc);
+    if (borrow & BORROW_SLOT)
+        release_borrow(c, borrow, loc);
     c->mark_source(types::SOURCE_EXPLICIT);
     return coverage_form(postfix ? old : rvalue(dest.type, updated), COVERAGE_EFFECT);
 }
@@ -252,9 +266,10 @@ static Expr heap_element(Frontend *c, Expr base, Expr index, source::Location lo
     Expr position = rvalue(wide, convert(c, index, wide, loc));
     check_heap_bound(c, base, &position.value, loc);
     CType element = c->types[base.type].ref;
-    unsigned local = base.borrow_root ? 0 : local_object(c, base);
+    unsigned root = base.borrow_root;
+    unsigned local = root ? 0 : local_object(c, base);
     unsigned handle_load = c->fn->operations;
-    Expr handle = rvalue(wide, load(c, base, loc));
+    Expr handle = rvalue(wide, load(c, without_borrow_reference(base), loc));
     Expr arguments[] = {handle, position};
     Expr address = heap_runtime_call(c, "__ccx_heap_at", pointer(c, scalar(c, C_VOID)), 2,
                                      arguments, loc);
@@ -266,8 +281,16 @@ static Expr heap_element(Frontend *c, Expr base, Expr index, source::Location lo
         if (!c->fn->op[handle_load].volatile_access)
             c->fn->op[handle_load].kind = types::HEAP_LOAD;
     }
-    unsigned root = base.borrow_root ? base.borrow_root : local;
-    return (Expr){element, address.value, HEAP_ELEMENT, 0, root, 0};
+    if (!root)
+        root = local;
+    Expr result = {element, address.value, HEAP_ELEMENT, 0, root, 0};
+    if (base.lvalue == HEAP_ELEMENT)
+        result.flags |= borrow_value(c, handle.value) << BORROW_VALUE_SHIFT;
+    if (base.flags & BORROW_SLOT) {
+        result = retain_borrow(c, result, borrow_start(c), loc);
+        release_borrow(c, base.flags, loc);
+    }
+    return result;
 }
 
 static void trap_if(Frontend *c, Expr condition, source::Location loc)
@@ -309,7 +332,9 @@ static Expr span_element(Frontend *c, Expr view, Expr index, source::Location lo
         check_constant_bound(c, &position, &stored->args[1], "span subscript is out of bounds", loc);
     types::Value count = load(c, span_field(c, view, 1, loc), loc);
     types::Value base = load(c, span_field(c, view, 0, loc), loc);
-    return bounded_element(c, element, base, position, count, view.borrow_root, loc);
+    Expr result = bounded_element(c, element, base, position, count, view.borrow_root, loc);
+    result.flags = view.flags & ~EXPR_FLAGS_MASK;
+    return result;
 }
 
 static Expr span_subrange(Frontend *c, Expr view, Expr start, Expr count, source::Location loc)
@@ -346,6 +371,7 @@ static Expr span_subrange(Frontend *c, Expr view, Expr start, Expr count, source
     trap_if(c, compute(c, types::COMPARE, "lt.u", wide, available.value, size, loc), loc);
     types::Value base = load(c, span_field(c, view, 0, loc), loc);
     Expr result = span_make(c, view.type, base, size, view.borrow_root, loc);
+    result.flags = view.flags & ~EXPR_FLAGS_MASK;
     unsigned nonempty = c->new_block(loc), done = c->new_block(loc);
     c->branch(rvalue(wide, size), nonempty, done, loc, 0, (source::Location){0}, (source::Location){0});
     c->enter_block(nonempty);
@@ -395,9 +421,15 @@ static Expr postfix_tail(Frontend *c, Expr base, const char *start, source::Loca
         }
         if (abi::take(p, "[")) {
             source::Location index_loc = p->loc;
+            int borrowing = (base.flags >> BORROW_VALUE_SHIFT) && !(base.flags & BORROW_SLOT);
+            BorrowStart use;
+            if (borrowing)
+                use = borrow_start(c);
             protect_borrow(c, base);
             Expr index = expression(c);
             unprotect_borrow(c, base);
+            if (borrowing)
+                base = retain_across_effects(c, base, use, loc);
             Expr address;
             abi::expect(p, "]");
             if (current_element(c, base, index, &base))
@@ -410,8 +442,10 @@ static Expr postfix_tail(Frontend *c, Expr base, const char *start, source::Loca
                 types::Value position = convert(c, index, scalar(c, C_ULLONG), loc);
                 types::Value count = integer(loc, c->types[base.type].extent);
                 check_constant_bound(c, &position, &count, "array subscript is out of bounds", loc);
-                base = bounded_element(c, array_element(c, base.type), base.value, position, count,
-                                       base.borrow_root, loc);
+                Expr element = bounded_element(c, array_element(c, base.type), base.value, position,
+                                               count, base.borrow_root, loc);
+                element.flags = base.flags & ~EXPR_FLAGS_MASK;
+                base = element;
             } else if (heap_kind(kind(c, base.type))) {
                 if (kind(c, base.type) == C_WEAK_HEAP)
                     abi::fail(loc, "weak heap must be promoted before accessing elements", nullptr);
@@ -879,9 +913,15 @@ static Expr binary_expr(Frontend *c, int minimum)
             left.flags = flags;
             left.coverage_form = COVERAGE_LOGIC | truth | effects;
         } else {
+            int borrowing = (left.flags >> BORROW_VALUE_SHIFT) && !(left.flags & BORROW_SLOT);
+            BorrowStart use;
+            if (borrowing)
+                use = borrow_start(c);
             protect_borrow(c, left);
             right = binary_operand(c, power + 1);
             unprotect_borrow(c, left);
+            if (borrowing)
+                left = retain_across_effects(c, left, use, loc);
             int effects = coverage_effect(c, left) | coverage_effect(c, right);
             unsigned flags = (left.flags | right.flags) & EXPR_NOT_INTEGER_CONSTANT;
             left = power == PREC_EQUALITY || power == PREC_RELATIONAL
@@ -1023,6 +1063,9 @@ static types::Value managed_record_return(Frontend *c, Expr source, CType type, 
 
 static void copy_object(Frontend *c, Expr dest, Expr source, source::Location loc)
 {
+    unsigned borrow = source.flags;
+    if (borrow & BORROW_SLOT)
+        source.flags &= EXPR_FLAGS_MASK;
     CKind k = kind(c, dest.type);
     if (managed_record(c, dest.type))
         abi::fail(loc, "managed structure cannot be copied", nullptr);
@@ -1031,13 +1074,11 @@ static void copy_object(Frontend *c, Expr dest, Expr source, source::Location lo
         if (qualification(c, dest.type, 0) != qualification(c, source.type, 0) || !source.lvalue)
             abi::fail(loc, "aggregate copy requires a compatible object", nullptr);
         size = layout(c, dest.type, &alignment, loc);
-        if (size >= 64 || (k == C_RECORD && c->records.items[c->types[dest.type].ref]->is_union)) {
-            copy_bytes(c, dest, source, size, loc);
-            return;
-        }
         /* Each element address appends IR. Compute the destination first so the output
            does not depend on the order in which the host compiler evaluates arguments. */
-        if (k == C_ARRAY) {
+        if (size >= 64 || (k == C_RECORD && c->records.items[c->types[dest.type].ref]->is_union)) {
+            copy_bytes(c, dest, source, size, loc);
+        } else if (k == C_ARRAY) {
             for (i = 0; i < c->types[dest.type].extent; ++i) {
                 Expr to = array_object(c, dest, i, loc);
                 Expr from = array_object(c, source, i, loc);
@@ -1058,6 +1099,8 @@ static void copy_object(Frontend *c, Expr dest, Expr source, source::Location lo
         types::Value v = convert(c, source, dest.type, loc);
         store(c, dest, v, loc);
     }
+    if ((borrow & BORROW_SLOT) && ((borrow ^ dest.flags) & ~EXPR_FLAGS_MASK))
+        release_borrow(c, borrow, loc);
 }
 
 static void discard(Frontend *c, Expr value, source::Location loc)
@@ -1065,8 +1108,11 @@ static void discard(Frontend *c, Expr value, source::Location loc)
     if (heap_kind(kind(c, value.type)) || managed_record(c, value.type))
         abi::fail(loc, "managed owner cannot be discarded", nullptr);
     CKind k = kind(c, value.type);
-    if (value.lvalue != LVALUE || k == C_ARRAY || !volatile_object(c, value.type))
+    if (value.lvalue != LVALUE || k == C_ARRAY || !volatile_object(c, value.type)) {
+        if (value.flags & BORROW_SLOT)
+            release_borrow(c, value.flags, loc);
         return;
+    }
     if (k == C_RECORD) {
         Expr temp = object(c, qualification(c, value.type, 0), loc);
         copy_object(c, temp, value, loc);
@@ -1115,23 +1161,34 @@ static Expr assignment_expression(Frontend *c)
     if ((lhs.lvalue != LVALUE && lhs.lvalue != HEAP_ELEMENT) ||
         kind(c, lhs.type) == C_ARRAY || !modifiable(c, lhs.type))
         abi::fail(loc, "assignment requires a modifiable lvalue", nullptr);
+    int borrowing = (lhs.flags >> BORROW_VALUE_SHIFT) && !(lhs.flags & BORROW_SLOT);
+    BorrowStart use;
+    if (borrowing)
+        use = borrow_start(c);
     protect_borrow(c, lhs);
     rhs = assignment(c);
     unprotect_borrow(c, lhs);
+    if (borrowing)
+        lhs = retain_across_effects(c, lhs, use, loc);
     if (kind(c, lhs.type) == C_SPAN)
         abi::fail(loc, "span binding cannot be reassigned", nullptr);
     if (managed_object(c, lhs.type))
         abi::fail(loc, "managed assignment must be a standalone statement", nullptr);
-    if (symbol[0])
-        rhs = arithmetic(c, lhs, rhs, symbol, loc, &loc, &loc);
+    if (symbol[0]) {
+        Expr operand = lhs;
+        operand.flags &= EXPR_FLAGS_MASK;
+        rhs = arithmetic(c, operand, rhs, symbol, loc, &loc, &loc);
+    }
     if (kind(c, lhs.type) == C_RECORD) {
         copy_object(c, lhs, rhs, loc);
         int view = lhs.lvalue == HEAP_ELEMENT ? HEAP_VIEW : AGGREGATE_VIEW;
-        return (Expr){lhs.type, lhs.value, view, 0, 0, 0};
+        return (Expr){lhs.type, lhs.value, view, 0, 0, lhs.flags & ~EXPR_FLAGS_MASK};
     }
     v = convert(c, rhs, lhs.type, loc);
     store(c, lhs, v, loc);
     c->mark_source(types::SOURCE_ASSIGNMENT);
+    if (lhs.flags & BORROW_SLOT)
+        release_borrow(c, lhs.flags, loc);
     Expr result = expression_flags(rvalue(lhs.type, v), EXPR_NOT_INTEGER_CONSTANT);
     return coverage_form(result, COVERAGE_EFFECT);
 }

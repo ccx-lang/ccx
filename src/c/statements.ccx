@@ -166,8 +166,8 @@ static void foreach_statement(Frontend *c, source::Location loc)
     c->module->managed_host_view = 1;
     CType element_type = c->types[source.type].ref;
     Expr view = span_bind(c, intern(c, C_SPAN, element_type, 0), source, range_start);
-    /* Keep the borrow live and prevent control transfers from skipping its initialization. */
-    managed_local(c, "", view, scope, loc);
+    /* The range borrow survives each continue and ends when the loop is left. */
+    view = scoped_view(c, "", view, scope, loc);
     types::Value base = load(c, span_field(c, view, 0, loc), loc);
     types::Value count = load(c, span_field(c, view, 1, loc), loc);
     unsigned head = c->new_block(loc), body = c->new_block(loc);
@@ -193,6 +193,8 @@ static void foreach_statement(Frontend *c, source::Location loc)
     loop_body(c, &loop, loc);
     c->control.iteration = iteration.outer;
     finish_loop(c, &loop);
+    if (c->block >= 0 && c->control.heap_scope != heap_scope)
+        heap_cleanup(c, scope, loc);
     c->control.heap_scope = heap_scope;
     c->local_count = scope;
 }
@@ -490,11 +492,13 @@ static int managed_assignment(Frontend *c)
     --c->expression_depth;
     *p = end;
     check_heap_borrow(c, target, loc);
+    target = retain_borrow(c, target, borrow_start(c), loc);
     managed_fields(c, target, 1, loc);
     if (managed_record(c, target.type))
         receive_record(c, target, source, loc);
     else
         store(c, target, acquired, loc);
+    release_borrow(c, target.flags, loc);
     return 1;
 }
 
