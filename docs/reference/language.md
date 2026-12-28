@@ -346,6 +346,14 @@ heap int owner[] = observer;
 
 被遍历的局部变量可以用本轮绑定的下标直接访问。例如在 `foreach (i, item in items)` 内，`items[i]` 和 `item` 共用已经验证的元素地址。`items[i + 1]`、`other[i]` 等访问沿用各自的下标检查。`foreach` 是保留关键字，`in` 在循环头连接绑定和范围表达式。
 
+### 堆引用形参与只读路径
+
+`heap T name` 和 `heap T name[]` 作形参时分别拥有一个对象和一组对象的引用。调用时取得一份拥有型引用，退出函数时释放。对象与调用方共享，形参变量可改为引用另一个对象。实参可以是局部引用、字段、拥有型返回值、`T{}`、`T[n]` 或 `nullptr`。从弱引用取得拥有型实参时，过期的引用得到空值。`weak heap` 形参接收观察引用。参数按现有的调用求值顺序各求值一次。组形参写 `[]`，单个基础值用普通形参，一组基础值用 `span T name` 或 `heap T name[]`。
+
+`heap const T` 形参接受可修改引用或只读引用。函数体只读地访问这条引用路径，返回形参或其下层引用时用 `heap const T`。例如，`heap const struct Node next(heap const struct Node node) { return node.next; }` 返回一个只读引用。省略 `const` 的 `heap` 形参要求实参可以修改。带堆形参的函数使用 CCX 直接调用，也可作为跨模块函数或方法。
+
+经 `heap const T`、`span const T` 和 `const` 结构体读到的堆引用也只读。比如 `node` 是只读引用时，`node.next` 能读取，`node.next.value = 1` 和 `node.next = nullptr` 都会报错。赋值的许可由左侧路径决定。复制、传参、返回、弱引用提升和借用都保留只读限制，可修改的引用可以转为只读引用。从只读路径取得的受管结构体值只能交给带 `const` 的对象或返回类型。经另一个可修改引用仍可修改同一对象。裸指针字段沿用普通 C 的访问规则。
+
 WebAssembly 当前可在函数内用 `span` 借用普通数组。传递 `span` 形参需要聚合参数支持，堆运行时需要通过函数指针调用分配器和清理函数，这些用法受当前 WebAssembly 后端能力限制。
 
 ## 表达式与语句

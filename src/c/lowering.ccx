@@ -634,6 +634,9 @@ static types::Value call_argument(Frontend *c, Expr actual, CType type, source::
     return actual.value;
 }
 
+static Expr heap_source(Frontend *c, CType type, int allow_comma);
+static types::Value heap_acquire(Frontend *c, Expr source, CType type, source::Location loc);
+
 static Expr call(Frontend *c, const Prototype *sig, const char *symbol, const Expr *receiver,
                  const types::Value *callee, source::Location loc)
 {
@@ -654,9 +657,14 @@ static Expr call(Frontend *c, const Prototype *sig, const char *symbol, const Ex
             Expr actual;
             if (a == sig->argc)
                 abi::fail(p->loc, "too many function arguments", symbol);
-            actual = assignment(c);
-            if (kind(c, sig->args[a]) == C_SPAN) {
-                Expr view = span_bind(c, sig->args[a], actual, loc);
+            CType parameter = sig->args[a];
+            CKind parameter_kind = kind(c, parameter);
+            if (heap_kind(parameter_kind)) {
+                actual = heap_source(c, parameter, 0);
+                args[a] = heap_acquire(c, actual, parameter, loc);
+            } else if (parameter_kind == C_SPAN) {
+                actual = assignment(c);
+                Expr view = span_bind(c, parameter, actual, loc);
                 view = retain_borrow(c, view, borrow_start(c), loc);
                 if (view.flags & BORROW_SLOT)
                     slots[held++] = view.flags;
@@ -665,7 +673,8 @@ static Expr call(Frontend *c, const Prototype *sig, const char *symbol, const Ex
                     ++c->control.argument_borrows[borrowed[a] - 1];
                 args[a] = view.value;
             } else {
-                args[a] = call_argument(c, actual, sig->args[a], loc);
+                actual = assignment(c);
+                args[a] = call_argument(c, actual, parameter, loc);
             }
             a++;
         } while (abi::take(p, ","));
@@ -867,12 +876,16 @@ static types::Value heap_return(Frontend *c, Expr source, CType type, source::Lo
         return integer(loc, 0);
     if (heap_kind(kind(c, source.type)) && c->types[source.type].extent != c->types[type].extent)
         abi::fail(loc, "heap return cannot mix a single object and a group; match the return type's []", nullptr);
-    if (source.type != type)
+    if (kind(c, source.type) != kind(c, type) ||
+        !compatible_heap_element(c, c->types[source.type].ref, c->types[type].ref))
         abi::fail(loc, "heap return requires the declared heap type", nullptr);
+    if (source.lvalue == HEAP_ELEMENT && kind(c, type) == C_HEAP) {
+        if (!source.borrow_root || !(c->locals[source.borrow_root - 1].object.flags & EXPR_HEAP_PARAMETER))
+            abi::fail(loc, "cannot transfer ownership out of a borrowed element", nullptr);
+        return heap_acquire(c, source, type, loc);
+    }
     types::Value value = load(c, source, loc);
     if (source.lvalue && kind(c, type) != C_WEAK_HEAP) {
-        if (source.lvalue == HEAP_ELEMENT)
-            abi::fail(loc, "cannot transfer ownership out of a borrowed element", nullptr);
         check_heap_borrow(c, source, loc);
         store(c, source, integer(loc, 0), loc);
     }
@@ -885,7 +898,7 @@ static types::Value heap_acquire(Frontend *c, Expr source, CType type, source::L
     if (from == C_NULLPTR)
         return integer(loc, 0);
     CType wide = scalar(c, C_ULLONG);
-    if (!heap_kind(from) || c->types[source.type].ref != c->types[type].ref)
+    if (!heap_kind(from) || !compatible_heap_element(c, c->types[source.type].ref, c->types[type].ref))
         abi::fail(loc, "heap assignment requires a compatible element type", nullptr);
     if (c->types[source.type].extent != c->types[type].extent)
         abi::fail(loc, "heap assignment cannot mix a single object and a group; match the source and destination []",

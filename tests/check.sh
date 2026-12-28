@@ -2229,7 +2229,7 @@ run_union_initializers_host()
 
 run_managed_heap()
 {
-    for fixture in managed_heap_allocator heap_reference_syntax; do
+    for fixture in managed_heap_allocator heap_reference_syntax heap_parameters; do
         for optimization in -O0 -O1; do
             "$ccx" build "tests/language/$fixture.build" \
                 --target-file="targets/$1.target" "$optimization" -o "$tmp/managed-$1"
@@ -2249,7 +2249,7 @@ if [ -n "$heap_host_target" ]; then
 fi
 if [ -n "$clang" ] && [ -n "$heap_host_target" ]; then
     run_union_initializers_host "$heap_host_target"
-    for fixture in managed_heap_allocator heap_reference_syntax; do
+    for fixture in managed_heap_allocator heap_reference_syntax heap_parameters; do
         "$ccx" build "tests/language/$fixture.build" \
             --target-file="targets/$heap_host_target.target" --emit=host-c -o "$tmp/managed_heap_host.c"
         "$clang" -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror "$tmp/managed_heap_host.c" -o "$tmp/managed_heap_host"

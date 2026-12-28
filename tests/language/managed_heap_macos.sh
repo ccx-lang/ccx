@@ -74,7 +74,7 @@ EOF
 project "$tmp/view.build" "$tmp/projected-view"
 expect_42 "$tmp/projected-view"
 
-for fixture in managed_heap_allocator heap_reference_syntax; do
+for fixture in managed_heap_allocator heap_reference_syntax heap_parameters; do
     manifest="tests/language/$fixture.build"
     for optimization in -O0 -O1; do
         "$ccx" build "$manifest" --target-file="targets/$target.target" "$optimization" -o "$tmp/$fixture"

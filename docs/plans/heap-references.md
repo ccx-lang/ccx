@@ -12,7 +12,7 @@
 
 这里集中列出已确定的写法，细节和依据见后面各节。「来源」为「补充」的由主管提出，实现中发现更简单的做法时可以调整，其余由维护者确定。
 
-局部与字段的现行规则见[受管堆与借用](../reference/language.md#受管堆与借用)。以下写法待实现。
+受管引用的现行规则见[受管堆与借用](../reference/language.md#受管堆与借用)。以下写法待实现。
 
 | 写法 | 含义 | 来源 | Issue |
 | --- | --- | --- | --- |
@@ -23,9 +23,6 @@
 | 写法 | 含义 | 来源 | Issue |
 | --- | --- | --- | --- |
 | `f(heap Node node)`、`f(heap int data[])` | 引用一个或一组，是否只读由每次调用的实参决定 | 维护者 | [#216](https://github.com/ccx-lang/ccx/issues/216) |
-| `f(heap const Node node)` | 函数承诺不修改，返回它或它的下层引用时也只读 | 维护者 | [#216](https://github.com/ccx-lang/ccx/issues/216) |
-| `heap const Node b = a;` | 同一个对象的只读引用 | 维护者 | [#216](https://github.com/ccx-lang/ccx/issues/216) |
-| `node.next.value = 1`，`node` 只读 | 报错，`const` 向下传递到每一层 `heap` 引用 | 维护者 | [#216](https://github.com/ccx-lang/ccx/issues/216) |
 | `p->next->value = 1`，`p` 是 `const T *` | 报错，裸指针字段规则相同 | 维护者 | [#218](https://github.com/ccx-lang/ccx/issues/218) |
 | `T *const p` | 与 C 相同，只限制指针变量本身 | 补充 | [#218](https://github.com/ccx-lang/ccx/issues/218) |
 
@@ -45,7 +42,7 @@
 
 ## 堆引用作形参
 
-形参 `heap T name` 引用一个对象，`heap T name[]` 引用一组，都不创建对象。`heap int n` 作形参报错，单个数值写 `int n`，一组数值写 `span int n` 或 `heap int n[]`。调用期间函数持有一份引用，对象一直有效。函数读写的是调用方的同一个对象，给形参本身赋值只影响函数内部。
+堆形参和显式 `const` 形参的现行规则见[受管堆设计](../design/managed-heap.md#堆形参与只读引用)。以下是省略 `const` 时计划增加的推断。
 
 形参不写 `const` 时，函数是通用的，是否只读由每次调用的实参决定：
 
@@ -62,20 +59,6 @@ heap struct Node z = find(b);          // 报错
 clear(a);                              // 合法
 clear(b);                              // 报错，诊断指出 clear 中修改对象的位置
 ```
-
-形参写 `const` 时，是函数对所有调用方的承诺，在函数体内检查：
-
-```c
-int sum(heap const struct Node node);                                               // 可传可修改或只读的引用
-heap const struct Node next(heap const struct Node node) { return node.next; }      // 合法，结果总是只读
-heap struct Node leak(heap const struct Node node) { return node.next; }            // 报错：去掉了 const
-void bad(heap const struct Node node) { node.value = 0; }                           // 报错：在函数定义处
-```
-
-| 形参 | 谁决定不修改 | 在哪里报错 |
-| --- | --- | --- |
-| 不写 `const` | 调用方，传只读引用即可 | 调用处 |
-| 写 `const` | 函数作者 | 函数体内 |
 
 编译器为每个不写 `const` 的形参得出两项结论：
 
@@ -109,7 +92,7 @@ heap struct Node shallow(heap struct Node node)        // shallow(b) 报错
 
 `weak heap` 形参同样推断。`span` 形参不做推断，只读引用只能传给 `span const T`。从形参经裸指针字段取得的指针同样计入两项结论：`node.item->value = 1`、把 `node.item` 传给 `T *` 形参，或存进局部指针变量以外的非 `const T *` 位置，都需要 `node` 可修改，对来自 `node` 的局部指针取地址也一样，返回 `node.item` 则结果跟随实参。这一点随裸指针字段的规则在 [#218](https://github.com/ccx-lang/ccx/issues/218) 实现，在那之前裸指针字段沿用 C 的规则。
 
-**现状。** 编译器报 `managed owners cannot be parameters`，只能用 `span` 形参传递。`heap T` 也不能赋给 `heap const T`。
+**现状。** 省略 `const` 的堆形参要求可修改实参。
 
 **依据。**
 
@@ -119,44 +102,12 @@ heap struct Node shallow(heap struct Node node)        // shallow(b) 报错
 
 ## `const` 向下传递
 
-`const` 表示从这里往下都只读。经只读路径取得的引用和指针，指向的对象同样只读。
+受管引用的只读传播见[受管堆设计](../design/managed-heap.md#堆形参与只读引用)。裸指针字段的后续规则由 [#218](https://github.com/ccx-lang/ccx/issues/218) 实现。
 
-```c
-struct Item { struct Item *next; int value; };
+经只读结构体路径读取的裸指针字段（包括数组中的指针字段）只能用来读取其目标。带可修改指针字段的结构体从只读路径按值复制、传参或返回时，接收方须带 `const`。`T *const p` 仍只限制指针变量，`T *const *q` 和 `span const IntPtr` 同理。传播发生在经只读路径读取结构体字段时。
 
-void f(const struct Item *p, heap const struct Node node)
-{
-    p->next->value = 1;                     // 报错
-    struct Item *q = p->next;               // 报错
-    const struct Item *r = p->next;         // 合法
+多级指针转换须从内到外各层都加 `const`。`T **` 可以转为 `const T *const *`，不能转为 `const T **`，否则能借它把只读指针存进可修改的位置。裸指针仍可显式转换去掉 `const`，用于和 C 库配合。经 `void *` 中转多级指针或经联合体读写指针的转换沿用 C 的规则。裸指针形参按其声明检查，不做堆形参的推断。
 
-    node.next.value = 1;                    // 报错
-    node.childs[0].childs[1].value = 1;     // 报错
-    node.childs[0] = node.childs[1];        // 报错：右边来自同一个对象也不行
-    node.data[0] = node.data[1];            // 报错：基础类型相同
-    node.next = node.next.next;             // 报错：heap 引用相同
-    node.childs = Node[4];                  // 报错：新分配的也不行
-    heap struct Node other = node.next;     // 报错：复制引用不能去掉 const
-    node = node.next;                       // 合法：形参改为指向下一个节点，仍然只读
-}
-```
-
-- 能否写入只看左边：左边在只读路径上就报错，与右边的来源无关，也不区分基础类型、结构体和 `heap` 引用。复合赋值、`++` 和 `= nullptr` 相同。左边可写、但类型是不带 `const` 的引用时，右边不能是只读引用：`b` 只读时 `a.next = b.next` 报错。
-- `const T *`、`const` 结构体对象、`span const T` 和 `heap const T` 规则相同，裸指针字段（包括指针数组字段）与 `heap` 字段规则相同。
-- 复制、返回、传参、弱引用提升和借用都不能去掉 `const`。`foreach` 遍历只读引用时，元素也只读。
-- 含可修改指针或引用的结构体从只读路径按值复制、传参或返回时，接收方也必须是 `const`，否则复制出的指针会失去只读限制。
-- `T *const p` 与 C 相同，只限制指针变量本身。元素本身是指针的 `T *const *q` 和 `span const IntPtr` 同理，向下传递只发生在经只读路径读取结构体的字段时。
-- `heap T` 可以转为 `heap const T`，`T *` 可以转为 `const T *`。多级指针须从内到外各级都加 `const`：`T **` 可以转为 `const T *const *`，不能转为 `const T **`，否则能借它把只读指针存进可修改的位置。
-- 裸指针仍可用显式转换 `(struct Item *)p` 去掉 `const`，用于和 C 库配合，在源码中可以搜索到。C 中经 `void *` 中转多级指针和经联合体读写指针也能去掉 `const`，这里不处理。`heap` 引用没有这种转换。
-- `const` 限制的是这条路径。同一个对象仍可经其他可修改的引用改变。
-- 裸指针形参 `T *` 不做上一节的推断，只读指针不能传给 `T *` 形参。
-
-**现状。** `const` 只管一层，与 C 相同。`p->value = 1` 报 `assignment requires a modifiable lvalue`，而 `p->next->value = 1`、`struct Item *q = p->next;` 和经 `span const struct Node` 修改下层节点都能通过编译。
-
-**依据。**
-
-- 下层节点是这棵树或这条链表的一部分。只保护第一层时，函数声明中的 `const` 不能说明函数是否修改了传入的数据，仍要阅读源码。
-- 直接嵌在结构体中的字段和数组已经随外层只读，指针和引用字段采用同样的规则后，`const` 只有一种含义。
-- D 语言的 [`const`](https://dlang.org/spec/const3.html) 同样向下传递。
+**现状。** `p` 为 `const struct Item *` 时，`p->value = 1` 报错，`p->next->value = 1` 和 `struct Item *q = p->next;` 仍能编译。
 
 裸指针的规则会让现有代码报错。[#218](https://github.com/ccx-lang/ccx/issues/218) 先统计编译器、运行时、测试和示例中的数量，再决定怎样迁移。

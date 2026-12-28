@@ -30,6 +30,9 @@ static int shorthand_heap_tag(Frontend *c, const types::Parser *p, int declarati
 static CType heap_element_type(Frontend *c);
 static int take_empty_heap_brackets(types::Parser *p);
 static CType heap_group_type(Frontend *c, CType type);
+static CType heap_parameter_type(Frontend *c, CType type, char name[types::NAME_SIZE], source::Location loc);
+static CType heap_field_access_type(Frontend *c, CType type);
+static int compatible_heap_element(Frontend *c, CType source, CType dest);
 static void check_heap_element_shape(Frontend *c, CType type, source::Location loc);
 
 static int type_token(Frontend *c, const types::Parser *p)
@@ -485,7 +488,8 @@ static void parameter_list(Frontend *c, Declarator *d, CType result)
 {
     types::Parser *p = c->p;
     abi::memset(d, 0, sizeof *d);
-    d->type.result = qualification(c, result, 0);
+    int readonly = c->types[result].qualified & QUAL_CONST;
+    d->type.result = qualification(c, result, readonly && managed_record(c, result) ? QUAL_CONST : 0);
     abi::expect(p, "(");
     if (abi::take(p, ")"))
         return;
@@ -495,8 +499,10 @@ static void parameter_list(Frontend *c, Declarator *d, CType result)
         if (a == types::MAX_ARGS)
             abi::fail(p->loc, "too many C parameters", nullptr);
         d->params[a].loc = p->loc;
-        t = declarator(c, base_type(c, 0), d->params[a].name, 0);
-        if (heap_kind(kind(c, t)) || managed_record(c, t))
+        CType base = base_type(c, 0);
+        t = heap_kind(kind(c, base)) ? heap_parameter_type(c, base, d->params[a].name, d->params[a].loc)
+                                    : declarator(c, base, d->params[a].name, 0);
+        if (managed_record(c, t))
             abi::fail(d->params[a].loc, "managed owners cannot be parameters", nullptr);
         if (kind(c, t) == C_VOID) {
             if (a == 0 && !d->params[a].name[0] && abi::take(p, ")"))
@@ -517,9 +523,13 @@ static CType function_type(Frontend *c, const Prototype *sig)
     unsigned i;
     if (heap_kind(kind(c, sig->result)) || managed_record(c, sig->result))
         abi::fail(c->p->loc, "managed return requires a direct function", nullptr);
-    for (i = 0; i < sig->argc; ++i)
-        if (kind(c, sig->args[i]) == C_SPAN)
+    for (i = 0; i < sig->argc; ++i) {
+        CKind parameter = kind(c, sig->args[i]);
+        if (parameter == C_SPAN)
             abi::fail(c->p->loc, "span parameter requires a direct function", nullptr);
+        if (heap_kind(parameter))
+            abi::fail(c->p->loc, "heap parameter requires a direct function", nullptr);
+    }
     for (i = 0; i < c->function_type_count; ++i) {
         const Prototype *existing = &c->function_types[i];
         if (existing->result == sig->result && existing->argc == sig->argc &&

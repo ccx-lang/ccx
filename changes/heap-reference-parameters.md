@@ -1,0 +1,2 @@
+- 语言 | 新增 | CCX 函数接受 `heap T`、`weak heap T` 和组引用形参，显式的 `heap const T` 形参可接收只读或可修改的引用。
+- 语言 | 不兼容 | 从 `heap const T`、`span const T` 或 `const` 结构体取得的下层堆引用保持只读。修改这类代码时，对只读路径使用 `heap const T`，需要写入时从可修改的所有者取得引用。

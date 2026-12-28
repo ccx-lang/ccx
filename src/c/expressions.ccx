@@ -534,6 +534,8 @@ static Expr postfix_tail(Frontend *c, Expr base, const char *start, source::Loca
             base = call_fn(c, (unsigned)m->method, &receiver, loc);
         } else {
             base = field_object(c, base, m, loc);
+            if (c->types[base.type].qualified & QUAL_CONST)
+                base.type = heap_field_access_type(c, base.type);
         }
     }
     return base;
@@ -1088,15 +1090,19 @@ static void receive_record(Frontend *c, Expr dest, Expr source, source::Location
     if (source.lvalue != AGGREGATE_TEMPORARY ||
         qualification(c, source.type, 0) != qualification(c, dest.type, 0))
         abi::fail(loc, "managed structure requires a matching owning return value", nullptr);
+    if ((c->types[source.type].qualified & QUAL_CONST) && !(c->types[dest.type].qualified & QUAL_CONST))
+        abi::fail(loc, "cannot remove const from a managed structure", nullptr);
     copy_bytes(c, dest, source, layout(c, dest.type, &alignment, loc), loc);
 }
 
 static types::Value managed_record_return(Frontend *c, Expr source, CType type, source::Location loc)
 {
     unsigned alignment;
-    if (qualification(c, source.type, 0) != type ||
+    if (qualification(c, source.type, 0) != qualification(c, type, 0) ||
         (source.lvalue != LVALUE && source.lvalue != AGGREGATE_TEMPORARY))
         abi::fail(loc, "managed return requires a local object or owning return value", nullptr);
+    if ((c->types[source.type].qualified & QUAL_CONST) && !(c->types[type].qualified & QUAL_CONST))
+        abi::fail(loc, "cannot remove const from a managed structure", nullptr);
     if (source.lvalue == AGGREGATE_TEMPORARY)
         return source.value;
     check_heap_borrow(c, source, loc);

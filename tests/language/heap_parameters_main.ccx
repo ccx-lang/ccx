@@ -1,0 +1,137 @@
+module tests.heap_parameters_main;
+
+import tests.heap_parameters_lib as lib;
+
+static unsigned long long arena[1024];
+static unsigned char live[1024];
+static unsigned used, allocations, releases, order;
+
+extern "C" void *__ccx_heap_resize(void *old, unsigned long long bytes)
+{
+    if (!bytes) {
+        if (old) {
+            unsigned slot = (unsigned)((unsigned long long *)old - arena);
+            if (!live[slot])
+                unreachable();
+            live[slot] = 0;
+            ++releases;
+        }
+        return nullptr;
+    }
+    if (old || bytes > sizeof arena)
+        return nullptr;
+    unsigned words = (unsigned)((bytes + 7) / 8);
+    if (words > sizeof arena / sizeof arena[0] - used)
+        return nullptr;
+    void *data = &arena[used];
+    live[used] = 1;
+    used += words;
+    ++allocations;
+    return data;
+}
+
+struct Reader { int offset; };
+
+impl Reader {
+    int read(heap const lib::Node node) const {
+        return self->offset + node.value;
+    }
+}
+
+struct Box { heap lib::Node node; };
+
+static const struct Box box_of(heap lib::Node node)
+{
+    const struct Box result = {node};
+    return result;
+}
+
+static heap lib::Node make(unsigned digit, int value)
+{
+    order = order * 10 + digit;
+    return lib::Node{value};
+}
+
+static int first_two(span int values)
+{
+    return values[0] + values[1];
+}
+
+static int traversal(void)
+{
+    heap lib::Node root = {20};
+    heap lib::Node left = {10};
+    if (!root || !left)
+        return 1;
+    lib::link(root, left);
+    root.right = lib::Node{12};
+    heap const lib::Node readonly = root;
+    heap const lib::Node first = lib::next(root);
+    if (!first || first.value != 10 || lib::list_total(readonly) != 30 || lib::tree_total(root) != 42)
+        return 2;
+    weak heap const lib::Node observer = root;
+    if (lib::observe(observer) != 20 || lib::observe(left) != 10 || lib::tree_total(nullptr))
+        return 3;
+    struct Reader reader = {2};
+    const struct Box box = box_of(root);
+    if (reader.read(box.node) != 22 || lib::list_total(box.node) != 30)
+        return 4;
+    return 0;
+}
+
+static int ownership(void)
+{
+    heap lib::Node node = {21};
+    if (!node || lib::pair_total(node, node) != 42)
+        return 5;
+    lib::replace(node);
+    if (node.value != 21)
+        return 6;
+    heap lib::Node forwarded = lib::forward(node);
+    if (!forwarded || forwarded.value != 21 || lib::pair_total(make(1, 20), make(2, 22)) != 42 || order != 12)
+        return 7;
+    node.next = lib::Node{42};
+    if (!node.next || lib::clear_child(node.next, node) != 42 || node.next)
+        return 8;
+    node.next = lib::Node{42};
+    if (!node.next || lib::value_plus(node.next, lib::unlink(node)) != 42 || node.next)
+        return 9;
+    node.next = lib::Node{42};
+    weak heap lib::Node gone = node.next;
+    node.next = nullptr;
+    if (gone || lib::list_total(gone) || lib::observe(gone) || lib::list_total(lib::Node{42}) != 42)
+        return 10;
+    return 0;
+}
+
+static int groups(void)
+{
+    heap int data[2];
+    if (!data)
+        return 11;
+    lib::update_group(data);
+    if (first_two(data) != 42 || lib::group_total(data) != 42 || lib::group_total(int[2]) != 0)
+        return 12;
+    return 0;
+}
+
+export int main(void)
+{
+    {
+        heap int warmup[1];
+        if (!warmup)
+            return 13;
+    }
+    unsigned before = used, allocated = allocations, released = releases;
+    int status = traversal();
+    if (!status)
+        status = ownership();
+    if (!status)
+        status = groups();
+    if (status)
+        return status;
+    for (unsigned i = before; i < used; ++i)
+        if (live[i])
+            return 14;
+    return allocations - allocated == releases - released ? 42 : 15;
+}
