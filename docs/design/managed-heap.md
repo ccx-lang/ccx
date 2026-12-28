@@ -9,14 +9,16 @@
 ```ebnf
 heap-prefix     = [ "weak" ] "heap" ;
 heap-type       = heap-prefix element-type ;
-allocation      = "heap" element-type identifier
-                  ( "[" assignment-expression "]"
-                  | "[" integer-constant-expression "]" "=" braced-initializer ) ";" ;
-heap-local      = heap-type identifier [ "[" "]" ] [ "=" ( heap-source | braced-initializer ) ] ";" ;
+heap-local      = heap-single-local | heap-group-local ;
+heap-single-local = heap-type identifier
+                    [ "=" ( assignment-expression | element-type braced-initializer | braced-initializer ) ] ";" ;
+heap-group-local  = heap-type identifier "[" "]"
+                    [ "=" ( assignment-expression | element-type "[" assignment-expression "]" ) ] ";"
+                  | "heap" element-type identifier
+                    ( "[" assignment-expression "]"
+                    | "[" integer-constant-expression "]" "=" braced-initializer ) ";" ;
 heap-field      = heap-type identifier [ "[" "]" ] ;
 heap-result     = heap-type [ "[" "]" ] ;
-heap-source     = assignment-expression | element-type "[" assignment-expression "]"
-                  | element-type braced-initializer ;
 span-local      = "span" element-type identifier "=" assignment-expression ";" ;
 span-parameter  = "span" element-type [ identifier ] ;
 ```
@@ -40,6 +42,14 @@ span-parameter  = "span" element-type [ identifier ] ;
 `[n]` 只决定载荷长度。长度表达式求值一次，先检查非负及目标能表示的尺寸，再计算 `n * sizeof(T)`。已知无效长度编译时报错，其余尺寸错误在运行时陷入。零长度及分配失败产生空句柄。省略初值时，分配成功后将整个载荷置零。空句柄可用 `!data` 检查。`span_size(data)` 返回元素个数，空的拥有型句柄返回零。两种句柄的 `sizeof` 都是 8 字节。
 
 `heap const struct Pair items[2] = {{1, 20}, {2, 22}};` 接受普通数组的花括号初值。长度须是正的整数常量表达式。单对象的 `heap Pair item = {20, 22};` 使用字段初始化规则。分配成功后直接写入载荷，省略的元素和字段补零，过多初值在编译时报错。初值表达式在句柄变量绑定前求值，分配失败时跳过求值。
+
+### 声明与访问的设计依据
+
+- C 的 `struct Node a;` 创建局部对象。`heap Node a;` 沿用这个含义，把对象放在堆上。字段声明引用。若字段自动分配对象，自引用类型会不断创建同类型对象。
+- 声明用 `[]` 标记一组，沿用 C 的数组记号。读到声明就能判断该用 `.` 访问单对象的成员，还是用 `[i]` 选取组内的元素。
+- 为单个基础类型分配堆存储会让读取标量变成 `n[0]` 之类的间接访问。`n = m` 也会混淆数值复制和引用替换。单个数值使用普通变量。
+- 堆引用禁止指针运算和转换为裸指针。成员统一用 `.` 访问，`->` 保留 C 的裸指针成员访问语义。
+- 组内的元素是对象本身。需要一组独立引用时，给元素定义一个 `heap` 字段。例如先定义 `struct Link { heap Node to; };`，再在局部写 `heap Link links[4];`。`links[i].to` 是独立的引用槽。
 
 ## 所有权与观察引用
 
