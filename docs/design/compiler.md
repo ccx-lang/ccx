@@ -938,11 +938,14 @@ printf 'leak:StartRssThread\n' > /tmp/ccx-lsan.supp
 LSAN_OPTIONS=suppressions=/tmp/ccx-lsan.supp make quality
 ```
 
-容器中的门禁不检查 macOS 的部分，运行前先做[下一节](#在本机验证-macos)的 macOS check。退出容器后，可将门禁报告复制回 macOS。Mach-O 的自举验收见 [macOS 验收流程](../history/macos.md#5-验收-macos-自举)。
+容器中的门禁不检查 macOS 的部分，运行前先做[下一节](#在本机验证-macos)的 macOS check。容器中的 `.git` 是副本，通过记录也只写在容器内，提交钩子在 macOS 上找不到它。退出容器后，把门禁报告和通过记录一起复制回来，记录按被测内容的 Git tree 命名，内容变化后不会误用。Mach-O 的自举验收见 [macOS 验收流程](../history/macos.md#5-验收-macos-自举)。
 
 ```sh
 mkdir -p build/quality
 docker cp ccx-qemu:/work/ccx/build/quality/. build/quality/
+records="$(git rev-parse --git-common-dir)/ccx-quality"
+mkdir -p "$records"
+docker cp ccx-qemu:/work/ccx/.git/ccx-quality/. "$records/"
 ```
 
 ### 在本机验证 macOS
