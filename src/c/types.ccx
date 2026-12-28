@@ -29,6 +29,8 @@ static int identifier(const char *s);
 static int shorthand_heap_tag(Frontend *c, const types::Parser *p, int declaration);
 static CType heap_element_type(Frontend *c);
 static int take_empty_heap_brackets(types::Parser *p);
+static CType heap_group_type(Frontend *c, CType type);
+static void check_heap_element_shape(Frontend *c, CType type, source::Location loc);
 
 static int type_token(Frontend *c, const types::Parser *p)
 {
@@ -649,6 +651,7 @@ static CType named_declarator(Frontend *c, CType base, char id[types::NAME_SIZE]
                               const char **name_start)
 {
     types::Parser *p = c->p;
+    source::Location loc = p->loc;
     int heap_result = heap_kind(kind(c, base)) && take_empty_heap_brackets(p);
     CType t = declarator_type(c, base);
     if (abi::take(p, "(")) {
@@ -673,12 +676,21 @@ static CType named_declarator(Frontend *c, CType base, char id[types::NAME_SIZE]
             *name_start = p->token_start;
         check_test_name(c, p->text, p->loc);
         abi::module_identifier(p, id);
-        if (heap_kind(kind(c, t)) && take_empty_heap_brackets(p) && (is(c, "(") || is(c, "::")))
-            abi::fail(p->loc, "write [] before the function name for a heap return", nullptr);
+        if (heap_kind(kind(c, t)) && take_empty_heap_brackets(p)) {
+            if (is(c, "(") || is(c, "::"))
+                abi::fail(p->loc, "write [] before the function name for a heap return", nullptr);
+            t = heap_group_type(c, t);
+        }
     }
-    if (heap_result && !is(c, "(") && !is(c, "::"))
-        abi::fail(p->loc, "write [] after a heap variable or field name", nullptr);
-    return array_suffix(c, t);
+    if (heap_result) {
+        if (!is(c, "(") && !is(c, "::"))
+            abi::fail(p->loc, "write [] after a heap variable or field name", nullptr);
+        t = heap_group_type(c, t);
+    }
+    t = array_suffix(c, t);
+    if (heap_kind(kind(c, t)))
+        check_heap_element_shape(c, t, loc);
+    return t;
 }
 
 static CType declarator(Frontend *c, CType base, char id[types::NAME_SIZE], int required)

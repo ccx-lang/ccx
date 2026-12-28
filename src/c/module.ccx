@@ -27,6 +27,8 @@ static types::uint64_t hash_type(Frontend *c, types::uint64_t hash, CType type)
     CTypeInfo t = c->types[type];
     hash = hash_byte(hash, (unsigned)t.kind);
     hash = hash_byte(hash, (unsigned)t.qualified);
+    if (heap_kind(t.kind) && !t.extent)
+        hash = hash_byte(hash, 's');
     if (t.kind == C_POINTER || managed_kind(t.kind))
         return hash_type(c, hash, t.ref);
     if (t.kind == C_ARRAY)
@@ -204,6 +206,8 @@ impl InterfaceDigest {
         CTypeInfo info = c->types[type];
         self->number(info.kind);
         self->number(info.qualified);
+        if (heap_kind(info.kind))
+            self->number(info.extent);
         if (info.kind == C_POINTER || managed_kind(info.kind)) {
             self->type(info.ref);
         } else if (info.kind == C_ARRAY) {
@@ -406,6 +410,8 @@ impl InterfaceWriter {
         const CTypeInfo *info = &c->types[type];
         self->number(info->kind);
         self->number(info->qualified);
+        if (heap_kind(info->kind))
+            self->number(info->extent);
         if (info->kind == C_POINTER || managed_kind(info->kind)) {
             self->type(info->ref);
         } else if (info->kind == C_ARRAY) {
@@ -721,6 +727,8 @@ impl InterfaceReader {
         unsigned ref = 0, extent = 0;
         if (++self->depth > C_TYPES + C_RECORDS)
             abi::fail(self->loc, "module interface type nesting limit exceeded", nullptr);
+        if (heap_kind(kind))
+            extent = self->bounded(1);
         if (kind == C_POINTER || managed_kind(kind)) {
             ref = self->type();
         } else if (kind == C_ARRAY) {

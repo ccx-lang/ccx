@@ -85,6 +85,8 @@ static void type_name_base(TypeName *name, const Frontend *c, const CTypeInfo *i
     case C_HEAP: case C_WEAK_HEAP: case C_SPAN:
         type_name_text(name, info->kind == C_HEAP ? "heap " : info->kind == C_WEAK_HEAP ? "weak heap " : "span ");
         write_type_name(name, c, info->ref);
+        if (heap_kind(info->kind) && info->extent)
+            type_name_text(name, "[]");
         break;
     default:
         type_name_text(name, scalar_type_name(info->kind));

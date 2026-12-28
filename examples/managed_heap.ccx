@@ -3,7 +3,7 @@ module examples.managed_heap;
 extern "C" unsigned long strlen(const char *text);
 extern "C" long write(int fd, const void *data, unsigned long bytes);
 
-static heap int allocate_samples(unsigned count)
+static heap int[] allocate_samples(unsigned count)
 {
     heap int samples[count];
     return samples;
@@ -19,7 +19,7 @@ static int sum(span const int samples)
 
 static bool dynamic_buffer(void)
 {
-    heap int samples = allocate_samples(4);
+    heap int samples[] = allocate_samples(4);
     if (!samples || sum(samples) != 0)
         return false;
 
@@ -27,7 +27,7 @@ static bool dynamic_buffer(void)
     foreach (i, sample in window)
         sample = 20 + (int)(2 * i);
 
-    heap int empty = allocate_samples(0);
+    heap int empty[] = allocate_samples(0);
     return !empty && !span_size(empty) &&
            samples[0] == 0 && samples[3] == 0 && sum(samples) == 42;
 }
@@ -57,16 +57,16 @@ static bool initialized_readings(void)
 
 static bool owning_and_weak_references(void)
 {
-    weak heap int observer;
+    weak heap int observer[];
     {
-        heap int survivor;
+        heap int survivor[];
         {
             heap int samples[2] = {20, 22};
             if (!samples)
                 return false;
             observer = samples;
-            heap int acquired = observer;
-            heap int copy = samples;
+            heap int acquired[] = observer;
+            heap int copy[] = samples;
             if (!acquired || !copy || samples[0] + copy[1] != 42)
                 return false;
             survivor = acquired;
@@ -75,19 +75,19 @@ static bool owning_and_weak_references(void)
         if (!observer || sum(survivor) != 42)
             return false;
     }
-    heap int expired = observer;
+    heap int expired[] = observer;
     return !observer && !expired;
 }
 
 struct Batch {
     int number;
-    heap int samples;
+    heap int samples[];
 };
 
 static bool nested_owners(void)
 {
-    weak heap int first;
-    weak heap int second;
+    weak heap int first[];
+    weak heap int second[];
     {
         heap struct Batch batches[2] = {{1, allocate_samples(2)}, {2, allocate_samples(3)}};
         if (!batches || !batches[0].samples || !batches[1].samples)

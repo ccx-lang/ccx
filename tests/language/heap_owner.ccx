@@ -1,6 +1,6 @@
 module tests.heap_owner;
 
-export heap int create(unsigned count)
+export heap int[] create(unsigned count)
 {
     heap int data[count];
     if (data)
@@ -9,14 +9,14 @@ export heap int create(unsigned count)
 }
 
 export struct Holder {
-    heap int data;
+    heap int data[];
     int tag;
-    weak heap int observer;
+    weak heap int observer[];
 };
 
 export struct Box {
     struct Holder inner;
-    heap int spare;
+    heap int spare[];
 };
 
 export struct Box create_box(unsigned count)
@@ -24,6 +24,11 @@ export struct Box create_box(unsigned count)
     struct Box box = {{create(count), 7}, create(1)};
     box.inner.observer = box.spare;
     return box;
+}
+
+export heap Box make_single_box(int tag)
+{
+    return Box{{nullptr, tag}};
 }
 
 export struct Holder return_field(void)

@@ -104,7 +104,10 @@ import tests.heap_owner as owner;
 int main(void)
 {
     struct owner::Box box = owner::create_box(2);
-    weak heap int first = box.inner.data;
+    heap owner::Box single = owner::make_single_box(42);
+    if (!single || single.inner.tag != 42 || single.inner.data || single.spare)
+        return 2;
+    weak heap int first[] = box.inner.data;
     box = owner::create_box(1);
     int sum = 0;
     foreach (value in box.inner.data)
@@ -129,6 +132,11 @@ EOF
 grep -Fxq 'reused 6' "$tmp/warm.stats"
 cmp "$tmp/cold" "$tmp/warm"
 expect_42 "$tmp/warm"
+printf '\n/* Recompile only the importer. */\n' >> "$tmp/cache.ccx"
+"$ccx" build "$tmp/cache.build" --cache-dir="$tmp/cache" --stats="$tmp/cache-import.stats" -o "$tmp/cache-import"
+grep -Fxq 'reused 5' "$tmp/cache-import.stats"
+cmp "$tmp/cold" "$tmp/cache-import"
+expect_42 "$tmp/cache-import"
 project "$tmp/cache.build" "$tmp/projected-cache"
 expect_42 "$tmp/projected-cache"
 
@@ -150,8 +158,9 @@ run_trap()
 {
     printf 'module tests.trap;\n%s\n' "$1" > "$tmp/trap.ccx"
     "$ccx" build "$tmp/trap.build" -o "$tmp/trap"
+    "$ccx" build "$tmp/trap.build" -O1 -o "$tmp/optimized-trap"
     project "$tmp/trap.build" "$tmp/projected-trap"
-    python3 - "$tmp/trap" "$tmp/projected-trap" <<'PY'
+    python3 - "$tmp/trap" "$tmp/optimized-trap" "$tmp/projected-trap" <<'PY'
 import signal
 import subprocess
 import sys
@@ -163,6 +172,8 @@ for program in sys.argv[1:]:
 PY
 }
 
+run_trap 'struct Item { int value; }; static heap Item empty(void) { return nullptr; } int main(void) { heap Item item = empty(); return item.value; }'
+run_trap 'static heap int[] empty(void) { return nullptr; } int main(void) { heap int data[] = empty(); return data[0]; }'
 run_trap 'int main(int argc, char **argv) { heap int data[1]; return data[argc]; }'
 run_trap 'int main(int argc, char **argv) { heap int data[1]; foreach (i, item in data) { return data[i + argc]; } return 0; }'
 run_trap 'int main(int argc, char **argv) { int data[1] = {0}; span int view = data; foreach (i, item in view) { return view[i + argc]; } return 0; }'

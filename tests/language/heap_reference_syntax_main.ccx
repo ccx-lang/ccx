@@ -58,12 +58,12 @@ static weak heap int[] empty_observer(void)
 static int check_empty_and_replacement(void)
 {
     unsigned before_allocations = allocations, before_releases = releases;
-    heap int original;
+    heap int original[];
     heap int empty[];
     heap int null_owner[] = nullptr;
     weak heap int null_observer[] = nullptr;
-    heap int returned = empty_data();
-    weak heap int returned_weak = empty_observer();
+    heap int returned[] = empty_data();
+    weak heap int returned_weak[] = empty_observer();
     if (original || empty || null_owner || null_observer || returned || returned_weak ||
         allocations != before_allocations || releases != before_releases)
         return 1;
@@ -141,7 +141,7 @@ static int check_borrowed_field(void)
 {
     unsigned before_allocations = allocations, before_releases = releases;
     {
-        heap Node root[1];
+        heap Node root;
         {
             span struct Node rows = root;
             rows[0].data = int[2];
@@ -162,15 +162,15 @@ static int check_borrowed_field(void)
                 return 11;
         }
 
-        root[0].children = Node[1];
-        if (!root[0].children || root[0].children[0].children || root[0].children[0].data)
+        root.children = Node[1];
+        if (!root.children || root.children[0].children || root.children[0].data)
             return 12;
-        root[0].children[0].values[0] = 2;
-        weak heap Node watched[] = root[0].children;
+        root.children[0].values[0] = 2;
+        weak heap Node watched[] = root.children;
         {
-            span int values = root[0].children[0].values;
-            root[0].children = Node[values[0]];
-            if (!watched || values[0] != 2 || span_size(root[0].children) != 2 ||
+            span int values = root.children[0].values;
+            root.children = Node[values[0]];
+            if (!watched || values[0] != 2 || span_size(root.children) != 2 ||
                 releases != before_releases + 2)
                 return 13;
         }
@@ -204,6 +204,86 @@ static int check_ordinary_names(void)
     return 0;
 }
 
+struct Opaque;
+
+struct Link {
+    heap Link next;
+    int value;
+};
+
+static heap Link make_link(int value)
+{
+    return (struct Link{nullptr, value});
+}
+
+static heap Link empty_link(void)
+{
+    return nullptr;
+}
+
+static int record_initializer(void)
+{
+    ++steps;
+    return 42;
+}
+
+static int check_single_objects(void)
+{
+    unsigned before_allocations = allocations, before_releases = releases;
+    weak heap Link watched;
+    {
+        heap Link root;
+        heap Link empty = empty_link();
+        heap Opaque opaque = nullptr;
+        if (!root || root.next || root.value || empty || opaque || watched ||
+            allocations != before_allocations + 1 || releases != before_releases)
+            return 20;
+        root.next = make_link(42);
+        if (!root.next || root.next.next || root.next.value != 42)
+            return 21;
+        watched = root.next;
+        heap Link promoted = watched;
+        root.next = nullptr;
+        if (!promoted || promoted.value != 42 || root.next || !watched || releases != before_releases)
+            return 22;
+        root.next = Link{};
+        if (!root.next || root.next.value || root.next.next)
+            return 23;
+    }
+    if (watched || allocations != before_allocations + 3 || releases != before_releases + 3)
+        return 24;
+
+    {
+        heap Pair point = {20, 22};
+        heap const Pair frozen = Pair{42};
+        heap union Cell cell = union Cell{7};
+        heap owner::Box box = owner::Box{};
+        span struct Small view = point;
+        if (!point || !frozen || !cell || !box || point.x != 20 || point.y != 22 ||
+            frozen.x != 42 || frozen.y || cell.value != 7 || box.inner.data || box.spare ||
+            span_size(view) != 1 || view[0].y != 22)
+            return 25;
+    }
+    if (allocations != before_allocations + 7 || releases != before_releases + 7)
+        return 26;
+
+    steps = 0;
+    fail_allocation = 1;
+    heap Pair failed = {record_initializer(), 22};
+    heap Pair failed_expression = Pair{record_initializer()};
+    fail_allocation = 0;
+    if (failed || failed_expression || steps || allocations != before_allocations + 7)
+        return 27;
+
+    for (int i = 0; i < 3; ++i) {
+        heap Pair point = {i};
+        if (!point || point.x != i || point.y ||
+            allocations != before_allocations + 8 + i || releases != before_releases + 7 + i)
+            return 28;
+    }
+    return releases == before_releases + 10 ? 0 : 29;
+}
+
 export int main(void)
 {
     {
@@ -218,5 +298,7 @@ export int main(void)
         status = check_borrowed_field();
     if (!status)
         status = check_ordinary_names();
+    if (!status)
+        status = check_single_objects();
     return status ? status : 42;
 }

@@ -32,7 +32,7 @@ extern "C" unsigned unevaluated(int flag)
     return width;
 }
 
-struct Holder { heap int value; };
+struct Holder { heap int value[]; };
 static unsigned width = sizeof((unreachable(), 42));
 export unsigned observed_width(void) { return width; }
 

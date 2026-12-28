@@ -13,35 +13,11 @@
 
 这里集中列出已确定的写法，细节和依据见后面各节。「来源」为「补充」的由主管提出，实现中发现更简单的做法时可以调整，其余由维护者确定。
 
-**声明**
+局部与字段的现行规则见[受管堆与借用](../reference/language.md#受管堆与借用)。以下写法待实现。
 
 | 写法 | 含义 | 来源 | Issue |
 | --- | --- | --- | --- |
-| 局部 `heap Node a;` | 分配一个对象，内容置零 | 维护者 | [#211](https://github.com/ccx-lang/ccx/issues/211) |
-| 局部 `heap Node a[n];` | 分配 `n` 个，`n` 可以在运行时才知道 | 维护者 | 现有 |
-| 字段 `heap Node next;` | 引用一个，初始为空，可以引用自己的类型 | 维护者 | 现有 |
 | 字段 `heap Item items[100];` | 创建外层对象时分配 100 个，不能直接或间接包含自己 | 维护者 | [#212](https://github.com/ccx-lang/ccx/issues/212) |
-| 局部或字段 `heap Node a[];` | 引用一组，初始为空，可以引用自己的类型 | 维护者 | [#211](https://github.com/ccx-lang/ccx/issues/211) |
-| `heap int n;` | 任何位置都报错，写 `int n;` 或 `heap int n[];` | 维护者 | [#211](https://github.com/ccx-lang/ccx/issues/211)、[#216](https://github.com/ccx-lang/ccx/issues/216) |
-| `heap int[] make(int n)` | 返回一组，`[]` 写在类型后 | 补充 | [#211](https://github.com/ccx-lang/ccx/issues/211) |
-| `heap Node a` | `heap` 之后可以省略 `struct` | 补充 | [#211](https://github.com/ccx-lang/ccx/issues/211) |
-
-**分配与清空**
-
-| 写法 | 含义 | 来源 | Issue |
-| --- | --- | --- | --- |
-| `a.childs = Node[n];`、`data = int[n];` | 分配一组，目标须是堆引用 | 维护者 | [#211](https://github.com/ccx-lang/ccx/issues/211) |
-| `a.next = Node{};`、`Node{3, nullptr}` | 分配一个，可按字段顺序给初值 | 补充 | [#211](https://github.com/ccx-lang/ccx/issues/211) |
-| `heap Point p = {1, 2};` | 声明时分配一个并给初值 | 补充 | [#211](https://github.com/ccx-lang/ccx/issues/211) |
-| `a.next = nullptr;`、`return nullptr;` | 清空引用，返回空引用 | 补充 | [#211](https://github.com/ccx-lang/ccx/issues/211) |
-
-**访问**
-
-| 写法 | 含义 | 来源 | Issue |
-| --- | --- | --- | --- |
-| `a.value`、`a.next.value` | 一个对象用 `.` | 维护者 | [#211](https://github.com/ccx-lang/ccx/issues/211) |
-| `list[i].value`、`data[i]` | 一组用 `[i]`，数值直接读写 | 维护者 | 现有 |
-| `a->value`、`*a` | 堆引用不支持，裸指针不变 | 维护者 | [#211](https://github.com/ccx-lang/ccx/issues/211) |
 
 **形参与 `const`**
 
@@ -68,59 +44,11 @@
 
 ## 声明与成员访问
 
-`[n]` 分配一组，`[]` 引用一组，不带方括号的是一个对象。
+单对象与组的声明、分配和访问见[语言参考](../reference/language.md#受管堆与借用)。定长字段由 [#212](https://github.com/ccx-lang/ccx/issues/212) 实现。
 
-```c
-struct Item { int value; };
-struct Node {
-    int value;
-    heap Node next;             // 引用一个 Node，初始为空
-    heap Node childs[];         // 引用一组 Node，初始为空
-    heap Item items[100];       // 创建 Node 时自动分配 100 个 Item
-    heap int data[4];           // 自动分配 4 个整数
-};
+`[n]` 字段在创建外层对象时分配固定长度的组。元素类型在字段处须已定义完整，规则与按值嵌入结构体相同。直接或间接的自包含报错并提示改用 `[]`。初始化外层对象时，未显式指定初值的定长字段仍分配并清零。
 
-heap Node a;                    // 创建一个 Node，内容置零
-heap Node nodes[100];           // 创建 100 个
-heap Node list[] = Node[n];     // 分配一组，n 可以在运行时才知道
-
-a.value = 3;                    // 一个对象用 .
-a.next = Node{};                // 分配一个，存进字段
-a.next.value = 5;
-a.childs = Node[4];             // 分配一组，存进字段
-a.childs[2].value = 7;          // 一组用 [i]
-a.data[2] = 5;                  // 数值直接读写
-a.childs = nullptr;             // 清空引用
-
-heap int[] make(int n) { return int[n]; }
-```
-
-| 写法 | 局部变量 | 结构体字段 |
-| --- | --- | --- |
-| `heap Node a;` | 分配 1 个 | 引用一个，初始为空 |
-| `heap Node a[n];` | 分配 `n` 个 | 创建外层对象时分配 `n` 个，`n` 是常量 |
-| `heap Node a[];` | 引用一组，初始为空 | 同左 |
-| `heap int a;` | 报错 | 报错 |
-
-- `heap` 不用于单个基础类型，包括形参和返回值。指针、枚举和 `bool` 相同。写普通的 `int a;`，需要一组时写 `heap int a[];` 或 `heap int a[n];`。
-- `[n]` 字段不能直接或间接包含自己，否则编译报错并提示改用 `[]`。检查沿用 C 按值嵌套结构体的要求：元素类型在此处须已定义完整，自引用和间接循环都不满足，不需要另外搜索。
-- 右边写 `Node[n]` 分配一组，`Node{}` 分配一个，不写 `heap`。花括号中按字段顺序给初值，其余字段与 `Node{}` 相同：内容置零，`[n]` 字段照常分配。局部声明可以写 `heap Point p = {1, 2};`。只能用在目标是堆引用的位置。
-- 一个和一组不能互相赋值。堆引用不支持 `->` 和 `*`，裸指针的 `->` 和 `*` 不变。
-- `list[i]` 是对象本身，不能当作引用复制或置空。需要一组独立的引用时，用含一个 `heap` 字段的结构体作元素，例如 `struct Link { heap Node to; };` 与 `heap Link links[4];`。
-- `heap` 之后和分配写法中可以省略 `struct`。名为 `Node` 的变量存在时，`Node[100]` 仍是取下标。
-- 返回值没有名字，`[]` 写在类型后。
-- 经空引用访问成员或元素时陷入，能在编译期判定的报错。
-
-**现状。** 局部 `heap Node a;` 是空句柄，分配一个元素可写成 `heap Node a[1];`，用 `a[0].value` 访问。`[]` 可作局部、字段和返回类型的标记，强引用可用 `Node[n]` 初始化、赋值或返回。强引用与弱引用都接受 `nullptr`。一个和一组仍采用同一种句柄类型，不能直接用 `.`，也不能把 `[n]` 写在字段声明上。
-
-**依据。**
-
-- 局部 `struct Node a;` 在 C 中创建对象，加上 `heap` 后含义应当相同，只是对象放在堆上。
-- 单个的 `heap Node next;` 作字段若自动分配，每个节点都会再分配一个节点，没有尽头，所以是引用。
-- 同一个 `heap Node x` 不能既表示一个又表示一组，否则看不出该用 `.` 还是 `[i]`。`[]` 本来就表示数组，不需要新的关键字。
-- `[n]` 在局部变量和字段中都表示分配，含义一致。
-- 单个数值放到堆上没有用处，访问时要写 `n[0]`，或者让 `n = m` 分不清是复制数值还是改变引用，只会增加复杂度。
-- `->` 和 `.` 在 C 中区分指针和对象。堆引用不能做指针运算，也不能转为裸指针，没有需要区分的情况。
+**依据。** `[n]` 在局部变量和字段中都表示分配。省略括号声明的单对象字段和写 `[]` 的组字段默认留空，以便递归引用同一类型。
 
 ## 堆引用作形参
 
