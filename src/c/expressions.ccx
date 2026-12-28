@@ -133,9 +133,9 @@ static Expr increment(Frontend *c, Expr dest, int subtract, int postfix, source:
     new_value = arithmetic(c, old, one, subtract ? "-" : "+", loc, &loc, &loc);
     updated = convert(c, new_value, dest.type, loc);
     store(c, dest, updated, loc);
+    c->mark_source(types::SOURCE_EXPLICIT);
     if (borrow & BORROW_SLOT)
         release_borrow(c, borrow, loc);
-    c->mark_source(types::SOURCE_EXPLICIT);
     return coverage_form(postfix ? old : rvalue(dest.type, updated), COVERAGE_EFFECT);
 }
 

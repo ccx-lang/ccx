@@ -43,6 +43,12 @@ grep -Fq 'read_heap_and_pointer call @ccx.module.tests.heap_language.choose_midd
 grep -Fq 'read_heap_and_pointer subscript -> index + 1' "$tmp/heap-mutations"
 grep -Fq 'read_heap_and_pointer subscript -> index - 1' "$tmp/heap-mutations"
 
+# The increment store must remain a mutation site when a borrow release follows it.
+"$ccx" test tests/language/managed_heap_macos.build --target-file="targets/$target.target" \
+    --filter=tests.heap_language::mutates_increment_of_a_borrowed_element --mutate > "$tmp/borrow-mutations"
+grep -Eq '^KILLED [0-9]+ .*increment_borrowed_element store i32 -> delete by .*mutates_increment_of_a_borrowed_element \(assertion ' \
+    "$tmp/borrow-mutations"
+
 sh tests/language/managed_heap_frontend.sh "$ccx" "$target"
 
 cat > "$tmp/view.ccx" <<'EOF'
