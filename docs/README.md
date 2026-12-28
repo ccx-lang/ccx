@@ -10,6 +10,7 @@
 | [design/managed-heap.md](design/managed-heap.md) | 设计 | 受管堆的语法与平台接入 |
 | [design/native-tests.md](design/native-tests.md) | 设计 | 原生单元测试与 IR 变异测试，含尚未归档的迁移顺序 |
 | [plans/language.md](plans/language.md) | 计划 | 语言演进计划 |
+| [plans/heap-references.md](plans/heap-references.md) | 计划 | 堆对象的声明、成员访问与形参，以及 `const` 向下传递的规则和依据 |
 | [plans/optimization.md](plans/optimization.md) | 计划 | 分层优化计划，后半部分是尚未归档的实施记录 |
 | [plans/freestanding-wasm.md](plans/freestanding-wasm.md) | 计划 | 平台库、裸机与 WebAssembly |
 | [plans/evolution.md](plans/evolution.md) | 计划 | 编译器自身的迭代计划和过渡种子记录 |
