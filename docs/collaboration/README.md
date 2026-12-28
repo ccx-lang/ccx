@@ -46,7 +46,7 @@
 
 ## 事件工具
 
-各角色用 [tools/collaboration_events.py](../../tools/collaboration_events.py) 得知需要自己处理的事件，不靠维护者转告。`ROLE` 为 `implementer` 或 `lead`。审核者由主管按轮派出，不使用本工具。
+各角色用 [tools/collaboration_events.py](../../tools/collaboration_events.py) 得知需要自己处理的事件，不靠维护者转告。它是一个可编程 Agent 控制模型：每个事件附带该角色要执行的步骤，会话按步骤推进任务。修改它须从实际发生的问题出发，不预先增加功能。`ROLE` 为 `implementer` 或 `lead`。审核者由主管按轮派出，不使用本工具。
 
 ```sh
 python3 tools/collaboration_events.py ROLE pending   # 列出现在等待本角色处理的 Issue 和 PR
