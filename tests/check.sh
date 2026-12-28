@@ -2169,6 +2169,34 @@ run_target()
     test "$status" = 42
 }
 
+run_union_initializers()
+{
+    union_profile=$1
+    shift
+    for optimization in -O0 -O1; do
+        "$ccx" --target="$union_profile" "$optimization" --emit=exe \
+            tests/language/union_initializers.ccx -o "$tmp/union_initializers"
+        status=0
+        "$@" "$tmp/union_initializers" || status=$?
+        test "$status" = 42
+    done
+}
+
+run_union_initializers_host()
+{
+    union_profile=$1
+    shift
+    printf 'target targets/%s.target\nmodule tests.union_initializers tests/language/union_initializers.ccx\nentry tests.union_initializers\n' \
+        "$union_profile" > "$tmp/union_initializers.build"
+    "$ccx" build "$tmp/union_initializers.build" --emit=host-c -o "$tmp/union_initializers.c"
+    if grep -Fxq 'union Word {' "$tmp/union_initializers.c"; then
+        return 1
+    fi
+    "$clang" "$@" -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror \
+        "$tmp/union_initializers.c" -o "$tmp/union_initializers_host"
+    runner= run_target "$tmp/union_initializers_host"
+}
+
 run_managed_heap()
 {
     for fixture in managed_heap_allocator heap_reference_syntax; do
@@ -2190,6 +2218,7 @@ if [ -n "$heap_host_target" ]; then
     sh tests/language/managed_heap_frontend.sh "$ccx" "$heap_host_target"
 fi
 if [ -n "$clang" ] && [ -n "$heap_host_target" ]; then
+    run_union_initializers_host "$heap_host_target"
     for fixture in managed_heap_allocator heap_reference_syntax; do
         "$ccx" build "tests/language/$fixture.build" \
             --target-file="targets/$heap_host_target.target" --emit=host-c -o "$tmp/managed_heap_host.c"
@@ -2238,6 +2267,7 @@ if find_linux_runner riscv64; then
     runner=$linux_runner
     run_source_trap riscv64-linux-lp64 SIGTRAP ${runner:+"$runner"}
     run_managed_heap riscv64-linux-lp64
+    run_union_initializers riscv64-linux-lp64 ${runner:+"$runner"}
     run_target "$tmp/main"
     run_target "$tmp/single"
     run_target "$tmp/full_bss"
@@ -2331,6 +2361,7 @@ for machine in aarch64 x86_64; do
         runner=$linux_runner
         run_source_trap "$native_profile" "$trap_signal" ${runner:+"$runner"}
         run_managed_heap "$native_profile"
+        run_union_initializers "$native_profile" ${runner:+"$runner"}
         for fixture in ir_operations members members_from_ir bitwise boolean nullptr static_assertions integer_widths layout_c11 unions volatile memory_alignment modules modules_platform modules_abi modules_bytes impl_host layout aggregate_views runtime_bootstrap goto aggregate main_args manifest linked string_initializers empty_initializers constant_expressions; do
             run_target "$tmp/${arch}_$fixture"
         done
@@ -2354,11 +2385,13 @@ for machine in arm64 x86_64; do
     done
     if find_macos_runner "$machine"; then
         run_source_trap "$profile" "$trap_signal" /usr/bin/arch "-$machine"
+        run_union_initializers "$profile" /usr/bin/arch "-$machine"
         if [ "$machine" = x86_64 ]; then
             run_divide_trap "$profile" /usr/bin/arch "-$machine"
         fi
         if [ -n "$clang" ]; then
             CCX_TEST_CLANG="$clang" sh tests/language/managed_heap_macos.sh "$ccx" "$profile"
+            run_union_initializers_host "$profile" -arch "$machine"
         fi
         for fixture in string_initializers empty_initializers constant_expressions boolean nullptr static_assertions; do
             status=0

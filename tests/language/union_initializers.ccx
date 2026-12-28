@@ -1,0 +1,75 @@
+module tests.union_initializers;
+
+union Word {
+    unsigned char first;
+    unsigned long long bits;
+};
+
+struct Record {
+    int before;
+    union Word word;
+    int after;
+};
+
+static union Word persistent = {1};
+static unsigned order;
+
+static unsigned char fill(union Word *word)
+{
+    word->bits = ~0ULL;
+    return 1;
+}
+
+static int before_word(union Word *word)
+{
+    order = order * 10 + 1;
+    word->bits = 7ULL << 56;
+    return 20;
+}
+
+static unsigned char first_byte(union Word *word)
+{
+    order = order * 10 + 2;
+    return (unsigned char)(word->bits >> 56);
+}
+
+static int after_word(union Word *word)
+{
+    order = order * 10 + 3;
+    return word->bits == 7 ? 22 : 0;
+}
+
+static int check_locals(void)
+{
+    union Word local = {fill(&local)};
+    union Word words[2] = {{fill(&words[0])}, {fill(&words[1])}};
+    struct Record record = {before_word(&record.word), {first_byte(&record.word)}, after_word(&record.word)};
+    if (local.bits != 1 || words[0].bits != 1 || words[1].bits != 1)
+        return 1;
+    if (order != 123 || record.before != 20 || record.word.bits != 7 || record.after != 22)
+        return 2;
+    return 0;
+}
+
+static int check_literal(void)
+{
+    for (int i = 0; i < 2; ++i) {
+        volatile union Word *word = &(union Word){42};
+        if (i && word->bits != 42)
+            return 3;
+        word->bits = ~0ULL;
+    }
+    return 0;
+}
+
+int main(void)
+{
+    union Word empty = {};
+    union Word zero = {0};
+    if (empty.bits || zero.bits || persistent.bits != 1)
+        return 4;
+    int status = check_locals();
+    if (!status)
+        status = check_literal();
+    return status ? status : 42;
+}
