@@ -5,6 +5,7 @@
 | 文档 | 性质 | 内容 |
 | --- | --- | --- |
 | [reference/language.md](reference/language.md) | 参考 | CCX 语言的源码语法与语义 |
+| [reference/keywords.md](reference/keywords.md) | 参考 | 正在使用和尚未使用的关键字、已退役的拼写和上下文词 |
 | [design/compiler.md](design/compiler.md) | 设计 | 编译器总体设计：数据流、IR 契约与优化、目标描述、对象与链接、自举、模块构建、受管堆运行时、覆盖率和开发门禁 |
 | [design/meta.md](design/meta.md) | 设计 | 贯穿前端、IR、MIR 和产物的元信息结构 |
 | [design/managed-heap.md](design/managed-heap.md) | 设计 | 受管堆的语法与平台接入 |
