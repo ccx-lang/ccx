@@ -368,6 +368,82 @@ class SamplerTest(unittest.TestCase):
                                     timing, machine, args, pace=pace or Pace(1, 10, 5, quiet_seconds=0), kept=kept)
         return results[("main", "vm", 0)]
 
+    def assert_accounting_with_delayed_clock(self, *, delay_sampler):
+        machine = FakeMachine()
+        local = threading.local()
+        now = 0
+        unit_started = threading.Event()
+        clock_read = threading.Event()
+        pair_finished = threading.Event()
+        sample_accounted = threading.Event()
+
+        class CompletedPairs(list):
+            def append(self, pair):
+                super().append(pair)
+                pair_finished.set()
+
+        def clock():
+            stamp = now
+            if getattr(local, "delay_clock", False):
+                local.delay_clock = False
+                clock_read.set()
+                # In the fixed code the clock is read with the condition held, so the
+                # other thread cannot account until this wait expires.
+                (pair_finished if delay_sampler else sample_accounted).wait(.5)
+            return stamp
+
+        read_cpu = machine.cpu
+
+        def cpu():
+            nonlocal now
+            ticks = read_cpu()
+            if machine.reads == 2:
+                if delay_sampler:
+                    self.assertTrue(unit_started.wait(5))
+                    now = 1
+                    local.delay_clock = True
+                else:
+                    self.assertTrue(clock_read.wait(5))
+                    now = 2
+            elif machine.reads == 3:
+                self.assertTrue(pair_finished.wait(5))
+                now = 4
+            return ticks
+
+        def finish_sample():
+            nonlocal now
+            if delay_sampler:
+                self.assertTrue(clock_read.wait(5))
+                now = 3
+            else:
+                now = 1
+                local.delay_clock = True
+
+        log, averages = [], []
+        pace = Pace(1, 10, 5, quiet_seconds=0, clock=clock, log=log.append)
+        room = pace.room
+
+        def record_room(idle, units):
+            averages.append(units)
+            sample_accounted.set()
+            return room(idle, units)
+
+        machine.cpu = cpu
+        pace.room = record_room
+        timing = Timing(on_call={1: unit_started.set, 2: finish_sample})
+        self.run_units(machine, timing, rounds=1, pace=pace, kept=CompletedPairs())
+        self.assertTrue(averages)
+        self.assertTrue(all(0 <= units <= 1 for units in averages), averages)
+        self.assertEqual(log, [])
+
+    def test_worker_clock_cannot_backdate_accounting(self):
+        # The sampler accounts first, after the worker has read its end time.
+        self.assert_accounting_with_delayed_clock(delay_sampler=False)
+
+    def test_sampler_clock_cannot_backdate_accounting(self):
+        # The worker accounts first, after the sampler has read its end time.
+        self.assert_accounting_with_delayed_clock(delay_sampler=True)
+
     def test_pair_that_ran_on_a_busy_host_is_measured_again_in_its_round(self):
         # The second round begins with frozen ticks, then reports a busy host until its first pair is judged.
         machine = DisturbedPairMachine()
@@ -442,7 +518,12 @@ class SamplerTest(unittest.TestCase):
 
     def test_paused_gate_starts_no_unit_until_a_quiet_stretch(self):
         machine = FakeMachine()
-        timing = Timing(on_call={3: lambda: machine.busy_next(20), 4: lambda: time.sleep(.01)})
+
+        def busy_sample():
+            machine.busy_next(20)
+            time.sleep(.01)
+
+        timing = Timing(on_call={4: busy_sample})
         log = []
         pace = Pace(1, 10, 5, quiet_seconds=.1, log=lambda message: log.append((time.monotonic(), message)))
         self.run_units(machine, timing, pace=pace)
@@ -582,7 +663,6 @@ class LoadedMachine(FakeMachine):
         self.others_idle = others_idle
         self.loaded = start_loaded
         self.active = 0
-        self.read_with_unit = threading.Event()
 
     def clock(self):
         with self.lock:
@@ -604,8 +684,6 @@ class LoadedMachine(FakeMachine):
             idle_fraction = self.others_idle if self.loaded else .9
             idle = max(0, round(100 * (idle_fraction - self.active / 10)))
             self.ticks = [self.ticks[0] + 100 - idle, self.ticks[1], self.ticks[2] + idle, self.ticks[3]]
-            if self.active:
-                self.read_with_unit.set()
             return list(self.ticks)
 
     @contextmanager
@@ -689,12 +767,19 @@ class ParallelTest(unittest.TestCase):
     def test_running_gate_pauses_when_one_unit_leaves_25_percent_idle(self):
         machine = LoadedMachine(.35, start_loaded=False)
         messages = []
-        pace = Pace(1, 10, .2, quiet_seconds=0, log=messages.append, clock=machine.clock)
+        paused = threading.Event()
 
-        def wait_for_reading():
-            self.assertTrue(machine.read_with_unit.wait(5), "the sampler did not read with a unit running")
+        def log(message):
+            messages.append(message)
+            if message.startswith("the host is busy; waiting"):
+                paused.set()
 
-        timing = Timing(on_call={1: wait_for_reading})
+        pace = Pace(1, 10, .2, quiet_seconds=0, log=log, clock=machine.clock)
+
+        def wait_for_pause():
+            self.assertTrue(paused.wait(5), "the gate did not pause with a unit running")
+
+        timing = Timing(on_call={1: wait_for_pause})
         with machine.track_units() as kept, self.assertRaises(HostBusy):
             self.run_units(timing, jobs=1, rounds=1, machine=machine, pace=pace, kept=kept)
         self.assertEqual(len(messages), 1)
@@ -1054,7 +1139,7 @@ class GateTest(unittest.TestCase):
                       "rerun once the host is quiet.", report["error"])
 
     def test_busy_warmup_pairs_are_measured_again(self):
-        # The first warm-up pair runs on a busy host and is retried after the gate waits for a quiet host.
+        # All four warm-up pairs are excluded and measured again once the host is quiet.
         machine = DisturbedPairMachine()
         timing = Timing(on_call={1: machine.busy_started.set})
         code, report = self.run_gate_with_disturbed_unit(timing, machine, "warmup", "--case", "vm", "--case",

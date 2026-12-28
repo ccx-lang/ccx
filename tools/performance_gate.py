@@ -377,7 +377,8 @@ def measure_units(units, images, rounds, rng, measure, machine, args, checksums=
     state["changed"] = times[0]
 
     def account(now):
-        """Add the time since the last change of the number of running units, weighted by that number."""
+        """Add the time since the last change of the number of running units, weighted by that number.
+        Read NOW while holding cond so it follows every prior update."""
         state["unit_time"] += state["active"] * (now - state["changed"])
         state["changed"] = now
 
@@ -430,8 +431,8 @@ def measure_units(units, images, rounds, rng, measure, machine, args, checksums=
             while not sampling.wait(max(args.load_window_ms, 1) / 1000):
                 before = pace.clock()
                 ticks = machine.cpu()
-                now = pace.clock()
                 with cond:
+                    now = pace.clock()
                     account(now)
                     span = now - times[-1]
                     begun.append(before)
@@ -513,8 +514,8 @@ def measure_units(units, images, rounds, rng, measure, machine, args, checksums=
                     stop.set()
                     cond.notify_all()
                 raise
-            end = pace.clock()
             with cond:
+                end = pace.clock()
                 account(end)
                 state["active"] -= 1
                 results[item[0]].append(pair)
