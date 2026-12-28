@@ -254,9 +254,21 @@ static void initialize_object(Frontend *c, Expr dest, int nested, source::Locati
             return;
         }
         if (r->is_union) {
-            initialize(c, field_object(c, dest, &r->members[0], loc), 1, loc);
+            Expr first = field_object(c, dest, &r->members[0], loc);
+            unsigned alignment, first_size = layout(c, first.type, &alignment, loc);
+            initialize(c, first, 1, loc);
             abi::take(p, ",");
             abi::expect(p, "}");
+            if (first_size < r->size) {
+                /* The initializer may read old bytes, so clear the tail after storing the member. */
+                alignment = r->alignment;
+                while (first_size % alignment)
+                    alignment /= 2;
+                dest.value = pointer_add(c, dest.value, integer(loc, first_size), loc);
+                clear_object(c, dest, r->size - first_size, alignment, loc);
+                if (c->host_c)
+                    c->module->managed_host_view = 1;
+            }
             return;
         }
         for (; i < r->count; ++i) {

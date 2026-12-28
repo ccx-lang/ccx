@@ -18,11 +18,12 @@ extern "C" void *__ccx_heap_resize(void *old, unsigned long long bytes)
     if (old || fail_allocation || bytes > sizeof arena)
         return nullptr;
     unsigned words = (unsigned)((bytes + 7) / 8);
-    if (words > sizeof arena / sizeof arena[0] - used)
+    /* Keep a poisoned word after each allocation. */
+    if (words >= sizeof arena / sizeof arena[0] - used)
         return nullptr;
     unsigned long long *result = &arena[used];
-    used += words;
-    for (unsigned i = 0; i < words; ++i)
+    used += words + 1;
+    for (unsigned i = 0; i <= words; ++i)
         result[i] = ~0ULL;
     ++allocations;
     return result;
@@ -284,6 +285,71 @@ static int check_single_objects(void)
     return releases == before_releases + 10 ? 0 : 29;
 }
 
+union ShortWord {
+    unsigned char first;
+    unsigned long long bits;
+};
+
+struct WithWord {
+    int before;
+    union ShortWord word;
+};
+
+union ArrayWord {
+    unsigned char first[3];
+    unsigned long long bits;
+};
+
+struct Header {
+    unsigned char tag;
+    unsigned value;
+};
+
+union RecordWord {
+    struct Header first;
+    unsigned char bytes[16];
+};
+
+union WideWord {
+    unsigned char first;
+    unsigned char bytes[96];
+};
+
+static int check_union_initializers(void)
+{
+    heap union ShortWord group[1] = {{1}};
+    heap struct WithWord records[1] = {{2, {1}}};
+    heap ShortWord single = {1};
+    heap ShortWord expression = ShortWord{1};
+    if (!group || !records || !single || !expression)
+        return 30;
+    if (group[0].bits != 1 || records[0].before != 2 || records[0].word.bits != 1 ||
+        single.bits != 1 || expression.bits != 1)
+        return 31;
+    if (arena[used - 1] != ~0ULL)
+        return 37;
+
+    heap ArrayWord array = {{1, 2}};
+    heap RecordWord record = {{3, 4}};
+    heap WideWord wide = {5};
+    if (!array || !record || !wide)
+        return 32;
+    if (array.bits != 513 || record.first.tag != 3 || record.first.value != 4 || wide.first != 5)
+        return 33;
+    for (unsigned i = 1; i < offsetof(struct Header, value); ++i)
+        if (record.bytes[i] != 255)
+            return 34;
+    for (unsigned i = sizeof(struct Header); i < sizeof(union RecordWord); ++i)
+        if (record.bytes[i])
+            return 35;
+    for (unsigned i = 1; i < sizeof(union WideWord); ++i)
+        if (wide.bytes[i])
+            return 36;
+    if (arena[used - 1] != ~0ULL)
+        return 38;
+    return 0;
+}
+
 export int main(void)
 {
     {
@@ -300,5 +366,7 @@ export int main(void)
         status = check_ordinary_names();
     if (!status)
         status = check_single_objects();
+    if (!status)
+        status = check_union_initializers();
     return status ? status : 42;
 }
