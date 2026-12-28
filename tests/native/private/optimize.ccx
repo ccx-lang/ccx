@@ -69,7 +69,7 @@ void distinguishes_literal_and_identical_value_comparisons(void)
 }
 
 #test
-#mutate[reduce_power_of_two_multiply, arithmetic, comparison, bitwise, return, shift]
+#mutate[reduce_power_of_two_multiply, arithmetic, comparison, bitwise, return, shift, unary]
 #mutate[fits_binary_constant, return]
 void reduces_only_encodable_power_of_two_factors(void)
 {
@@ -99,11 +99,19 @@ void reduces_only_encodable_power_of_two_factors(void)
     op.args[1].data.integer = 8;
     assert(!reduce_power_of_two_multiply(&op, &target));
     abi::strcpy(op.args[0].name, "input");
+    op.args[1].data.integer = 2;
+    assert(reduce_power_of_two_multiply(&op, &target));
+    assert(!abi::strcmp(op.name, "shl.i64") && value_is(&op.args[1], 1));
+    abi::strcpy(op.name, "mul.wrap.i64");
     op.args[1].data.integer = -9223372036854775807LL - 1;
     assert(reduce_power_of_two_multiply(&op, &target));
     assert(!abi::strcmp(op.name, "shl.i64") && value_is(&op.args[1], 63));
 
     op.type = types::I32;
+    abi::strcpy(op.name, "mul.wrap.i32");
+    op.args[1].data.integer = 2;
+    assert(reduce_power_of_two_multiply(&op, &target));
+    assert(!abi::strcmp(op.name, "shl.i32") && value_is(&op.args[1], 1));
     abi::strcpy(op.name, "mul.wrap.i32");
     op.args[1].data.integer = -2147483647 - 1;
     assert(reduce_power_of_two_multiply(&op, &target));
@@ -1681,5 +1689,130 @@ void retains_non_linear_and_unreachable_block_boundaries(void)
         assert(merge_linear_blocks(f, &state) == PRESERVE_CONTROL_FLOW);
         assert(f->blocks == before);
     }
+    abi::ir_free_module(&inline_module);
+}
+
+#test
+#mutate[heap_value, comparison]
+#mutate[fact_value, comparison]
+#mutate[heap_block_name, comparison]
+#mutate[fact_block_name, comparison]
+void avoids_generated_names_already_used_by_the_first_definition_or_block(void)
+{
+    types::Parser parser;
+    abi::parser_init(&parser, "generated_names.ir",
+        "ir 1\ntarget riscv64-linux-lp64\n"
+        "func @facts() -> i64 {\nccx.fact.block.0:\n"
+        "  %ccx.fact.value.0 = add.wrap.i64 20, 22\n  ret %ccx.fact.value.0\n}\n"
+        "func @heap() -> i64 {\nccx.heap.checked.0:\n"
+        "  %ccx.heap.value.0 = add.wrap.i64 20, 22\n  ret %ccx.heap.value.0\n}\n");
+    abi::ir_parse(&inline_module, &parser);
+    abi::ir_validate(&inline_module);
+    types::Function *f = inline_module.functions[0];
+    assert(abi::ir_value(f, "ccx.fact.value.0") == 0 && abi::ir_block(f, "ccx.fact.block.0") == 0);
+    unsigned serial = 0;
+    types::Value value = fact_value(f, &serial, f->loc);
+    assert(!abi::strcmp(value.name, "ccx.fact.value.1") && serial == 2);
+    assert(abi::ir_value(f, value.name) < 0);
+    char name[types::NAME_SIZE];
+    serial = 0;
+    fact_block_name(f, name, &serial);
+    assert(!abi::strcmp(name, "ccx.fact.block.1") && serial == 2);
+    assert(abi::ir_block(f, name) < 0);
+
+    f = inline_module.functions[1];
+    assert(abi::ir_value(f, "ccx.heap.value.0") == 0 && abi::ir_block(f, "ccx.heap.checked.0") == 0);
+    serial = 0;
+    value = heap_value(f, &serial, f->loc);
+    assert(!abi::strcmp(value.name, "ccx.heap.value.1") && serial == 2);
+    assert(abi::ir_value(f, value.name) < 0);
+    serial = 0;
+    heap_block_name(f, name, &serial);
+    assert(!abi::strcmp(name, "ccx.heap.checked.1") && serial == 2);
+    assert(abi::ir_block(f, name) < 0);
+    abi::ir_free_module(&inline_module);
+}
+
+#test
+#mutate[heap_view_length, comparison, return]
+void distinguishes_an_initial_heap_length_snapshot_from_other_lengths(void)
+{
+    types::Parser parser;
+    abi::parser_init(&parser, "heap_length_snapshot.ir",
+        "ir 1\ntarget riscv64-linux-lp64\n"
+        "extern @__ccx_heap_length(%handle: i64) -> i64;\n"
+        "func @length(%handle: i64) -> i64 {\nentry:\n"
+        "  %snapshot = heap.length %handle\n"
+        "  %ordinary = add.wrap.i64 %snapshot, 1\n  ret %ordinary\n}\n");
+    abi::ir_parse(&inline_module, &parser);
+    abi::ir_validate(&inline_module);
+    types::Function *f = inline_module.functions[abi::ir_function(&inline_module, "length")];
+    types::Value length = {0};
+    assert(!heap_view_length(f, &length));
+    abi::strcpy(length.name, "handle");
+    assert(!heap_view_length(f, &length));
+    abi::strcpy(length.name, "snapshot");
+    assert(f->def[abi::ir_value(f, length.name)].order == 0);
+    assert(heap_view_length(f, &length));
+    abi::strcpy(length.name, "ordinary");
+    assert(!heap_view_length(f, &length));
+    abi::ir_free_module(&inline_module);
+}
+
+#test
+#mutate[biased_address_index, comparison, return, unary]
+void accepts_only_single_use_loop_indices_with_invariant_biases(void)
+{
+    types::Parser parser;
+    abi::parser_init(&parser, "address_biases.ir",
+        "ir 1\ntarget riscv64-linux-lp64\n"
+        "func @bias(%memory: ptr, %fixed: i64, %take: i32) -> void {\nentry:\n  br head(0, 1)\n"
+        "head(%i: i64, %j: i64):\n"
+        "  %known = add.wrap.i64 %i, 7\n  %external = add.wrap.i64 %fixed, %i\n"
+        "  %inside = add.wrap.i64 %i, %j\n  %wrong = mul.wrap.i64 %i, 7\n"
+        "  %unrelated = add.wrap.i64 %fixed, 7\n  %reused = add.wrap.i64 %i, 9\n"
+        "  %a0 = ptradd %memory, %known\n  %a1 = ptradd %memory, %external\n"
+        "  %a2 = ptradd %memory, %inside\n  %a3 = ptradd %memory, %wrong\n"
+        "  %a4 = ptradd %memory, %unrelated\n  %a5 = ptradd %memory, %reused\n"
+        "  %a6 = ptradd %memory, %reused\n  cbr i32 %take, head(%i, %j), exit\n"
+        "exit:\n  ret\n}\n");
+    abi::ir_parse(&inline_module, &parser);
+    abi::ir_validate(&inline_module);
+    types::Function *f = inline_module.functions[0];
+    unsigned head = (unsigned)abi::ir_block(f, "head");
+    unsigned char member[types::MAX_BLOCKS] = {0};
+    member[head] = 1;
+    LoopAddresses *plan = abi::host_resize(nullptr, sizeof *plan);
+    abi::memset(plan, 0, sizeof *plan);
+    for (unsigned d = 0; d < f->definitions; ++d)
+        plan->names[definition_bucket(plan->names, f, f->def[d].name)] = (types::uint16_t)(d + 1);
+    for (unsigned o = 0; o < f->operations; ++o) {
+        types::OperationInputs inputs;
+        abi::ir_operation_inputs(&inputs, f, &f->op[o]);
+        for (unsigned a = 0; a < inputs.count; ++a)
+            if (inputs.values[a]->name[0]) {
+                unsigned id = (unsigned)(address_definition(plan, f, inputs.values[a]) - f->def);
+                if (plan->uses[id] < 2)
+                    ++plan->uses[id];
+            }
+    }
+    const types::Definition *known = &f->def[abi::ir_value(f, "known")];
+    AddressRecurrence recurrence = {0};
+    assert(biased_address_index(plan, f, member, known, head, &recurrence));
+    assert(recurrence.parameter == (unsigned)abi::ir_value(f, "i") && recurrence.index == 0);
+    assert(value_is(recurrence.bias, 7));
+    const types::Definition *external = &f->def[abi::ir_value(f, "external")];
+    assert(biased_address_index(plan, f, member, external, head, &recurrence));
+    assert(recurrence.parameter == (unsigned)abi::ir_value(f, "i") && recurrence.index == 0);
+    assert(!abi::strcmp(recurrence.bias->name, "fixed"));
+    const char *rejected[] = {"inside", "wrong", "unrelated", "reused", "i"};
+    for (unsigned i = 0; i < sizeof rejected / sizeof rejected[0]; ++i)
+        assert(!biased_address_index(plan, f, member, &f->def[abi::ir_value(f, rejected[i])], head, &recurrence));
+    plan->replaced[known->order] = 1;
+    assert(!biased_address_index(plan, f, member, known, head, &recurrence));
+    plan->replaced[known->order] = 0;
+    member[head] = 0;
+    assert(!biased_address_index(plan, f, member, known, head, &recurrence));
+    abi::host_resize(plan, 0);
     abi::ir_free_module(&inline_module);
 }
