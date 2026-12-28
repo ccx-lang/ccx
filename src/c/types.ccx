@@ -26,7 +26,7 @@ static int take_qualifiers(types::Parser *p)
 }
 
 static int identifier(const char *s);
-static int shorthand_heap_tag(Frontend *c, const types::Parser *p);
+static int shorthand_heap_tag(Frontend *c, const types::Parser *p, int declaration);
 static CType heap_element_type(Frontend *c);
 static int take_empty_heap_brackets(types::Parser *p);
 
@@ -71,7 +71,7 @@ static CKind managed_prefix(Frontend *c)
         return C_VOID;
     if (type_token(c, &look))
         return prefix;
-    return prefix != C_SPAN && shorthand_heap_tag(c, &look) >= 0 ? prefix : C_VOID;
+    return prefix != C_SPAN && shorthand_heap_tag(c, &look, 1) >= 0 ? prefix : C_VOID;
 }
 
 static int heap_kind(CKind kind)
@@ -541,8 +541,6 @@ static CType array_suffix(Frontend *c, CType base)
 {
     unsigned dimensions[32], count = 0;
     types::Parser *p = c->p;
-    if (heap_kind(kind(c, base)) && take_empty_heap_brackets(p) && (is(c, "(") || is(c, "::")))
-        abi::fail(p->loc, "write [] before the function name for a heap return", nullptr);
     if (managed_kind(kind(c, base)) && is(c, "["))
         abi::fail(p->loc, "heap allocation is only allowed in a local declaration", nullptr);
     if (managed_record(c, base) && is(c, "["))
@@ -675,6 +673,8 @@ static CType named_declarator(Frontend *c, CType base, char id[types::NAME_SIZE]
             *name_start = p->token_start;
         check_test_name(c, p->text, p->loc);
         abi::module_identifier(p, id);
+        if (heap_kind(kind(c, t)) && take_empty_heap_brackets(p) && (is(c, "(") || is(c, "::")))
+            abi::fail(p->loc, "write [] before the function name for a heap return", nullptr);
     }
     if (heap_result && !is(c, "(") && !is(c, "::"))
         abi::fail(p->loc, "write [] after a heap variable or field name", nullptr);

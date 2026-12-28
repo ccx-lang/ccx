@@ -29,7 +29,7 @@ static int heap_tag_token(const char *text)
            !abi::unreachable_keyword(text) && abi::strcmp(text, "foreach");
 }
 
-static int shorthand_heap_tag(Frontend *c, const types::Parser *p)
+static int shorthand_heap_tag(Frontend *c, const types::Parser *p, int declaration)
 {
     types::Parser look = *p;
     char id[types::NAME_SIZE];
@@ -38,7 +38,14 @@ static int shorthand_heap_tag(Frontend *c, const types::Parser *p)
         return -1;
     source::Location loc = look.loc;
     const types::SourceModule *imported = read_name(c, &look, id);
-    return visible_heap_tag(c, imported, id, loc);
+    int record = visible_heap_tag(c, imported, id, loc);
+    if (declaration && record < 0) {
+        take_qualifiers(&look);
+        take_empty_heap_brackets(&look);
+        if (identifier(look.text))
+            abi::fail(loc, "expected a visible heap element type (use a typedef or a declared tag)", id);
+    }
+    return record;
 }
 
 static CType heap_element_type(Frontend *c)
@@ -46,7 +53,7 @@ static CType heap_element_type(Frontend *c)
     types::Parser *p = c->p;
     types::Parser look = *p;
     take_qualifiers(&look);
-    int record = type_token(c, &look) ? -1 : shorthand_heap_tag(c, &look);
+    int record = type_token(c, &look) ? -1 : shorthand_heap_tag(c, &look, 0);
     if (record < 0)
         return base_type(c, 0);
     char id[types::NAME_SIZE];
