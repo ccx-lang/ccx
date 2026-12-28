@@ -18,11 +18,12 @@ extern "C" void *__ccx_heap_resize(void *old, unsigned long long bytes)
     if (old || fail_allocation || bytes > sizeof arena)
         return nullptr;
     unsigned words = (unsigned)((bytes + 7) / 8);
-    if (words > sizeof arena / sizeof arena[0] - used)
+    /* Keep a poisoned word after each allocation. */
+    if (words >= sizeof arena / sizeof arena[0] - used)
         return nullptr;
     unsigned long long *result = &arena[used];
-    used += words;
-    for (unsigned i = 0; i < words; ++i)
+    used += words + 1;
+    for (unsigned i = 0; i <= words; ++i)
         result[i] = ~0ULL;
     ++allocations;
     return result;
@@ -325,6 +326,8 @@ static int check_union_initializers(void)
     if (group[0].bits != 1 || records[0].before != 2 || records[0].word.bits != 1 ||
         single.bits != 1 || expression.bits != 1)
         return 31;
+    if (arena[used - 1] != ~0ULL)
+        return 37;
 
     heap ArrayWord array = {{1, 2}};
     heap RecordWord record = {{3, 4}};
@@ -342,6 +345,8 @@ static int check_union_initializers(void)
     for (unsigned i = 1; i < sizeof(union WideWord); ++i)
         if (wide.bytes[i])
             return 36;
+    if (arena[used - 1] != ~0ULL)
+        return 38;
     return 0;
 }
 

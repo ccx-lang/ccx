@@ -1141,6 +1141,36 @@ C
 "$ccx" --emit=exe tests/language/arrays.ccx -o "$tmp/arrays"
 "$ccx" --emit=exe "$tmp/arrays.ir" -o "$tmp/arrays_from_ir"
 cmp "$tmp/arrays" "$tmp/arrays_from_ir"
+# Both union tails start at an offset that reduces the union's eight-byte alignment.
+cat > "$tmp/union_tail_alignment.ccx" <<'SOURCE'
+module tests.union_tail_alignment;
+union Word { unsigned char first; unsigned long long bits; };
+struct Triple { unsigned a, b, c; };
+union Block { struct Triple first; unsigned long long words[3]; };
+export unsigned long long read_unions(unsigned char byte, unsigned value)
+{
+    union Word word = {byte};
+    union Block block = {{value, value, value}};
+    return word.bits + block.words[2];
+}
+SOURCE
+"$ccx" --target=riscv64-linux-lp64 --emit=ir "$tmp/union_tail_alignment.ccx" -o "$tmp/union_tail_alignment.ir"
+sed -n 's/^  store \(i[0-9][0-9]*\) [^,]*, 0, align \([0-9][0-9]*\)$/\1 \2/p' \
+    "$tmp/union_tail_alignment.ir" > "$tmp/union_tail_alignments"
+cat > "$tmp/expected_union_tail_alignments" <<'ALIGNMENTS'
+i8 1
+i8 1
+i8 1
+i8 1
+i8 1
+i8 1
+i8 1
+i32 4
+i32 4
+i32 4
+ALIGNMENTS
+cmp "$tmp/expected_union_tail_alignments" "$tmp/union_tail_alignments"
+
 "$ccx" --emit=ir tests/language/array_initializers.ccx -o "$tmp/array_initializers.ir"
 "$ccx" --emit=exe tests/language/array_initializers.ccx -o "$tmp/array_initializers"
 "$ccx" --emit=exe "$tmp/array_initializers.ir" -o "$tmp/array_initializers_from_ir"
