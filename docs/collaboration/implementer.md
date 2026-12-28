@@ -24,7 +24,7 @@ Issue 带子任务列表时，从第一个未勾选且没有开放 PR 的子任�
 ## 实现与提交
 
 <!-- steps: implement -->
-还没有分支时，从最新的 `main` 建自己的工作树和分支，分支名用 `<type>/<主题>`，例如 `perf/target-rule-index`。Codex 会话随后在新的工作树中运行一次 `python3 tools/collaboration_events.py implementer watch --codex`，让监听使用最新的工具和规则。按 AGENTS.md 实现和测试。门禁在 Linux 虚拟机或容器中运行时，先在 macOS 上运行 macOS check，命令见 `docs/design/compiler.md` 的「在本机验证 macOS」，通过后再运行门禁。除只改 Markdown 的提交外，每个提交都这样做，修正审核意见时也一样。带上性能记录、变更片段和文档。
+还没有分支时，从最新的 `main` 建自己的工作树和分支，分支名用 `<type>/<主题>`，例如 `perf/target-rule-index`。Codex 会话随后在新的工作树中运行一次 `python3 tools/collaboration_events.py implementer watch --codex`，让监听使用最新的工具和规则。按 AGENTS.md 实现和测试。门禁在 Linux 虚拟机或容器中运行时，先在 macOS 上运行 macOS check，命令见 `docs/design/compiler.md` 的「在本机验证 macOS」，通过后再运行门禁。除只改 Markdown 的提交外，每个提交都这样做，修正审核意见时也一样。带上性能记录、变更片段和文档。途中发现与本任务无关的问题时，按 `docs/collaboration/implementer.md` 的「反馈发现的问题」写进当前 Issue 的评论。
 <!-- /steps -->
 
 <!-- steps: check-comments -->
@@ -38,6 +38,16 @@ Issue 带子任务列表时，从第一个未勾选且没有开放 PR 的子任�
 <!-- steps: request-review -->
 Change record 通过后请求审核，`P` 是 PR 编号：新开的 PR 运行 `gh pr edit P --add-label status:review`，修正后的 PR 运行 `gh pr edit P --remove-label status:changes --add-label status:review`。Change record 失败时，按 AGENTS.md「推送与 PR」第 3 步查日志并修正。PR 保持草稿，审核通过后由主管标为可评审并运行完整 CI。
 <!-- /steps -->
+
+## 反馈发现的问题
+
+实现者不只写代码。工作中顺便发现仓库里的其他问题时，写进正在做的 Issue 的评论，由主管决定是否另开 Issue 安排。
+
+- **范围**不限于当前任务，仓库中的任何问题都可以，例如编译器缺陷、误导人的诊断、测试漏检、文档与实现不符、工具和协作流程中的麻烦。
+- **优先反馈严重、有价值的问题**，例如生成错误的代码、误拒合法程序、检查没有真正生效，或反复浪费时间的环节。只涉及措辞或个人偏好的，以及没有依据的猜测，尽量不写。
+- **写法**：评论首行写 `角色：实现`，第二行写 `问题反馈`。写明现象、影响，以及最小复现或所在的代码，知道原因时一并写上，没有验证的部分注明。一次有多个问题时编号，便于主管逐条回复。发布前先运行 `python3 tools/collaboration_events.py implementer pending` 并处理列出的新评论，因为它只列出自己最后一次评论之后的评论。
+- **调查和复现交给子 Agent**：需要查清或复现的问题，派一个子 Agent 去做，自己继续当前任务，结果出来后核对一遍再写成反馈。子 Agent 使用自己的临时工作树，不改当前任务的分支，不在 GitHub 上发表内容，结束时清理。它的编译和测试同样排队，自己的门禁运行期间不启动重负载任务。会话不能派子 Agent 时，只写已经看到的现象并注明没有验证，由主管安排调查。
+- **不打断当前任务**：自己不停下来排查，不在当前 PR 中顺手修，不自己开 Issue，写完接着做，不等回复。只有问题挡住当前任务时才停下，在评论中写明受阻在哪里，并把 Issue 的标签从 `status:in-progress` 改为 `status:blocked`。
 
 ## 处理审核意见
 
