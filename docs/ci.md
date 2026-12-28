@@ -76,7 +76,7 @@ make performance BASE=REV CANDIDATE=REV PERF_ARGS='--case vm'
 
 标题类型为 `perf` 的提交无论在哪个分支，结论都须为 `faster`、`compile_faster` 或 `size_o1`，`release/` 分支除外。提交钩子运行时还没有提交说明，这一项由推送钩子和 CI 检查。
 
-默认运行（候选取工作区且未指定 `--case`）正常结束后，工具把记录写入 `performance/records/<UTC 时间>-<被测 tree 前 12 位>.json`。被测 tree 是提交 tree 去掉顶层 `performance/` 目录和各级 `.md` 文件后的 tree，工具、钩子和 CI 都按它比较，因此记录与改动放在同一个提交里不会改变被测内容，`make quality` 和 `make check-macos` 的通过记录也按被测 tree 登记。记录包含结论、分支、基线提交与被测 tree、候选被测 tree、宿主、种子、各产物每种布局的入口与模块内偏移、每个用例每种布局的逐对耗时、复测、对照、历史对比、编译时间、体积和各编译器的摘要，不含绝对路径。本机的 `build/performance/run-*/report.json` 另外保留每个配对的逐次样本、所在窗口的空闲率和排除原因。中断运行以 130 退出，不写记录，报告保留中断前已测完的配对。
+默认运行（候选取工作区且未指定 `--case`）正常结束后，工具把记录写入 `performance/records/<UTC 时间>-<被测 tree 前 12 位>.json`。被测 tree 是提交 tree 去掉顶层 `performance/` 目录和各级 `.md` 文件后的 tree，工具、钩子和 CI 都按它比较，因此记录与改动放在同一个提交里不会改变被测内容，`make quality` 和 `make check-macos` 的通过记录也按被测 tree 登记。记录包含结论、分支、基线提交与被测 tree、候选被测 tree、宿主、种子、各产物每种布局的入口与模块内偏移、每个用例每种布局的逐对耗时、复测、对照、历史对比、编译时间、体积和各编译器的摘要，不含绝对路径。本机的 `build/performance/run-*/report.json` 另外保留每个配对的逐次样本、所在窗口的空闲率和排除原因。首次中断后，工具等待已经开始的负载结束，以 130 退出。报告保留退出时已完成的配对，不写性能记录。再次中断可以结束等待。
 
 改动 `src/`、`targets/` 或 `runtime/` 的每个提交都要带上以父提交为基线、以自己为候选的记录，有多份时以最新的一份为准。记录只增不改，未通过的尝试也随后续提交入库：同一基线和候选 tree 之前的运行，包括中断、失败和只测部分用例的运行，都列在报告和记录的 `attempts` 中，其中写过记录的尝试，记录要与决定结论的记录一起提交，否则钩子和 CI 拒绝。分支头提交的记录必须包含历史对比，中间提交可以用 `PERF_ARGS=--skip-history` 节省时间。负载和门禁工具（`benchmarks/`、基准清单引用的测试模块、`tools/performance_*`、`tools/benchmark_pair.py`、`tools/benchmark_loops.py`、`tools/benchmark_bootstrap.py` 和 `tools/hooks/`）的改动不能与代码改动放在同一分支。rebase 后各提交的被测 tree 改变，需要重新运行。修改提交（`git commit --amend`）时，pre-commit 也接受以 `HEAD^` 为基线的记录，推送时则按实际的父提交检查，所以应先 amend，在工作区与 `HEAD` 相同时运行 `make performance`（基线自动取 `HEAD^`），再 amend 加入记录。
 
