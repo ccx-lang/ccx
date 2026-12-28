@@ -224,6 +224,31 @@ void mutates_source_calls_and_pointer_subscripts(void)
     assert(read_heap_and_pointer() == 42);
 }
 
+static unsigned detach_child(span struct Node nodes)
+{
+    heap struct Node empty;
+    nodes[0].child = empty;
+    return 1;
+}
+
+static int increment_borrowed_element(span struct Node nodes)
+{
+    return nodes[0].child[0].numbers[detach_child(nodes)]++;
+}
+
+#test
+#mutate[increment_borrowed_element, call, call_result, delete]
+void mutates_increment_of_a_borrowed_element(void)
+{
+    heap struct Node nodes[1];
+    heap struct Node child[1];
+    child[0].numbers[1] = 4;
+    nodes[0].child = child;
+    assert(increment_borrowed_element(nodes) == 4);
+    assert(child[0].numbers[1] == 5);
+    assert(!nodes[0].child);
+}
+
 static heap struct Node make_node(void)
 {
     heap struct Node nodes[1];

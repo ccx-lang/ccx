@@ -1,0 +1,151 @@
+module ccx.c;
+
+static Expr without_borrow_reference(Expr value)
+{
+    value.flags &= EXPR_FLAGS_MASK;
+    return value;
+}
+
+/* A borrow tracks the handle used to resolve the address, not the slot that
+   contained it. Re-evaluating that slot after a call could select another allocation. */
+static unsigned borrow_value(Frontend *c, types::Value value)
+{
+    return (unsigned)(abi::ir_value(c->fn, value.name) + 1);
+}
+
+static Expr borrow_slot(Frontend *c, unsigned slot, source::Location loc)
+{
+    CType type = intern(c, C_HEAP, scalar(c, C_UCHAR), 0);
+    return (Expr){type, named_value(loc, c->fn->def[slot - 1].name), LVALUE, 0, 0, 0};
+}
+
+static void release_borrow(Frontend *c, unsigned borrow, source::Location loc)
+{
+    if (borrow & BORROW_SLOT)
+        heap_release(c, borrow_slot(c, (borrow >> BORROW_VALUE_SHIFT) & BORROW_VALUE_MASK, loc), loc);
+}
+
+static BorrowStart borrow_start(Frontend *c)
+{
+    return (BorrowStart){c->fn->operations, c->block};
+}
+
+static void defer_retain(Frontend *c, unsigned call, BorrowStart placement)
+{
+    BorrowMoves *moves = &c->trace.borrow_moves;
+    if (moves->count == moves->capacity) {
+        moves->capacity = moves->capacity ? moves->capacity * 2 : 8;
+        moves->items = abi::host_resize(moves->items, moves->capacity * sizeof *moves->items);
+    }
+    moves->items[moves->count++] = (BorrowMove){call, placement.operation, placement.block, 0};
+}
+
+static Expr retain_borrow(Frontend *c, Expr value, BorrowStart placement, source::Location loc)
+{
+    if (!(value.flags >> BORROW_VALUE_SHIFT) || (value.flags & BORROW_SLOT) || c->bounds.skip)
+        return value;
+    CType wide = scalar(c, C_ULLONG);
+    CType owner_type = intern(c, C_HEAP, scalar(c, C_UCHAR), 0);
+    Expr handle = rvalue(wide, named_value(loc, c->fn->def[(value.flags >> BORROW_VALUE_SHIFT) - 1].name));
+    unsigned operation = c->fn->operations;
+    Expr retained = heap_unary_call(c, "__ccx_heap_retain", wide, handle, loc);
+    if (operation != placement.operation)
+        defer_retain(c, operation, placement);
+    Expr owner = object(c, owner_type, loc);
+    store(c, owner, retained.value, loc);
+    value.flags = (value.flags & EXPR_FLAGS_MASK) | BORROW_SLOT |
+                   (borrow_value(c, owner.value) << BORROW_VALUE_SHIFT);
+    return value;
+}
+
+/* Only an explicit call or a managed drop can run code that invalidates a
+   previously resolved address. The other internal heap operations do not drop owners. */
+static Expr retain_across_effects(Frontend *c, Expr value, BorrowStart start, source::Location loc)
+{
+    if ((value.flags >> BORROW_VALUE_SHIFT) && !(value.flags & BORROW_SLOT) && !c->bounds.skip) {
+        for (unsigned i = start.operation; i < c->fn->operations; ++i) {
+            const types::Operation *op = &c->fn->op[i];
+            if (op->kind == types::ICALL || op->kind == types::HEAP_RELEASE ||
+                (op->kind == types::CALL && abi::strncmp(op->name, "ccx.coverage.", 13) &&
+                 (abi::strncmp(op->name, "__ccx_heap_", 11) || !abi::strcmp(op->name, "__ccx_heap_resize"))))
+                return retain_borrow(c, value, start, loc);
+        }
+    }
+    return value;
+}
+
+typedef struct {
+    unsigned boundary, index, first_move;
+    int moved;
+} BorrowPosition;
+
+/* Emit the retain at the start of the guarded evaluation once that evaluation
+   has proved it needs a reference. Reorder before binding source origins, after
+   the frontend has finished using its operation positions. */
+static void place_deferred_retains(Frontend *c)
+{
+    BorrowMoves *moves = &c->trace.borrow_moves;
+    if (!moves->count)
+        return;
+    types::Function *fn = c->fn;
+    unsigned count = fn->operations;
+    BorrowPosition *positions = abi::host_resize(nullptr, (count + 1) * sizeof *positions);
+    abi::memset(positions, 0, (count + 1) * sizeof *positions);
+    for (unsigned i = moves->count; i > 0; --i) {
+        BorrowMove *move = &moves->items[i - 1];
+        move->next = positions[move->before].first_move;
+        positions[move->before].first_move = i;
+        positions[move->operation].moved = 1;
+        fn->def[fn->op[move->operation].result].block = move->block;
+    }
+
+    unsigned next = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        BorrowPosition *position = &positions[i];
+        position->boundary = next;
+        for (unsigned move = position->first_move; move; move = moves->items[move - 1].next)
+            positions[moves->items[move - 1].operation].index = next++;
+        if (!position->moved)
+            position->index = next++;
+    }
+    positions[count].boundary = count;
+
+    types::Operation *operations = abi::host_resize(nullptr, count * sizeof *operations);
+    SourceTrace *trace = &c->trace;
+    PendingSource *origins = nullptr;
+    if (trace->function == fn)
+        origins = abi::host_resize(nullptr, count * sizeof *origins);
+    types::uint64_t traps[(types::MAX_IR_OPS + 63) / 64] = {0};
+    for (unsigned i = 0; i < count; ++i) {
+        unsigned index = positions[i].index;
+        operations[index] = fn->op[i];
+        if (origins) {
+            origins[index] = trace->operations[i];
+            if (origins[index].condition)
+                origins[index].condition = positions[origins[index].condition - 1].index + 1;
+        }
+        if (trace->has_cold_trap && (trace->cold_traps[i / 64] & (1ULL << (i % 64))))
+            traps[index / 64] |= 1ULL << (index % 64);
+    }
+    for (unsigned i = 0; i < fn->definitions; ++i)
+        if (fn->def[i].order >= 0)
+            fn->def[i].order = (int)positions[fn->def[i].order].index;
+    for (unsigned i = 0; i < fn->blocks; ++i) {
+        types::Block *block = &fn->block[i];
+        block->first = positions[block->first].boundary;
+        block->end = positions[block->end].boundary;
+    }
+    abi::host_resize(fn->op, 0);
+    fn->op = operations;
+    fn->op_capacity = count;
+    if (origins) {
+        abi::host_resize(trace->operations, 0);
+        trace->operations = origins;
+        trace->capacity = count;
+    }
+    if (trace->has_cold_trap)
+        abi::memcpy(trace->cold_traps, traps, sizeof traps);
+    abi::host_resize(positions, 0);
+    abi::host_resize(moves->items, 0);
+    *moves = (BorrowMoves){0};
+}

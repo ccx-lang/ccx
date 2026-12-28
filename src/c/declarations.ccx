@@ -496,7 +496,7 @@ static void register_managed_local(Frontend *c, Expr owner)
         flow->heap_capacity = flow->heap_capacity ? flow->heap_capacity * 2 : 16;
         flow->heap_scopes = abi::host_resize(flow->heap_scopes, flow->heap_capacity * sizeof *flow->heap_scopes);
     }
-    flow->heap_scopes[flow->heap_count++] = (HeapScope){owner, flow->heap_scope};
+    flow->heap_scopes[flow->heap_count++] = (HeapScope){owner, flow->heap_scope, c->local_count};
     flow->heap_scope = flow->heap_count;
 }
 
@@ -504,6 +504,17 @@ static void managed_local(Frontend *c, const char *name, Expr owner, unsigned sc
 {
     local(c, name, owner, 0, scope, loc);
     register_managed_local(c, owner);
+}
+
+static Expr scoped_view(Frontend *c, const char *name, Expr view, unsigned scope, source::Location loc)
+{
+    view = retain_borrow(c, view, borrow_start(c), loc);
+    unsigned borrow = view.flags;
+    view.flags &= EXPR_FLAGS_MASK;
+    managed_local(c, name, view, scope, loc);
+    if (borrow & BORROW_SLOT)
+        register_managed_local(c, borrow_slot(c, (borrow >> BORROW_VALUE_SHIFT) & BORROW_VALUE_MASK, loc));
+    return view;
 }
 
 static void managed_declaration(Frontend *c, CType type, unsigned scope)
@@ -517,7 +528,7 @@ static void managed_declaration(Frontend *c, CType type, unsigned scope)
         abi::expect(p, "=");
         Expr source = assignment(c);
         abi::expect(p, ";");
-        managed_local(c, name, span_bind(c, type, source, loc), scope, loc);
+        scoped_view(c, name, span_bind(c, type, source, loc), scope, loc);
         return;
     }
     if (abi::take(p, "[")) {
@@ -548,11 +559,12 @@ static void managed_declaration(Frontend *c, CType type, unsigned scope)
 
 static void heap_cleanup(Frontend *c, unsigned scope, source::Location loc)
 {
-    unsigned i = c->local_count;
-    while (i > scope) {
-        const Local *entry = &c->locals[--i];
-        if (!entry->alias && entry->object.lvalue != HEAP_ELEMENT && managed_object(c, entry->object.type))
-            managed_fields(c, entry->object, 1, loc);
+    ControlFlow *flow = &c->control;
+    for (unsigned i = flow->heap_scope; i; i = flow->heap_scopes[i - 1].parent) {
+        const HeapScope *entry = &flow->heap_scopes[i - 1];
+        if (entry->locals <= scope)
+            break;
+        managed_fields(c, entry->owner, 1, loc);
     }
 }
 

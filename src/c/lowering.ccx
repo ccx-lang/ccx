@@ -146,6 +146,9 @@ static Expr object(Frontend *c, CType type, source::Location loc)
     return (Expr){type, c->result(op, types::PTR), 1, 0, 0, 0};
 }
 
+static void release_borrow(Frontend *c, unsigned borrow, source::Location loc);
+static Expr without_borrow_reference(Expr value);
+
 static types::Value load(Frontend *c, Expr e, source::Location loc)
 {
     types::Operation *op;
@@ -163,7 +166,11 @@ static types::Value load(Frontend *c, Expr e, source::Location loc)
     else if (kind(c, e.type) == C_SHORT || kind(c, e.type) == C_USHORT)
         abi::strcpy(op->name, kind(c, e.type) == C_SHORT ? "i16s" : "i16u");
     op->args[0] = e.value;
-    return c->result(op, t);
+    if (!(e.flags & BORROW_SLOT))
+        return c->result(op, t);
+    types::Value result = c->result(op, t);
+    release_borrow(c, e.flags, loc);
+    return result;
 }
 
 static void store(Frontend *c, Expr dest, types::Value value, source::Location loc)
@@ -199,7 +206,8 @@ static Expr field_object(Frontend *c, Expr parent, const Member *m, source::Loca
     if (c->types[parent.type].qualified)
         t = qualification(c, t, c->types[t].qualified | c->types[parent.type].qualified);
     return (Expr){t, pointer_add(c, parent.value, integer(loc, m->offset), loc),
-                  parent.lvalue, 0, parent.borrow_root, parent.flags & EXPR_THROUGH_POINTER};
+                  parent.lvalue, 0, parent.borrow_root,
+                  parent.flags & ~EXPR_VALUE_FLAGS};
 }
 
 static Expr indexed_object(Frontend *c, Expr element, unsigned i, source::Location loc)
@@ -577,6 +585,10 @@ static void discard(Frontend *c, Expr value, source::Location loc);
 static Expr span_bind(Frontend *c, CType type, Expr source, source::Location loc);
 static Expr span_subrange(Frontend *c, Expr view, Expr start, Expr count, source::Location loc);
 
+static BorrowStart borrow_start(Frontend *c);
+static Expr retain_borrow(Frontend *c, Expr value, BorrowStart placement, source::Location loc);
+static unsigned borrow_value(Frontend *c, types::Value value);
+
 static void protect_borrow(Frontend *c, Expr expression)
 {
     if (expression.borrow_root)
@@ -628,7 +640,8 @@ static Expr call(Frontend *c, const Prototype *sig, const char *symbol, const Ex
     types::Parser *p = c->p;
     types::Value args[types::MAX_ARGS];
     unsigned borrowed[types::MAX_ARGS] = {0};
-    unsigned a = 0;
+    unsigned slots[types::MAX_ARGS];
+    unsigned a = 0, held = 0;
     types::Operation *op;
     types::Byval layout = {0};
     Expr dest;
@@ -644,6 +657,9 @@ static Expr call(Frontend *c, const Prototype *sig, const char *symbol, const Ex
             actual = assignment(c);
             if (kind(c, sig->args[a]) == C_SPAN) {
                 Expr view = span_bind(c, sig->args[a], actual, loc);
+                view = retain_borrow(c, view, borrow_start(c), loc);
+                if (view.flags & BORROW_SLOT)
+                    slots[held++] = view.flags;
                 borrowed[a] = view.borrow_root;
                 if (borrowed[a])
                     ++c->control.argument_borrows[borrowed[a] - 1];
@@ -686,9 +702,7 @@ static Expr call(Frontend *c, const Prototype *sig, const char *symbol, const Ex
     if (layout.size) {
         op->payload.call.destination = dest.value;
         dest.lvalue = AGGREGATE_TEMPORARY;
-        return dest;
-    }
-    if (kind(c, sig->result) == C_BOOL || character_type(c, sig->result) ||
+    } else if (kind(c, sig->result) == C_BOOL || character_type(c, sig->result) ||
         kind(c, sig->result) == C_SHORT || kind(c, sig->result) == C_USHORT) {
         types::Value low = c->result(op, types::I32);
         op = c->append(loc, types::CAST);
@@ -699,7 +713,18 @@ static Expr call(Frontend *c, const Prototype *sig, const char *symbol, const Ex
         op->type = types::I32;
         op->args[0] = low;
     }
-    return coverage_form(rvalue(sig->result, t == types::VOID ? integer(loc, 0) : c->result(op, t)), COVERAGE_EFFECT);
+    if (!held) {
+        if (layout.size)
+            return dest;
+        return coverage_form(rvalue(sig->result, t == types::VOID ? integer(loc, 0) : c->result(op, t)),
+                             COVERAGE_EFFECT);
+    }
+    if (!layout.size)
+        dest = coverage_form(rvalue(sig->result, t == types::VOID ? integer(loc, 0) : c->result(op, t)),
+                             COVERAGE_EFFECT);
+    while (held)
+        release_borrow(c, slots[--held], loc);
+    return dest;
 }
 
 static Expr call_fn(Frontend *c, unsigned id, const Expr *receiver, source::Location loc)
@@ -764,15 +789,20 @@ static types::Value heap_condition(Frontend *c, Expr owner, source::Location loc
     types::Operation *op;
     if (!owner.lvalue && tag != C_WEAK_HEAP)
         abi::fail(loc, "store a heap return before testing it", nullptr);
-    handle = load(c, owner, loc);
-    if (tag == C_WEAK_HEAP)
-        return heap_unary_call(c, "__ccx_heap_alive", scalar(c, C_INT), rvalue(wide, handle), loc).value;
+    handle = load(c, without_borrow_reference(owner), loc);
+    if (tag == C_WEAK_HEAP) {
+        Expr alive = heap_unary_call(c, "__ccx_heap_alive", scalar(c, C_INT), rvalue(wide, handle), loc);
+        release_borrow(c, owner.flags, loc);
+        return alive.value;
+    }
     op = c->append(loc, types::COMPARE);
     op->type = types::I64;
     abi::strcpy(op->name, "ne");
     op->args[0] = handle;
     op->args[1] = integer(loc, 0);
-    return c->result(op, types::I32);
+    types::Value result = c->result(op, types::I32);
+    release_borrow(c, owner.flags, loc);
+    return result;
 }
 
 static void heap_release(Frontend *c, Expr owner, source::Location loc)
@@ -815,8 +845,10 @@ static unsigned local_object(Frontend *c, Expr object)
 
 static void check_heap_borrow(Frontend *c, Expr owner, source::Location loc)
 {
-    unsigned root = owner.borrow_root ? owner.borrow_root : local_object(c, owner);
+    unsigned root = owner.borrow_root;
     if (!root)
+        root = local_object(c, owner);
+    if (!root || owner.lvalue == HEAP_ELEMENT)
         return;
     if (c->control.argument_borrows[root - 1])
         abi::fail(loc, "heap owner is still borrowed in this expression", nullptr);
@@ -853,9 +885,11 @@ static types::Value heap_acquire(Frontend *c, Expr source, CType type, source::L
         abi::fail(loc, "weak heap requires a named owner", nullptr);
     if (to == C_WEAK_HEAP || (from == C_HEAP && !source.lvalue))
         return load(c, source, loc);
-    Expr handle = rvalue(wide, load(c, source, loc));
-    return heap_unary_call(c, from == C_WEAK_HEAP ? "__ccx_heap_promote" : "__ccx_heap_retain",
-                           wide, handle, loc).value;
+    Expr handle = rvalue(wide, load(c, without_borrow_reference(source), loc));
+    Expr acquired = heap_unary_call(c, from == C_WEAK_HEAP ? "__ccx_heap_promote" : "__ccx_heap_retain",
+                                    wide, handle, loc);
+    release_borrow(c, source.flags, loc);
+    return acquired.value;
 }
 
 static Expr span_field(Frontend *c, Expr view, int length, source::Location loc)
@@ -879,8 +913,8 @@ static Expr span_make(Frontend *c, CType type, types::Value address, types::Valu
 static CType span_element_type(Frontend *c, Expr source, source::Location loc)
 {
     CKind tag = kind(c, source.type);
-    if (!source.lvalue ||
-        (source.lvalue == HEAP_ELEMENT && (tag != C_ARRAY || !source.borrow_root)))
+    if (!source.lvalue || (source.lvalue == HEAP_ELEMENT &&
+                          (tag != C_ARRAY || (!source.borrow_root && !(source.flags >> BORROW_VALUE_SHIFT)))))
         abi::fail(loc, "span requires a stable array or heap owner", nullptr);
     if (tag == C_SPAN || tag == C_HEAP)
         return c->types[source.type].ref;
@@ -893,7 +927,8 @@ static CType span_element_type(Frontend *c, Expr source, source::Location loc)
             const types::Operation *op = &c->fn->op[c->fn->def[id].order];
             if (source.flags & EXPR_STRING_LITERAL)
                 return qualification(c, element, QUAL_CONST);
-            if (op->kind == types::ADDRESS || source.borrow_root || local_object(c, source))
+            if (op->kind == types::ADDRESS || source.lvalue == HEAP_ELEMENT ||
+                source.borrow_root || local_object(c, source))
                 return element;
         }
     }
@@ -911,10 +946,16 @@ static Expr span_bind(Frontend *c, CType type, Expr source, source::Location loc
         source.type = type;
         return source;
     }
-    if (tag == C_ARRAY)
-        return span_make(c, type, source.value, integer(loc, c->types[source.type].extent), source.borrow_root, loc);
+    if (tag == C_ARRAY) {
+        Expr view = span_make(c, type, source.value, integer(loc, c->types[source.type].extent),
+                              source.borrow_root, loc);
+        view.flags = source.flags & ~EXPR_FLAGS_MASK;
+        return view;
+    }
 
-    unsigned root = source.borrow_root ? source.borrow_root : local_object(c, source);
+    unsigned root = source.borrow_root;
+    if (!root)
+        root = local_object(c, source);
     if (!root)
         abi::fail(loc, "span requires a named heap owner", nullptr);
     CType wide = scalar(c, C_ULLONG), ptr = pointer(c, scalar(c, C_VOID));

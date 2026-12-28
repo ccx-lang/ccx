@@ -4,7 +4,7 @@ import tests.heap_owner as owner;
 
 static unsigned long long storage[1024];
 static unsigned used, released_count;
-static unsigned long long released[24];
+static unsigned long long released[96];
 static unsigned long long *latest_payload;
 static unsigned initializations;
 
@@ -12,6 +12,8 @@ extern "C" void *__ccx_heap_resize(void *old, unsigned long long bytes)
 {
     if (!bytes) {
         if (old != nullptr) {
+            if (released_count == sizeof released / sizeof released[0])
+                unreachable();
             released[released_count++] = ((unsigned long long *)old)[-1];
             ((unsigned char *)old)[0] = 0;
         }
@@ -70,6 +72,7 @@ static heap char make(unsigned count)
 }
 
 static int check_typedef_exits(void);
+static int check_borrow_lifetimes(void);
 
 export int main(void)
 {
@@ -145,7 +148,8 @@ export int main(void)
     struct Pair assignment = assignment_result();
     if (comma.first != 20 || comma.second != 22 || assignment.first != 19 || assignment.second != 23)
         return 11;
-    return check_typedef_exits();
+    int typedef_result = check_typedef_exits();
+    return typedef_result == 42 ? check_borrow_lifetimes() : typedef_result;
 }
 
 struct TypedefOwner { heap int data; };
@@ -227,4 +231,312 @@ static int check_typedef_exits(void)
     if (typedef_switch(1) != 5 || typedef_switch(0) != 6 || released_count != before + 5)
         return 19;
     return 42;
+}
+
+struct BorrowLeaf {
+    heap int payload;
+    int values[2];
+};
+
+struct BorrowRoot {
+    heap struct BorrowLeaf leaf;
+    weak heap struct BorrowLeaf observer;
+    weak heap int payload_observer;
+    heap int other;
+};
+
+static unsigned borrow_steps;
+
+static heap struct BorrowRoot borrow_root(void)
+{
+    heap struct BorrowRoot root[1];
+    heap struct BorrowLeaf leaf[1];
+    heap int payload[3] = {42, 11, 13};
+    leaf[0].values[0] = 41;
+    leaf[0].values[1] = 1;
+    leaf[0].payload = payload;
+    root[0].leaf = leaf;
+    root[0].observer = leaf;
+    root[0].payload_observer = payload;
+    return root;
+}
+
+static int borrow_index(void)
+{
+    borrow_steps = borrow_steps * 10 + 1;
+    return 0;
+}
+
+static int detach_leaf(span struct BorrowRoot root)
+{
+    unsigned before = released_count;
+    heap struct BorrowLeaf empty;
+    root[0].leaf = empty;
+    /* Stop before the caller accesses the element if the borrow was lost. */
+    if (released_count != before || !root[0].observer)
+        unreachable();
+    heap struct BorrowLeaf promoted = root[0].observer;
+    if (!promoted)
+        unreachable();
+    borrow_steps = borrow_steps * 10 + 2;
+    return 1;
+}
+
+static int detach_leaf_keep_payload(span struct BorrowRoot root)
+{
+    unsigned before = released_count;
+    heap struct BorrowLeaf empty;
+    root[0].leaf = empty;
+    if (released_count != before + 1 || root[0].observer || !root[0].payload_observer)
+        unreachable();
+    heap int promoted = root[0].payload_observer;
+    if (!promoted)
+        unreachable();
+    return 0;
+}
+
+static int detach_leaf_and_allocate(span struct BorrowRoot root)
+{
+    (void)detach_leaf(root);
+    heap int other[2];
+    root[0].other = other;
+    return 7;
+}
+
+static int check_borrow_finished(span struct BorrowRoot root, unsigned before)
+{
+    return released_count == before + 2 && !root[0].observer && !root[0].payload_observer &&
+           released[before] == 3 * sizeof(int) && released[before + 1] == sizeof(struct BorrowLeaf);
+}
+
+static int check_borrow_expressions(void)
+{
+    unsigned before = released_count;
+    {
+        heap struct BorrowRoot root = borrow_root();
+        borrow_steps = 0;
+        int value = (root[0].leaf[borrow_index()].values[0] = detach_leaf_and_allocate(root));
+        if (value != 7 || borrow_steps != 12 || !check_borrow_finished(root, before) ||
+            root[0].other[0] != 0)
+            return 50;
+    }
+    before = released_count;
+    {
+        heap struct BorrowRoot root = borrow_root();
+        int value = (root[0].leaf[0].values[0] += detach_leaf(root));
+        if (value != 42 || !check_borrow_finished(root, before))
+            return 51;
+    }
+    before = released_count;
+    {
+        heap struct BorrowRoot root = borrow_root();
+        int value = root[0].leaf[0].values[0] + detach_leaf(root);
+        if (value != 42 || !check_borrow_finished(root, before))
+            return 52;
+    }
+    before = released_count;
+    {
+        heap struct BorrowRoot root = borrow_root();
+        int value = root[0].leaf[0].values[detach_leaf(root)];
+        if (value != 1 || !check_borrow_finished(root, before))
+            return 53;
+    }
+    before = released_count;
+    {
+        heap struct BorrowRoot root = borrow_root();
+        int value = root[0].leaf[0].payload[0] + detach_leaf_keep_payload(root);
+        if (value != 42 || released_count != before + 2 || root[0].payload_observer ||
+            released[before] != sizeof(struct BorrowLeaf) || released[before + 1] != 3 * sizeof(int))
+            return 54;
+    }
+    before = released_count;
+    {
+        heap struct BorrowRoot root = borrow_root();
+        int value = span_sub(root[0].leaf[0].values, detach_leaf(root), 1)[0];
+        if (value != 1 || !check_borrow_finished(root, before))
+            return 67;
+    }
+    before = released_count;
+    {
+        heap struct BorrowRoot root = borrow_root();
+        int values[2] = {20, 42};
+        borrow_steps = 0;
+        int value = span_sub(values, root[0].leaf[0].values[1],
+                             borrow_steps == 0 ? detach_leaf(root) : 1)[0];
+        if (value != 42 || borrow_steps != 2 || !check_borrow_finished(root, before))
+            return 74;
+    }
+    return 42;
+}
+
+static int borrow_arguments(span const int element, span struct BorrowRoot root)
+{
+    int offset = detach_leaf(root);
+    return element[0] + offset;
+}
+
+static int borrow_offset(span const int element, int offset)
+{
+    return element[0] + offset;
+}
+
+static int borrow_again(span struct BorrowRoot root)
+{
+    span int view = root[0].leaf[0].values;
+    return view[0] + detach_leaf(root);
+}
+
+static int borrow_and_return(span struct BorrowRoot root)
+{
+    span int view = root[0].leaf[0].values;
+    int offset = detach_leaf(root);
+    return view[0] + offset;
+}
+
+static int check_call_borrows(void)
+{
+    unsigned before = released_count;
+    {
+        heap struct BorrowRoot root = borrow_root();
+        if (borrow_arguments(root[0].leaf[0].values, root) != 42 ||
+            !check_borrow_finished(root, before))
+            return 55;
+    }
+    before = released_count;
+    {
+        heap struct BorrowRoot root = borrow_root();
+        if (borrow_again(root) != 42 || !check_borrow_finished(root, before))
+            return 56;
+    }
+    before = released_count;
+    {
+        heap struct BorrowRoot root = borrow_root();
+        if (borrow_offset(root[0].leaf[0].values, detach_leaf(root)) != 42 ||
+            !check_borrow_finished(root, before))
+            return 68;
+    }
+    return 42;
+}
+
+static int check_view_borrows(void)
+{
+    unsigned before = released_count;
+    {
+        heap struct BorrowRoot root = borrow_root();
+        {
+            span int view = root[0].leaf[0].values;
+            int offset = detach_leaf(root);
+            if (view[0] + offset != 42 || released_count != before)
+                return 57;
+        }
+        if (!check_borrow_finished(root, before))
+            return 58;
+    }
+    before = released_count;
+    {
+        heap struct BorrowRoot root = borrow_root();
+        if (borrow_and_return(root) != 42 || !check_borrow_finished(root, before))
+            return 59;
+    }
+    before = released_count;
+    {
+        heap struct BorrowRoot root = borrow_root();
+        for (int i = 0; i < 1; ++i) {
+            span int view = root[0].leaf[0].values;
+            if (detach_leaf(root) != 1 || view[0] != 41)
+                return 60;
+            continue;
+        }
+        if (!check_borrow_finished(root, before))
+            return 61;
+    }
+    before = released_count;
+    {
+        heap struct BorrowRoot root = borrow_root();
+        {
+            span int view = root[0].leaf[0].values;
+            if (detach_leaf(root) != 1 || view[0] != 41)
+                return 62;
+            goto left;
+        }
+left:
+        if (!check_borrow_finished(root, before))
+            return 63;
+    }
+    before = released_count;
+    {
+        heap struct BorrowRoot root = borrow_root();
+        {
+            span int view = root[0].leaf[0].values;
+            heap struct BorrowLeaf empty;
+            root[0].leaf = empty;
+            if (!root[0].observer || released_count != before)
+                return 71;
+            if (view[0] != 41)
+                return 72;
+        }
+        if (!check_borrow_finished(root, before))
+            return 73;
+    }
+    return 42;
+}
+
+static int borrow_loop(span struct BorrowRoot root, int exit_kind)
+{
+    foreach (item in span_sub(root[0].leaf[0].values, 0, 1)) {
+        int offset = detach_leaf(root);
+        if (item + offset != 42)
+            return 64;
+        if (exit_kind == 0)
+            break;
+        if (exit_kind == 1)
+            continue;
+        if (exit_kind == 2)
+            goto done;
+        return 42;
+    }
+done:
+    return 42;
+}
+
+static int check_foreach_borrows(void)
+{
+    for (int exit_kind = 0; exit_kind < 4; ++exit_kind) {
+        unsigned before = released_count;
+        {
+            heap struct BorrowRoot root = borrow_root();
+            if (borrow_loop(root, exit_kind) != 42 || !check_borrow_finished(root, before))
+                return 65;
+        }
+        if (released_count != before + 3 || released[before + 2] != sizeof(struct BorrowRoot))
+            return 66;
+    }
+    unsigned before = released_count;
+    heap struct BorrowRoot root = borrow_root();
+    int sum = 0;
+    foreach (i, item in span_sub(root[0].leaf[0].values, 0, 2)) {
+        if (!i) {
+            (void)detach_leaf(root);
+            sum += item;
+            continue;
+        }
+        if (!root[0].observer || released_count != before)
+            return 69;
+        sum += item;
+    }
+    if (sum != 42 || !check_borrow_finished(root, before))
+        return 70;
+    return 42;
+}
+
+static int check_borrow_lifetimes(void)
+{
+    int result = check_borrow_expressions();
+    if (result != 42)
+        return result;
+    result = check_call_borrows();
+    if (result != 42)
+        return result;
+    result = check_view_borrows();
+    return result == 42 ? check_foreach_borrows() : result;
 }

@@ -88,14 +88,22 @@ typedef struct {
     unsigned flags;
 } Expr;
 
+/* Keep Expr's common layout unchanged. Semantic flags use the low 16 bits;
+   high bits name the resolved handle, or its retained slot when BORROW_SLOT is set. */
+enum { EXPR_FLAGS_MASK = 65535, BORROW_VALUE_SHIFT = 16,
+       BORROW_VALUE_MASK = 16383, BORROW_SLOT = 1U << 30 };
+static_assert(types::MAX_VALUES <= BORROW_VALUE_MASK, "borrow references must fit in Expr");
+
 /* A temporary owns fresh storage. A view is a structure rvalue that still reads another object. */
 enum { LVALUE = 1, AGGREGATE_TEMPORARY = 2, AGGREGATE_VIEW = 3, HEAP_ELEMENT = 4, HEAP_VIEW = 5 };
 /* Keep the integer constant restriction even when the value is known. A span over a
    string literal uses read-only elements while the expression keeps its C array type. */
 enum {
     EXPR_THROUGH_POINTER = 1, EXPR_NOT_INTEGER_CONSTANT = 2, EXPR_STRING_LITERAL = 4,
-    EXPR_ARRAY_END = 8, EXPR_ARRAY_END_LVALUE = 16
+    EXPR_ARRAY_END = 8, EXPR_ARRAY_END_LVALUE = 16,
+    EXPR_VALUE_FLAGS = EXPR_NOT_INTEGER_CONSTANT | EXPR_STRING_LITERAL | EXPR_ARRAY_END | EXPR_ARRAY_END_LVALUE
 };
+static_assert((EXPR_VALUE_FLAGS | EXPR_THROUGH_POINTER) <= EXPR_FLAGS_MASK, "semantic flags must fit in Expr");
 /* Keep logical chains from counting their combined result and retain the known truth of a
    conditional expression whose selected arm is constant even though its IR uses a merge. */
 enum { COVERAGE_DYNAMIC = 0, COVERAGE_LOGIC = 1, COVERAGE_NONZERO = 2, COVERAGE_ZERO = 4, COVERAGE_EFFECT = 8 };
@@ -151,7 +159,7 @@ typedef struct {
 
 typedef struct {
     Expr owner;
-    unsigned parent;
+    unsigned parent, locals;
 } HeapScope;
 
 typedef struct {
@@ -184,6 +192,22 @@ typedef struct {
 } PendingSource;
 
 typedef struct {
+    unsigned operation;
+    int block;
+} BorrowStart;
+
+typedef struct {
+    unsigned operation, before;
+    int block;
+    unsigned next;
+} BorrowMove;
+
+typedef struct {
+    BorrowMove *items;
+    unsigned count, capacity;
+} BorrowMoves;
+
+typedef struct {
     types::Function *function;
     unsigned parent;
     PendingSource *operations;
@@ -192,6 +216,7 @@ typedef struct {
     types::Function *cold_function;
     types::uint64_t cold_traps[(types::MAX_IR_OPS + 63) / 64];
     int has_cold_trap;
+    BorrowMoves borrow_moves;
 } SourceTrace;
 
 typedef struct {
