@@ -26,6 +26,9 @@ static int take_qualifiers(types::Parser *p)
 }
 
 static int identifier(const char *s);
+static int shorthand_heap_tag(Frontend *c, const types::Parser *p, int declaration);
+static CType heap_element_type(Frontend *c);
+static int take_empty_heap_brackets(types::Parser *p);
 
 static int type_token(Frontend *c, const types::Parser *p)
 {
@@ -66,7 +69,9 @@ static CKind managed_prefix(Frontend *c)
     abi::next(&look);
     if (prefix == C_WEAK_HEAP && !abi::take(&look, "heap"))
         return C_VOID;
-    return type_token(c, &look) ? prefix : C_VOID;
+    if (type_token(c, &look))
+        return prefix;
+    return prefix != C_SPAN && shorthand_heap_tag(c, &look, 1) >= 0 ? prefix : C_VOID;
 }
 
 static int heap_kind(CKind kind)
@@ -644,6 +649,7 @@ static CType named_declarator(Frontend *c, CType base, char id[types::NAME_SIZE]
                               const char **name_start)
 {
     types::Parser *p = c->p;
+    int heap_result = heap_kind(kind(c, base)) && take_empty_heap_brackets(p);
     CType t = declarator_type(c, base);
     if (abi::take(p, "(")) {
         Declarator d;
@@ -667,7 +673,11 @@ static CType named_declarator(Frontend *c, CType base, char id[types::NAME_SIZE]
             *name_start = p->token_start;
         check_test_name(c, p->text, p->loc);
         abi::module_identifier(p, id);
+        if (heap_kind(kind(c, t)) && take_empty_heap_brackets(p) && (is(c, "(") || is(c, "::")))
+            abi::fail(p->loc, "write [] before the function name for a heap return", nullptr);
     }
+    if (heap_result && !is(c, "(") && !is(c, "::"))
+        abi::fail(p->loc, "write [] after a heap variable or field name", nullptr);
     return array_suffix(c, t);
 }
 
@@ -930,7 +940,7 @@ static CType base_type(Frontend *c, int file_scope)
         abi::next(p);
         if (managed == C_WEAK_HEAP)
             abi::expect(p, "heap");
-        element = base_type(c, 0);
+        element = managed == C_SPAN ? base_type(c, 0) : heap_element_type(c);
         if (kind(c, element) == C_VOID || kind(c, element) == C_ARRAY ||
             kind(c, element) == C_FUNCTION || managed_kind(kind(c, element)))
             abi::fail(loc, "managed type requires a complete element object type", nullptr);

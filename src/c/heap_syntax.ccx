@@ -1,0 +1,150 @@
+module ccx.c;
+
+static int visible_heap_tag(Frontend *c, const types::SourceModule *imported, const char *id,
+                            source::Location loc)
+{
+    const types::SourceModule *unit = imported ? imported : c->unit;
+    char symbol[types::NAME_SIZE];
+    if (unit && !module_symbol_fits(unit, id))
+        return -1;
+    scoped_symbol(symbol, unit, id, loc);
+    int record = tag_id(c, symbol);
+    if (record < 0 || (imported && !c->records.items[record]->exported) || file_name(c, imported, id))
+        return -1;
+    object_symbol(c, symbol, unit, id, loc);
+    int object = find_global(c, symbol);
+    if (object >= 0 && accessible_symbol(c, imported, id, c->global_exports[object] != nullptr))
+        return -1;
+    function_symbol(c, symbol, unit, id, loc);
+    int function = find_function(c, symbol);
+    if (function >= 0 && accessible_symbol(c, imported, id, c->functions[function].exporter != nullptr))
+        return -1;
+    return record;
+}
+
+static int heap_tag_token(const char *text)
+{
+    return identifier(text) && abi::boolean_keyword(text) == types::BOOL_KEYWORD_NONE &&
+           !abi::nullptr_keyword(text) && !abi::alignof_keyword(text) && !abi::offsetof_keyword(text) &&
+           !abi::unreachable_keyword(text) && abi::strcmp(text, "foreach");
+}
+
+static int shorthand_heap_tag(Frontend *c, const types::Parser *p, int declaration)
+{
+    types::Parser look = *p;
+    char id[types::NAME_SIZE];
+    take_qualifiers(&look);
+    if (!heap_tag_token(look.text))
+        return -1;
+    source::Location loc = look.loc;
+    const types::SourceModule *imported = read_name(c, &look, id);
+    int record = visible_heap_tag(c, imported, id, loc);
+    if (declaration && record < 0) {
+        take_qualifiers(&look);
+        take_empty_heap_brackets(&look);
+        if (identifier(look.text))
+            abi::fail(loc, "expected a visible heap element type (use a typedef or a declared tag)", id);
+    }
+    return record;
+}
+
+static CType heap_element_type(Frontend *c)
+{
+    types::Parser *p = c->p;
+    types::Parser look = *p;
+    take_qualifiers(&look);
+    int record = type_token(c, &look) ? -1 : shorthand_heap_tag(c, &look, 0);
+    if (record < 0)
+        return base_type(c, 0);
+    char id[types::NAME_SIZE];
+    int qualified = take_qualifiers(p);
+    read_name(c, p, id);
+    qualified |= take_qualifiers(p);
+    return intern(c, C_RECORD, (unsigned)record, qualified);
+}
+
+static int take_empty_heap_brackets(types::Parser *p)
+{
+    if (abi::strcmp(p->text, "["))
+        return 0;
+    types::Parser look = *p;
+    abi::next(&look);
+    if (!abi::take(&look, "]"))
+        return 0;
+    *p = look;
+    return 1;
+}
+
+static int heap_allocation_ahead(Frontend *c, const types::Parser *p)
+{
+    types::Parser look = *p;
+    take_qualifiers(&look);
+    if (integer_specifier(look.text)) {
+        do {
+            abi::next(&look);
+        } while (integer_specifier(look.text) || qualifier(look.text));
+    } else if (abi::take(&look, "bool") || abi::take(&look, "void")) {
+        take_qualifiers(&look);
+    } else {
+        int explicit_tag = abi::take(&look, "struct") || abi::take(&look, "union") ||
+                           abi::take(&look, "enum");
+        types::Parser name = look;
+        if (!identifier(look.text))
+            return 0;
+        abi::next(&look);
+        if (abi::take(&look, "::")) {
+            if (!identifier(look.text))
+                return 0;
+            abi::next(&look);
+        }
+        take_qualifiers(&look);
+        if (abi::strcmp(look.text, "["))
+            return 0;
+        if (explicit_tag)
+            return 1;
+        if (!heap_tag_token(name.text))
+            return 0;
+        char id[types::NAME_SIZE];
+        source::Location loc = name.loc;
+        const types::SourceModule *imported = read_name(c, &name, id);
+        const Local *entry = file_name(c, imported, id);
+        return entry ? entry->alias : visible_heap_tag(c, imported, id, loc) >= 0;
+    }
+    return !abi::strcmp(look.text, "[");
+}
+
+static types::Value heap_allocate(Frontend *c, CType type, Expr count, int initialized, source::Location loc);
+
+/* The destination supplies the ownership type before any allocation or destination effects. */
+static Expr heap_source(Frontend *c, CType type, int allow_comma)
+{
+    types::Parser look = *c->p;
+    unsigned parentheses = 0;
+    while (parentheses < NESTING_LIMIT && abi::take(&look, "("))
+        ++parentheses;
+    if (!heap_allocation_ahead(c, &look))
+        return allow_comma ? expression(c) : assignment(c);
+
+    source::Location loc = look.loc;
+    if (kind(c, type) == C_WEAK_HEAP)
+        abi::fail(loc, "weak heap cannot allocate storage", nullptr);
+    unsigned nesting = c->expression_depth;
+    for (unsigned i = 0; i <= parentheses; ++i)
+        enter_expression(c);
+    *c->p = look;
+    CType element = heap_element_type(c), target = c->types[type].ref;
+    int target_qualifiers = c->types[target].qualified;
+    if (element != target && (!(target_qualifiers & QUAL_CONST) ||
+                              element != qualification(c, target, target_qualifiers & ~QUAL_CONST)))
+        abi::fail(loc, "heap allocation must use the destination element type", nullptr);
+    abi::expect(c->p, "[");
+    if (is(c, "]"))
+        abi::fail(c->p->loc, "heap allocation requires a length between brackets", nullptr);
+    Expr count = assignment(c);
+    abi::expect(c->p, "]");
+    while (parentheses--)
+        abi::expect(c->p, ")");
+    types::Value value = heap_allocate(c, type, count, 0, loc);
+    c->expression_depth = nesting;
+    return coverage_form(rvalue(type, value), COVERAGE_EFFECT);
+}

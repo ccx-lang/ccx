@@ -223,7 +223,7 @@ static void initialize_object(Frontend *c, Expr dest, int nested, source::Locati
         return;
     }
     if (!abi::take(p, "{")) {
-        Expr source = assignment(c);
+        Expr source = heap_kind(kind(c, dest.type)) ? heap_source(c, dest.type, 0) : assignment(c);
         if (heap_kind(kind(c, dest.type)))
             store(c, dest, heap_acquire(c, source, dest.type, loc), loc);
         else if (managed_record(c, dest.type))
@@ -238,7 +238,7 @@ static void initialize_object(Frontend *c, Expr dest, int nested, source::Locati
             initialize_zero(c, dest, loc);
         }
     } else if (kind(c, dest.type) != C_RECORD) {
-        Expr source = assignment(c);
+        Expr source = heap_kind(kind(c, dest.type)) ? heap_source(c, dest.type, 0) : assignment(c);
         if (heap_kind(kind(c, dest.type)))
             store(c, dest, heap_acquire(c, source, dest.type, loc), loc);
         else
@@ -523,6 +523,8 @@ static void managed_declaration(Frontend *c, CType type, unsigned scope)
     source::Location loc = p->loc;
     char name[types::NAME_SIZE];
     types::Value value = integer(loc, 0);
+    if (heap_kind(kind(c, type)) && take_empty_heap_brackets(p))
+        abi::fail(p->loc, "write [] after a heap variable or field name", nullptr);
     abi::module_identifier(p, name);
     if (kind(c, type) == C_SPAN) {
         abi::expect(p, "=");
@@ -531,7 +533,8 @@ static void managed_declaration(Frontend *c, CType type, unsigned scope)
         scoped_view(c, name, span_bind(c, type, source, loc), scope, loc);
         return;
     }
-    if (abi::take(p, "[")) {
+    int empty = take_empty_heap_brackets(p);
+    if (!empty && abi::take(p, "[")) {
         if (kind(c, type) == C_WEAK_HEAP)
             abi::fail(loc, "weak heap cannot allocate storage", nullptr);
         int initialized = heap_initializer_ahead(p);
@@ -548,8 +551,9 @@ static void managed_declaration(Frontend *c, CType type, unsigned scope)
             heap_initialize(c, c->types[type].ref, value, extent, p->loc);
         }
     } else if (abi::take(p, "=")) {
-        Expr source = assignment(c);
-        value = heap_acquire(c, source, type, loc);
+        if (empty && is(c, "{"))
+            abi::fail(p->loc, "heap list initializer requires an explicit length [n]", nullptr);
+        value = heap_acquire(c, heap_source(c, type, 0), type, loc);
     }
     abi::expect(p, ";");
     Expr owner = object(c, type, loc);

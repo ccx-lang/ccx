@@ -1,0 +1,1 @@
+- 语言 | 新增 | 堆引用可以写空方括号和 `nullptr`，`heap` 类型及分配写法可省略 `struct` 或 `union`。先分配临时变量再赋给字段的写法可简化为 `buffer.data = int[n]`。

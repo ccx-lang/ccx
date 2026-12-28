@@ -128,16 +128,73 @@ reject 2:67 'span requires a stable array or heap owner' \
     'struct R { int values[64]; }; int main(void) { int a[2]; span int v = ((struct R *)&a)->values; return span_size(v); }'
 reject 2:97 'managed structure cannot refer to itself in its initializer: x' \
     'struct Owner { unsigned long bytes; heap int data; }; int main(void) { struct Owner x = {sizeof x}; return 0; }'
-reject 2:27 'heap assignment requires a compatible element type' \
-    'int main(void) { heap int data = nullptr; return 0; }'
-reject 2:32 'heap assignment requires a compatible element type' \
-    'int main(void) { weak heap int observer = nullptr; return 0; }'
+reject 2:36 'heap list initializer requires an explicit length [n]' \
+    'int main(void) { heap int data[] = {1}; return 0; }'
+reject 2:40 'heap allocation requires a length between brackets' \
+    'int main(void) { heap int data[] = int[]; return 0; }'
+reject 2:37 'heap allocation must use the destination element type' \
+    'int main(void) { heap long data[] = int[1]; return 0; }'
+reject 2:36 'heap allocation must use the destination element type' \
+    'int main(void) { heap int data[] = const int[1]; return 0; }'
+reject 2:42 'weak heap cannot allocate storage' \
+    'int main(void) { weak heap int watch[] = int[1]; return 0; }'
+reject 2:25 'heap array allocation requires an owning heap destination' \
+    'int main(void) { return int[1]; }'
+reject 2:29 'heap allocation is only allowed in a local declaration' \
+    'struct Owner { heap int data[2]; };'
+reject 2:29 'write [] after a heap variable or field name' \
+    'int main(void) { heap int[] data; return 0; }'
+reject 2:16 'write [] before the function name for a heap return' \
+    'heap int make[](void);'
+reject 2:33 'heap allocation is only allowed in a local declaration' \
+    'struct Holder { heap int (*slot)[]; };'
+reject 2:25 'heap allocation is only allowed in a local declaration' \
+    'int use(heap int (*slot)[]);'
+reject 2:38 'heap allocation is only allowed in a local declaration' \
+    'struct Holder { weak heap int (*slot)[]; };'
+reject 2:27 'heap allocation is only allowed in a local declaration' \
+    'int use(heap int[] (*slot)[]);'
+reject 2:61 'expected a visible heap element type (use a typedef or a declared tag): Node' \
+    'struct Node { int value; }; int Node; int main(void) { heap Node data[]; return Node; }'
+reject 2:80 'expected a visible heap element type (use a typedef or a declared tag): Node' \
+    'struct Node { int value; }; int Node(void) { return 7; } int main(void) { heap Node data[]; return Node(); }'
+reject 2:17 'expected a visible heap element type (use a typedef or a declared tag): B' \
+    'struct A { heap B kids[]; }; struct B { int value; };'
+reject 2:23 'expected a visible heap element type (use a typedef or a declared tag): Foo' \
+    'int main(void) { heap Foo a; return 0; }'
+reject 2:44 'expected a visible heap element type (use a typedef or a declared tag): Kind' \
+    'enum Kind { first }; int main(void) { heap Kind k[]; return 0; }'
 reject 2:27 'span requires a stable array or heap owner' \
     'int main(void) { span int view = nullptr; return 0; }'
 reject 2:48 'span requires a stable array or heap owner' \
     'int main(void) { int a[2] = {20, 22}; span int v = *&a; return v[0]; }'
 reject 2:81 'span requires a stable array or heap owner' \
     'struct R { int values[2]; }; int main(void) { struct R r = {{20, 22}}; span int v = (&r)->values; return v[0]; }'
+
+cat > "$tmp/tags.ccx" <<'EOF'
+module tests.tags;
+struct Private { int value; };
+EOF
+cat > "$tmp/imported.ccx" <<'EOF'
+module tests.use_tags;
+import tests.tags as tags;
+int main(void) { heap tags::Private data[]; return 0; }
+EOF
+cat > "$tmp/imported.build" <<EOF
+target targets/$target.target
+module tests.tags $tmp/tags.ccx
+module tests.use_tags $tmp/imported.ccx
+entry tests.use_tags
+EOF
+if "$ccx" build "$tmp/imported.build" --emit=obj -o "$tmp/imported.o" 2>"$tmp/error"; then
+    printf 'expected rejection: private imported heap tag\n' >&2
+    exit 1
+fi
+if ! grep -Fxq "$tmp/imported.ccx:3:23: expected a visible heap element type (use a typedef or a declared tag): Private" "$tmp/error"; then
+    cat "$tmp/error" >&2
+    exit 1
+fi
+test ! -e "$tmp/imported.o"
 
 printf 'module tests.single_heap; int main(void) { heap int a[1] = {42}; return a[0]; }\n' > "$tmp/single.ccx"
 if "$ccx" --target="$target" --emit=exe "$tmp/single.ccx" -o "$tmp/single" 2>"$tmp/error"; then
