@@ -31,7 +31,7 @@
 | 写法 | 含义 | 来源 | Issue |
 | --- | --- | --- | --- |
 | `a.childs = Node[n];`、`data = int[n];` | 分配一组，目标须是堆引用 | 维护者 | [#211](https://github.com/ccx-lang/ccx/issues/211) |
-| `a.next = Node{};`、`Node{nullptr, 3}` | 分配一个，可按字段顺序给初值 | 补充 | [#211](https://github.com/ccx-lang/ccx/issues/211) |
+| `a.next = Node{};`、`Node{3, nullptr}` | 分配一个，可按字段顺序给初值 | 补充 | [#211](https://github.com/ccx-lang/ccx/issues/211) |
 | `heap Point p = {1, 2};` | 声明时分配一个并给初值 | 补充 | [#211](https://github.com/ccx-lang/ccx/issues/211) |
 | `a.next = nullptr;`、`return nullptr;` | 清空引用，返回空引用 | 补充 | [#211](https://github.com/ccx-lang/ccx/issues/211) |
 
@@ -106,7 +106,7 @@ heap int[] make(int n) { return int[n]; }
 
 - `heap` 不用于单个基础类型，包括形参和返回值。指针、枚举和 `bool` 相同。写普通的 `int a;`，需要一组时写 `heap int a[];` 或 `heap int a[n];`。
 - `[n]` 字段不能直接或间接包含自己，否则编译报错并提示改用 `[]`。检查沿用 C 按值嵌套结构体的要求：元素类型在此处须已定义完整，自引用和间接循环都不满足，不需要另外搜索。
-- 右边写 `Node[n]` 分配一组，`Node{}` 分配一个，不写 `heap`。只能用在目标是堆引用的位置。
+- 右边写 `Node[n]` 分配一组，`Node{}` 分配一个，不写 `heap`。花括号中按字段顺序给初值，其余置零，局部声明可以写 `heap Point p = {1, 2};`。只能用在目标是堆引用的位置。
 - 一个和一组不能互相赋值。堆引用不支持 `->` 和 `*`，裸指针的 `->` 和 `*` 不变。
 - `list[i]` 是对象本身，不能当作引用复制或置空。需要一组独立的引用时，用含一个 `heap` 字段的结构体作元素，例如 `struct Link { heap Node to; };` 与 `heap Link links[4];`。
 - `heap` 之后和分配写法中可以省略 `struct`。名为 `Node` 的变量存在时，`Node[100]` 仍是取下标。
@@ -213,11 +213,16 @@ void f(const struct Item *p, heap const struct Node node)
 
     node.next.value = 1;                    // 报错
     node.childs[0].childs[1].value = 1;     // 报错
+    node.childs[0] = node.childs[1];        // 报错：右边来自同一个对象也不行
+    node.data[0] = node.data[1];            // 报错：基础类型相同
+    node.next = node.next.next;             // 报错：heap 引用相同
+    node.childs = Node[4];                  // 报错：新分配的也不行
     heap struct Node other = node.next;     // 报错：复制引用不能去掉 const
     node = node.next;                       // 合法：形参改为指向下一个节点，仍然只读
 }
 ```
 
+- 能否写入只看左边：左边在只读路径上就报错，与右边的来源无关，也不区分基础类型、结构体和 `heap` 引用。复合赋值、`++` 和 `= nullptr` 相同。
 - `const T *`、`const` 结构体对象、`span const T` 和 `heap const T` 规则相同，裸指针字段（包括指针数组字段）与 `heap` 字段规则相同。
 - 复制、返回、传参、弱引用提升和借用都不能去掉 `const`。`foreach` 遍历只读引用时，元素也只读。
 - 含可修改指针或引用的结构体从只读路径按值复制、传参或返回时，接收方也必须是 `const`，否则复制出的指针会失去只读限制。
