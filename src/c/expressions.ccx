@@ -40,6 +40,8 @@ static Expr primary(Frontend *c)
             if (entry->alias) {
                 if (is(c, "["))
                     abi::fail(loc, "heap array allocation requires an owning heap destination", nullptr);
+                if (is(c, "{"))
+                    abi::fail(loc, "heap object allocation requires an owning heap destination", nullptr);
                 abi::fail(loc, "typedef name is not an expression", id);
             }
             if (entry->global_index >= 0)
@@ -107,6 +109,8 @@ static Expr primary(Frontend *c)
             ((!imported && (integer_specifier(id) || !abi::strcmp(id, "void"))) ||
              visible_heap_tag(c, imported, id, loc) >= 0))
             abi::fail(loc, "heap array allocation requires an owning heap destination", nullptr);
+        if (is(c, "{") && visible_heap_tag(c, imported, id, loc) >= 0)
+            abi::fail(loc, "heap object allocation requires an owning heap destination", nullptr);
         abi::fail(loc, imported ? "module does not export identifier" : "unknown C identifier", id);
     }
     if (p->text[0] >= '0' && p->text[0] <= '9')
@@ -257,7 +261,18 @@ static void check_heap_bound(Frontend *c, Expr base, const types::Value *index, 
         return;
     const types::Operation *stored = heap_slot_store(c, &base.value, c->fn->operations);
     const types::Value *extent = stored ? heap_extent(c, stored) : nullptr;
-    if (extent)
+    if (!extent || c->bounds.skip)
+        return;
+    if (!c->types[base.type].extent) {
+        if (!extent->name[0] && !extent->data.integer)
+            reject_bound(c, loc, "member access on an empty heap reference");
+        return;
+    }
+    unsigned budget = NESTING_LIMIT;
+    types::int64_t length;
+    if (coverage_constant(c->fn, extent, &length, &budget) && !length)
+        reject_bound(c, loc, "heap subscript is out of bounds");
+    else
         check_constant_bound(c, index, extent, "heap subscript is out of bounds", loc);
 }
 
@@ -267,7 +282,9 @@ static Expr heap_element(Frontend *c, Expr base, Expr index, source::Location lo
     types::int64_t literal;
     unsigned budget = NESTING_LIMIT;
     if (!base.lvalue)
-        abi::fail(loc, "store a heap return before indexing it", nullptr);
+        abi::fail(loc, c->types[base.type].extent ? "store a heap return before indexing it"
+                                                 : "store a heap return before accessing its members",
+                  nullptr);
     if (!integer_type(c, index.type))
         abi::fail(loc, "heap subscript requires an integer", nullptr);
     if (!c->bounds.skip && !index.lvalue && !unsigned_type(c, index.type) &&
@@ -457,6 +474,8 @@ static Expr postfix_tail(Frontend *c, Expr base, const char *start, source::Loca
                 element.flags = base.flags & ~EXPR_FLAGS_MASK;
                 base = element;
             } else if (heap_kind(kind(c, base.type))) {
+                if (!c->types[base.type].extent)
+                    abi::fail(loc, "a single heap object cannot be indexed; access its members with .", nullptr);
                 if (kind(c, base.type) == C_WEAK_HEAP)
                     abi::fail(loc, "weak heap must be promoted before accessing elements", nullptr);
                 base = heap_element(c, base, index, loc);
@@ -471,6 +490,17 @@ static Expr postfix_tail(Frontend *c, Expr base, const char *start, source::Loca
             continue;
         }
         arrow = abi::take(p, "->");
+        CKind receiver_kind = kind(c, base.type);
+        if (heap_kind(receiver_kind)) {
+            int group = c->types[base.type].extent != 0;
+            if (group)
+                abi::fail(loc, "a heap group requires [i].member", nullptr);
+            if (arrow)
+                abi::fail(loc, "access the members of a single heap object with .", nullptr);
+            if (receiver_kind == C_WEAK_HEAP)
+                abi::fail(loc, "weak heap must be promoted before accessing members", nullptr);
+            base = heap_element(c, base, rvalue(scalar(c, C_INT), integer(loc, 0)), loc);
+        }
         if (arrow) {
             base = decay(c, base);
             CType inner = pointed(c, base.type, loc);
@@ -659,7 +689,12 @@ static Expr unary_expression(Frontend *c)
     }
     if (abi::take(p, "*")) {
         Expr e = decay(c, unary(c));
-        CType t = kind(c, e.type) == C_FUNCTION ? e.type : pointed(c, e.type, loc);
+        CKind operand = kind(c, e.type);
+        if (heap_kind(operand))
+            abi::fail(loc, c->types[e.type].extent ? "access a heap group with [i]"
+                                                  : "access the members of a single heap object with .",
+                      nullptr);
+        CType t = operand == C_FUNCTION ? e.type : pointed(c, e.type, loc);
         unsigned flags = EXPR_THROUGH_POINTER | array_indirection(c, e);
         return (Expr){t, load(c, e, loc), kind(c, t) != C_FUNCTION, 0, 0, flags};
     }

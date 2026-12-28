@@ -1,5 +1,20 @@
 module ccx.c;
 
+/* Heap types use extent as a shape marker. The actual length stays in the allocation. */
+static CType heap_group_type(Frontend *c, CType type)
+{
+    CTypeInfo t = c->types[type];
+    return intern_extent(c, t.kind, t.ref, 1, t.qualified);
+}
+
+static void check_heap_element_shape(Frontend *c, CType type, source::Location loc)
+{
+    CTypeInfo t = c->types[type];
+    if (!t.extent && kind(c, t.ref) != C_RECORD)
+        abi::fail(loc, "single heap object requires a struct or union; use an ordinary variable or add [] for a heap group",
+                  nullptr);
+}
+
 static int visible_heap_tag(Frontend *c, const types::SourceModule *imported, const char *id,
                             source::Location loc)
 {
@@ -75,6 +90,17 @@ static int take_empty_heap_brackets(types::Parser *p)
     return 1;
 }
 
+enum { HEAP_SOURCE_EXPRESSION, HEAP_SOURCE_GROUP, HEAP_SOURCE_OBJECT };
+
+static int heap_allocation_suffix(const types::Parser *p)
+{
+    if (!abi::strcmp(p->text, "["))
+        return HEAP_SOURCE_GROUP;
+    if (!abi::strcmp(p->text, "{"))
+        return HEAP_SOURCE_OBJECT;
+    return HEAP_SOURCE_EXPRESSION;
+}
+
 static int heap_allocation_ahead(Frontend *c, const types::Parser *p)
 {
     types::Parser look = *p;
@@ -98,22 +124,49 @@ static int heap_allocation_ahead(Frontend *c, const types::Parser *p)
             abi::next(&look);
         }
         take_qualifiers(&look);
-        if (abi::strcmp(look.text, "["))
-            return 0;
-        if (explicit_tag)
-            return 1;
+        int suffix = heap_allocation_suffix(&look);
+        if (!suffix || explicit_tag)
+            return suffix;
         if (!heap_tag_token(name.text))
             return 0;
         char id[types::NAME_SIZE];
         source::Location loc = name.loc;
         const types::SourceModule *imported = read_name(c, &name, id);
         const Local *entry = file_name(c, imported, id);
-        return entry ? entry->alias : visible_heap_tag(c, imported, id, loc) >= 0;
+        int type = entry ? entry->alias : visible_heap_tag(c, imported, id, loc) >= 0;
+        return type ? suffix : HEAP_SOURCE_EXPRESSION;
     }
-    return !abi::strcmp(look.text, "[");
+    return heap_allocation_suffix(&look);
+}
+
+/* In an object allocation the braces after an explicit tag initialize its value. */
+static CType heap_braced_element_type(Frontend *c)
+{
+    types::Parser look = *c->p;
+    int qualified = take_qualifiers(&look);
+    int is_union = abi::take(&look, "union");
+    if (!is_union && !abi::take(&look, "struct")) {
+        if (!abi::strcmp(look.text, "enum"))
+            abi::fail(look.loc, "heap object allocation requires a struct or union; use [n] to allocate a group", nullptr);
+        return heap_element_type(c);
+    }
+
+    char id[types::NAME_SIZE], tag[types::NAME_SIZE];
+    source::Location loc = look.loc;
+    const types::SourceModule *imported = read_name(c, &look, id);
+    scoped_symbol(tag, imported ? imported : c->unit, id, loc);
+    int record = tag_id(c, tag);
+    if (record < 0 || (imported && !c->records.items[record]->exported))
+        abi::fail(loc, "heap allocation requires a visible record tag", id);
+    if (c->records.items[record]->is_union != is_union)
+        abi::fail(loc, "tag already names a different record kind", id);
+    qualified |= take_qualifiers(&look);
+    *c->p = look;
+    return intern(c, C_RECORD, (unsigned)record, qualified);
 }
 
 static types::Value heap_allocate(Frontend *c, CType type, Expr count, int initialized, source::Location loc);
+static types::Value heap_new_object(Frontend *c, CType type, int initialized, source::Location loc);
 
 /* The destination supplies the ownership type before any allocation or destination effects. */
 static Expr heap_source(Frontend *c, CType type, int allow_comma)
@@ -122,29 +175,40 @@ static Expr heap_source(Frontend *c, CType type, int allow_comma)
     unsigned parentheses = 0;
     while (parentheses < NESTING_LIMIT && abi::take(&look, "("))
         ++parentheses;
-    if (!heap_allocation_ahead(c, &look))
+    int form = heap_allocation_ahead(c, &look);
+    if (!form)
         return allow_comma ? expression(c) : assignment(c);
 
     source::Location loc = look.loc;
     if (kind(c, type) == C_WEAK_HEAP)
         abi::fail(loc, "weak heap cannot allocate storage", nullptr);
+    if (form == HEAP_SOURCE_GROUP && !c->types[type].extent)
+        abi::fail(loc, "heap group allocation requires a destination with []; use T{} for one object", nullptr);
+    if (form == HEAP_SOURCE_OBJECT && c->types[type].extent)
+        abi::fail(loc, "heap object allocation requires a destination without []; use T[n] for a group", nullptr);
     unsigned nesting = c->expression_depth;
     for (unsigned i = 0; i <= parentheses; ++i)
         enter_expression(c);
     *c->p = look;
-    CType element = heap_element_type(c), target = c->types[type].ref;
+    CType element = form == HEAP_SOURCE_OBJECT ? heap_braced_element_type(c) : heap_element_type(c);
+    CType target = c->types[type].ref;
     int target_qualifiers = c->types[target].qualified;
     if (element != target && (!(target_qualifiers & QUAL_CONST) ||
                               element != qualification(c, target, target_qualifiers & ~QUAL_CONST)))
         abi::fail(loc, "heap allocation must use the destination element type", nullptr);
-    abi::expect(c->p, "[");
-    if (is(c, "]"))
-        abi::fail(c->p->loc, "heap allocation requires a length between brackets", nullptr);
-    Expr count = assignment(c);
-    abi::expect(c->p, "]");
+    types::Value value;
+    if (form == HEAP_SOURCE_OBJECT) {
+        value = heap_new_object(c, type, 1, loc);
+    } else {
+        abi::expect(c->p, "[");
+        if (is(c, "]"))
+            abi::fail(c->p->loc, "heap allocation requires a length between brackets", nullptr);
+        Expr count = assignment(c);
+        abi::expect(c->p, "]");
+        value = heap_allocate(c, type, count, 0, loc);
+    }
     while (parentheses--)
         abi::expect(c->p, ")");
-    types::Value value = heap_allocate(c, type, count, 0, loc);
     c->expression_depth = nesting;
     return coverage_form(rvalue(type, value), COVERAGE_EFFECT);
 }

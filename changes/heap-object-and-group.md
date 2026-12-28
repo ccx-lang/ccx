@@ -1,0 +1,2 @@
+- 语言 | 不兼容 | 局部 `heap Node a;` 分配一个对象。旧空引用改写为 `heap Node a = nullptr;`，组引用改写为 `heap T a[];`。单对象用 `a.member`，例如把 `heap Node a[1]; a[0].value = 1;` 改为 `heap Node a; a.value = 1;`。基础类型用普通变量或堆组。返回一组时写 `heap T[] f()`。
+- 语言 | 新增 | 用 `Node{}` 分配一个堆对象，可在花括号中按字段顺序给初值。局部单对象也可写 `heap Point p = {1, 2};`。

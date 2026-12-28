@@ -865,6 +865,8 @@ static types::Value heap_return(Frontend *c, Expr source, CType type, source::Lo
 {
     if (kind(c, source.type) == C_NULLPTR)
         return integer(loc, 0);
+    if (heap_kind(kind(c, source.type)) && c->types[source.type].extent != c->types[type].extent)
+        abi::fail(loc, "heap return cannot mix a single object and a group; match the return type's []", nullptr);
     if (source.type != type)
         abi::fail(loc, "heap return requires the declared heap type", nullptr);
     types::Value value = load(c, source, loc);
@@ -885,6 +887,9 @@ static types::Value heap_acquire(Frontend *c, Expr source, CType type, source::L
     CType wide = scalar(c, C_ULLONG);
     if (!heap_kind(from) || c->types[source.type].ref != c->types[type].ref)
         abi::fail(loc, "heap assignment requires a compatible element type", nullptr);
+    if (c->types[source.type].extent != c->types[type].extent)
+        abi::fail(loc, "heap assignment cannot mix a single object and a group; match the source and destination []",
+                  nullptr);
     if (to == C_WEAK_HEAP && from != C_WEAK_HEAP && !source.lvalue)
         abi::fail(loc, "weak heap requires a named owner", nullptr);
     if (to == C_WEAK_HEAP || (from == C_HEAP && !source.lvalue))

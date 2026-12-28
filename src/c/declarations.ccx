@@ -471,7 +471,7 @@ static int heap_initializer_ahead(const types::Parser *p)
     return 0;
 }
 
-static void heap_initialize(Frontend *c, CType element, types::Value handle,
+static void heap_initialize(Frontend *c, CType type, types::Value handle,
                             types::uint64_t count, source::Location loc)
 {
     Expr allocation = rvalue(scalar(c, C_ULLONG), handle);
@@ -479,14 +479,38 @@ static void heap_initialize(Frontend *c, CType element, types::Value handle,
     c->branch(allocation, initialize_block, done, loc, 0, (source::Location){0}, (source::Location){0});
     c->enter_block(initialize_block);
     Expr data = heap_unary_call(c, "__ccx_heap_data", pointer(c, scalar(c, C_VOID)), allocation, loc);
-    Expr first = {element, data.value, HEAP_ELEMENT, 0, 0, 0};
+    Expr first = {c->types[type].ref, data.value, HEAP_ELEMENT, 0, 0, 0};
     unsigned region = c->coverage_region(loc, types::COVERAGE_LINE);
     enter_expression(c);
-    initialize_array(c, first, count, 0, loc);
+    if (c->types[type].extent)
+        initialize_array(c, first, count, 0, loc);
+    else
+        initialize(c, first, 0, loc);
     --c->expression_depth;
     c->coverage_end(region, c->p->previous_end);
     c->jump(done, loc);
     c->enter_block(done);
+}
+
+static types::Value heap_new_object(Frontend *c, CType type, int initialized, source::Location loc)
+{
+    CType element = c->types[type].ref;
+    if (!complete_record(c, c->records.items[c->types[element].ref]))
+        abi::fail(loc, "heap object allocation requires a complete type; write = nullptr for an empty reference",
+                  nullptr);
+    Expr count = rvalue(scalar(c, C_INT), integer(loc, 1));
+    if (initialized) {
+        types::Parser look = *c->p;
+        abi::expect(&look, "{");
+        if (abi::take(&look, "}")) {
+            *c->p = look;
+            initialized = 0;
+        }
+    }
+    types::Value value = heap_allocate(c, type, count, initialized, loc);
+    if (initialized)
+        heap_initialize(c, type, value, 1, c->p->loc);
+    return value;
 }
 
 static void register_managed_local(Frontend *c, Expr owner)
@@ -534,7 +558,11 @@ static void managed_declaration(Frontend *c, CType type, unsigned scope)
         return;
     }
     int empty = take_empty_heap_brackets(p);
-    if (!empty && abi::take(p, "[")) {
+    int sized = !empty && abi::take(p, "[");
+    if (empty || sized)
+        type = heap_group_type(c, type);
+    check_heap_element_shape(c, type, loc);
+    if (sized) {
         if (kind(c, type) == C_WEAK_HEAP)
             abi::fail(loc, "weak heap cannot allocate storage", nullptr);
         int initialized = heap_initializer_ahead(p);
@@ -548,12 +576,20 @@ static void managed_declaration(Frontend *c, CType type, unsigned scope)
             types::uint64_t extent = constant_bits(c, count);
             if (!extent)
                 abi::fail(loc, "heap allocation initializer requires a positive bound", nullptr);
-            heap_initialize(c, c->types[type].ref, value, extent, p->loc);
+            heap_initialize(c, type, value, extent, p->loc);
         }
     } else if (abi::take(p, "=")) {
-        if (empty && is(c, "{"))
-            abi::fail(p->loc, "heap list initializer requires an explicit length [n]", nullptr);
-        value = heap_acquire(c, heap_source(c, type, 0), type, loc);
+        if (is(c, "{")) {
+            if (empty)
+                abi::fail(p->loc, "heap list initializer requires an explicit length [n]", nullptr);
+            if (kind(c, type) == C_WEAK_HEAP)
+                abi::fail(loc, "weak heap cannot allocate storage; initialize from a named owner", nullptr);
+            value = heap_new_object(c, type, 1, loc);
+        } else {
+            value = heap_acquire(c, heap_source(c, type, 0), type, loc);
+        }
+    } else if (!empty && kind(c, type) == C_HEAP) {
+        value = heap_new_object(c, type, 0, loc);
     }
     abi::expect(p, ";");
     Expr owner = object(c, type, loc);

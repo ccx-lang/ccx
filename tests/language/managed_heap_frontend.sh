@@ -39,10 +39,10 @@ reject 2:47 'negative heap subscript' \
     'int main(void) { heap int data[2]; return data[-1]; }'
 reject 2:47 'heap subscript is out of bounds' \
     'int main(void) { heap int data[2]; return data[2]; }'
-reject 2:75 'heap subscript is out of bounds' \
-    'int main(void) { heap int data[2] = {1}; heap int copy = data; return copy[2]; }'
-reject 2:75 'heap subscript is out of bounds' \
-    'int main(void) { heap int data[2]; heap int copy; copy = data; return copy[2]; }'
+reject 2:77 'heap subscript is out of bounds' \
+    'int main(void) { heap int data[2] = {1}; heap int copy[] = data; return copy[2]; }'
+reject 2:77 'heap subscript is out of bounds' \
+    'int main(void) { heap int data[2]; heap int copy[]; copy = data; return copy[2]; }'
 reject 2:70 'span subscript is out of bounds' \
     'int main(void) { int data[2] = {0}; span int view = data; return view[2]; }'
 reject 2:54 'span subrange is out of bounds' \
@@ -52,13 +52,13 @@ reject 2:54 'span subrange is out of bounds' \
 reject 2:44 'negative span subrange bound' \
     'int read(span int data) { return span_size(span_sub(data, 0, -1)); }'
 reject 2:51 'heap assignment requires a compatible element type' \
-    'int main(void) { heap const int data[2]; heap int copy = data; return 0; }'
-reject 2:53 'weak heap requires a named owner' \
-    'heap int make(void); int main(void) { weak heap int data = make(); return 0; }'
+    'int main(void) { heap const int data[2]; heap int copy[] = data; return 0; }'
+reject 2:55 'weak heap requires a named owner' \
+    'heap int[] make(void); int main(void) { weak heap int data[] = make(); return 0; }'
 reject 2:32 'weak heap cannot allocate storage' \
     'int main(void) { weak heap int data[2]; return 0; }'
-reject 2:49 'weak heap must be promoted before accessing elements' \
-    'int main(void) { weak heap int data; return data[0]; }'
+reject 2:51 'weak heap must be promoted before accessing elements' \
+    'int main(void) { weak heap int data[]; return data[0]; }'
 reject 2:45 'cannot take the address of a managed object or element' \
     'int main(void) { heap int data[1]; int *p = &data[0]; return *p; }'
 reject 2:1 'reserved heap runtime symbol: __ccx_heap_data' \
@@ -69,65 +69,65 @@ reject 2:18 'goto skips managed initialization: next' \
     'int main(void) { goto next; heap int data[1]; next: return 0; }'
 reject 2:49 'switch label skips managed initialization' \
     'int main(void) { switch (1) { heap int data[1]; case 1: return 1; } return 0; }'
-reject 2:97 'switch label skips managed initialization' \
-    'struct Owner { heap int data; }; int main(void) { switch (1) { typedef struct Owner T; T owner; case 1: return 1; } return 0; }'
-reject 2:84 'heap owner is borrowed by a local span: view' \
-    'heap int make(void); int main(void) { heap int data[1]; span int view = data; data = make(); return 0; }'
+reject 2:99 'switch label skips managed initialization' \
+    'struct Owner { heap int data[]; }; int main(void) { switch (1) { typedef struct Owner T; T owner; case 1: return 1; } return 0; }'
+reject 2:86 'heap owner is borrowed by a local span: view' \
+    'heap int[] make(void); int main(void) { heap int data[1]; span int view = data; data = make(); return 0; }'
 reject 2:28 'span element types or qualifiers do not match' \
     'int main(void) { span char view = "ccx"; return 0; }'
 reject 2:28 'span element types or qualifiers do not match' \
     'int main(void) { span char view = span_sub(("ccx"), 0, 1); return 0; }'
 reject 2:1 'span parameter is not part of the C ABI' \
     'extern "C" int native(span int view);'
-reject 2:80 'managed structure requires a matching owning return value' \
-    'struct Owner { heap int data; }; int main(void) { struct Owner x; struct Owner y = x; return 0; }'
-reject 2:42 'managed owners cannot be parameters' \
-    'struct Owner { heap int data; }; int use(struct Owner owner);'
-reject 2:53 'arrays of managed structures require heap storage' \
-    'struct Owner { heap int data; }; struct Owner owners[2];'
+reject 2:82 'managed structure requires a matching owning return value' \
+    'struct Owner { heap int data[]; }; int main(void) { struct Owner x; struct Owner y = x; return 0; }'
+reject 2:44 'managed owners cannot be parameters' \
+    'struct Owner { heap int data[]; }; int use(struct Owner owner);'
+reject 2:55 'arrays of managed structures require heap storage' \
+    'struct Owner { heap int data[]; }; struct Owner owners[2];'
 reject 2:15 'union cannot contain a managed field: data' \
-    'union Owner { heap int data; int ordinary; };'
-reject 2:80 'cannot take the address of a managed object or element' \
-    'struct Owner { heap int data; }; int main(void) { struct Owner x; return (bool)&x; }'
-reject 2:73 'raw pointer to a managed structure is not allowed: ccx.module.tests.invalid.Owner' \
-    'struct Owner; typedef struct Owner *Raw; struct Owner { heap int data; };'
-reject 2:51 'goto skips managed initialization: next' \
-    'struct Owner { heap int data; }; int main(void) { goto next; struct Owner x; next: return 0; }'
+    'union Owner { heap int data[]; int ordinary; };'
+reject 2:82 'cannot take the address of a managed object or element' \
+    'struct Owner { heap int data[]; }; int main(void) { struct Owner x; return (bool)&x; }'
+reject 2:75 'raw pointer to a managed structure is not allowed: ccx.module.tests.invalid.Owner' \
+    'struct Owner; typedef struct Owner *Raw; struct Owner { heap int data[]; };'
+reject 2:53 'goto skips managed initialization: next' \
+    'struct Owner { heap int data[]; }; int main(void) { goto next; struct Owner x; next: return 0; }'
 reject 2:5 'keyword cannot be used as an identifier: foreach' \
     'int foreach;'
 reject 2:48 'foreach requires a span or a strong heap owner' \
     'int main(void) { int data[1]; foreach (item in data) {} return 0; }'
-reject 2:55 'foreach requires a span or a strong heap owner' \
-    'int main(void) { weak heap int data; foreach (item in data) {} return 0; }'
+reject 2:57 'foreach requires a span or a strong heap owner' \
+    'int main(void) { weak heap int data[]; foreach (item in data) {} return 0; }'
 reject 2:66 'assignment requires a modifiable lvalue' \
     'int main(void) { heap int data[1]; foreach (i, item in data) { i = 0; } return 0; }'
 reject 2:72 'assignment requires a modifiable lvalue' \
     'int main(void) { heap const int data[1]; foreach (item in data) { item = 1; } return 0; }'
 reject 2:70 'cannot take the address of a managed object or element' \
     'int main(void) { heap int data[1]; foreach (item in data) { int *p = &item; } return 0; }'
-reject 2:63 'heap owner is borrowed by foreach' \
-    'heap int f(void) { heap int data[1]; foreach (item in data) { return data; } return data; }'
+reject 2:65 'heap owner is borrowed by foreach' \
+    'heap int[] f(void) { heap int data[1]; foreach (item in data) { return data; } return data; }'
 reject 2:53 'goto skips managed initialization: inside' \
     'int main(void) { int data[1]; span int view = data; goto inside; foreach (item in view) { inside: return item; } return 0; }'
 reject 2:91 'switch label skips managed initialization' \
     'int main(void) { int data[1]; span int view = data; switch (1) { foreach (item in view) { case 1: return item; } } return 0; }'
 
-reject 2:69 'managed structure cannot refer to itself in its initializer: x' \
-    'struct Owner { heap int data; }; int main(void) { struct Owner x = {x.data}; return 0; }'
-reject 2:87 'managed structure cannot refer to itself in its initializer: x' \
-    'struct Owner { heap int data; }; int main(void) { struct Owner x; { struct Owner x = {x.data}; } return 0; }'
-reject 2:86 'cannot transfer ownership out of a borrowed element' \
-    'struct Entry { heap int data; }; heap int take(void) { heap struct Entry entries[1]; return entries[0].data; }'
-reject 2:47 'heap return requires the declared heap type' \
-    'heap int take(void) { weak heap int observer; return observer; }'
+reject 2:71 'managed structure cannot refer to itself in its initializer: x' \
+    'struct Owner { heap int data[]; }; int main(void) { struct Owner x = {x.data}; return 0; }'
+reject 2:89 'managed structure cannot refer to itself in its initializer: x' \
+    'struct Owner { heap int data[]; }; int main(void) { struct Owner x; { struct Owner x = {x.data}; } return 0; }'
+reject 2:90 'cannot transfer ownership out of a borrowed element' \
+    'struct Entry { heap int data[]; }; heap int[] take(void) { heap struct Entry entries[1]; return entries[0].data; }'
+reject 2:51 'heap return requires the declared heap type' \
+    'heap int[] take(void) { weak heap int observer[]; return observer; }'
 reject 2:37 'span requires a stable array or heap owner' \
     'int main(void) { int a[2]; span int v = *(int (*)[64])&a; return span_size(v); }'
 reject 2:37 'span requires a stable array or heap owner' \
     'int main(void) { int a[2]; span int v = ((int (*)[64])&a)[0]; return span_size(v); }'
 reject 2:67 'span requires a stable array or heap owner' \
     'struct R { int values[64]; }; int main(void) { int a[2]; span int v = ((struct R *)&a)->values; return span_size(v); }'
-reject 2:97 'managed structure cannot refer to itself in its initializer: x' \
-    'struct Owner { unsigned long bytes; heap int data; }; int main(void) { struct Owner x = {sizeof x}; return 0; }'
+reject 2:99 'managed structure cannot refer to itself in its initializer: x' \
+    'struct Owner { unsigned long bytes; heap int data[]; }; int main(void) { struct Owner x = {sizeof x}; return 0; }'
 reject 2:36 'heap list initializer requires an explicit length [n]' \
     'int main(void) { heap int data[] = {1}; return 0; }'
 reject 2:40 'heap allocation requires a length between brackets' \
@@ -170,6 +170,56 @@ reject 2:48 'span requires a stable array or heap owner' \
     'int main(void) { int a[2] = {20, 22}; span int v = *&a; return v[0]; }'
 reject 2:81 'span requires a stable array or heap owner' \
     'struct R { int values[2]; }; int main(void) { struct R r = {{20, 22}}; span int v = (&r)->values; return v[0]; }'
+
+reject 2:27 'single heap object requires a struct or union; use an ordinary variable or add [] for a heap group' \
+    'int main(void) { heap int data; return 0; }'
+reject 2:29 'single heap object requires a struct or union; use an ordinary variable or add [] for a heap group' \
+    'struct Box { weak heap bool flag; };'
+reject 2:10 'single heap object requires a struct or union; use an ordinary variable or add [] for a heap group' \
+    'heap int make(void);'
+reject 2:52 'single heap object requires a struct or union; use an ordinary variable or add [] for a heap group' \
+    'enum Tag { first }; int main(void) { heap enum Tag tag; return 0; }'
+reject 2:53 'single heap object requires a struct or union; use an ordinary variable or add [] for a heap group' \
+    'typedef int *Pointer; int main(void) { heap Pointer data; return 0; }'
+reject 2:83 'member access on an empty heap reference' \
+    'struct Item { int value; }; int main(void) { heap Item item = nullptr; return item.value; }'
+reject 2:50 'heap subscript is out of bounds' \
+    'int use(int index) { heap int data[]; return data[index]; }'
+reject 2:73 'a single heap object cannot be indexed; access its members with .' \
+    'struct Item { int value; }; int main(void) { heap Item item; return item[0].value; }'
+reject 2:78 'a heap group requires [i].member' \
+    'struct Item { int value; }; int main(void) { heap Item group[1]; return group.value; }'
+reject 2:73 'access the members of a single heap object with .' \
+    'struct Item { int value; }; int main(void) { heap Item item; return item->value; }'
+reject 2:43 'access a heap group with [i]' \
+    'int main(void) { heap int data[1]; return *data; }'
+reject 2:70 'access the members of a single heap object with .' \
+    'struct Item { int value; }; int main(void) { heap Item item; return (*item).value; }'
+reject 2:78 'weak heap must be promoted before accessing members' \
+    'struct Item { int value; }; int main(void) { weak heap Item item; return item.value; }'
+reject 2:82 'foreach requires a heap group; use [] for the group or borrow the object as a span' \
+    'struct Item { int value; }; int main(void) { heap Item item; foreach (element in item) {} return 0; }'
+reject 2:72 'heap assignment cannot mix a single object and a group; match the source and destination []' \
+    'struct Item { int value; }; int main(void) { heap Item item; heap Item group[] = item; return 0; }'
+reject 2:91 'heap assignment cannot mix a single object and a group; match the source and destination []' \
+    'struct Item { int value; }; int main(void) { heap Item item; weak heap Item group[]; item = group; return 0; }'
+reject 2:70 'heap return cannot mix a single object and a group; match the return type'\''s []' \
+    'struct Item { int value; }; heap Item[] make(void) { heap Item item; return item; }'
+reject 2:63 'heap group allocation requires a destination with []; use T{} for one object' \
+    'struct Item { int value; }; int main(void) { heap Item item = Item[1]; return 0; }'
+reject 2:66 'heap object allocation requires a destination without []; use T[n] for a group' \
+    'struct Item { int value; }; int main(void) { heap Item group[] = Item{}; return 0; }'
+reject 2:61 'weak heap cannot allocate storage; initialize from a named owner' \
+    'struct Item { int value; }; int main(void) { weak heap Item item = {1}; return 0; }'
+reject 2:53 'heap object allocation requires an owning heap destination' \
+    'struct Item { int value; }; int main(void) { return Item{}.value; }'
+reject 2:46 'goto skips managed initialization: next' \
+    'struct Item { int value; }; int main(void) { goto next; heap Item item; next: return 0; }'
+reject 2:75 'switch label skips managed initialization' \
+    'struct Item { int value; }; int main(void) { switch (1) { heap Item item; case 1: return 1; } return 0; }'
+
+reject 2:45 'heap object allocation requires a complete type; write = nullptr for an empty reference' \
+    'struct Opaque; int main(void) { heap Opaque missing; return 0; }'
 
 cat > "$tmp/tags.ccx" <<'EOF'
 module tests.tags;

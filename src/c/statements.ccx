@@ -162,6 +162,8 @@ static void foreach_statement(Frontend *c, source::Location loc)
     CKind tag = kind(c, source.type);
     if (tag != C_SPAN && tag != C_HEAP)
         abi::fail(range_start, "foreach requires a span or a strong heap owner", nullptr);
+    if (tag == C_HEAP && !c->types[source.type].extent)
+        abi::fail(range_start, "foreach requires a heap group; use [] for the group or borrow the object as a span", nullptr);
 
     c->module->managed_host_view = 1;
     CType element_type = c->types[source.type].ref;

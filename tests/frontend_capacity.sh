@@ -180,7 +180,7 @@ cmp "$tmp/functions-cold" "$tmp/functions-warm"
 cat > "$tmp/growing-call.ccx" <<'SOURCE'
 module capacity.growth;
 static int combine(int left, int right) { return left * 5 + right; }
-static heap int make_values(void) {
+static heap int[] make_values(void) {
     heap int values[1] = {8};
     return values;
 }
@@ -188,7 +188,7 @@ SOURCE
 awk 'BEGIN { for (i = 0; i < 26; ++i) printf "extern \"C\" int pad%d(void);\n", i }' >> "$tmp/growing-call.ccx"
 cat >> "$tmp/growing-call.ccx" <<'SOURCE'
 int main(void) {
-    heap int values = make_values();
+    heap int values[] = make_values();
     return combine(values[0], 2);
 }
 SOURCE
