@@ -288,45 +288,48 @@ def performance_cores():
 
 def run_jobs(items, jobs, work, stop=None):
     """Call WORK on each of ITEMS from JOBS threads. The first error stops further items and is raised
-    once the running items end; an interrupt takes precedence over the errors it causes in workers.
-    No item starts before every thread has: an interrupt inside Thread.start can leave its startup
-    lock held, and the run would then hang instead of ending as interrupted. STOP, an event, is set on
-    the first error or an interrupt, so that work waiting inside an item can end. The threads are joined
-    with a timeout: a plain join does not let Ctrl-C through until every thread has ended."""
+    once the running items end. An interrupt takes precedence over the errors it causes in workers.
+    Nothing starts until every Thread.start has returned, so an interrupt during startup can stop
+    the run before any item begins. STOP lets running work know when an interrupt or error arrives."""
     items = iter(items)
     stop = stop or threading.Event()
     lock = threading.Lock()
     errors = []
     go = threading.Event()
 
-    def worker():
-        go.wait()
-        while not errors:
-            with lock:
-                item = next(items, None)
-            if item is None:
-                return
-            try:
-                work(item)
-            except BaseException as error:
-                errors.append(error)
-                stop.set()
+    def worker(finished):
+        try:
+            go.wait()
+            while not errors:
+                with lock:
+                    item = next(items, None)
+                if item is None:
+                    return
+                try:
+                    work(item)
+                except BaseException as error:
+                    errors.append(error)
+                    stop.set()
+        finally:
+            finished.set()
 
-    threads = [threading.Thread(target=worker, daemon=True) for _ in range(jobs)]
+    finished_workers = []
     try:
-        for thread in threads:
-            thread.start()
+        for _ in range(jobs):
+            finished = threading.Event()
+            threading.Thread(target=worker, args=(finished,), daemon=True).start()
+            finished_workers.append(finished)
         go.set()
-        for thread in threads:
-            while thread.is_alive():
-                thread.join(POLL_SECONDS)
+        # Python 3.12 can mark a live worker as stopped when Ctrl-C interrupts Thread.join.
+        for finished in finished_workers:
+            while not finished.wait(POLL_SECONDS):
+                pass
     except KeyboardInterrupt:
         errors.append(KeyboardInterrupt())
         stop.set()
         go.set()
-        for thread in threads:
-            if thread.ident is not None:
-                thread.join()
+        for finished in finished_workers:
+            finished.wait()
         raise
     if errors:
         raise next((error for error in errors if isinstance(error, KeyboardInterrupt)), errors[0])

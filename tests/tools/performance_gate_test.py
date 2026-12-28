@@ -765,6 +765,40 @@ class ParallelTest(unittest.TestCase):
         self.assertIn(0, started)
         self.assertEqual(sorted(finished), sorted(started))
 
+    def test_ctrl_c_waits_for_the_last_workload(self):
+        # The gate is waiting for the first worker when Ctrl-C arrives. That worker
+        # must finish even after the other worker has already stopped.
+        threads = []
+        stop = threading.Event()
+        both_running = threading.Barrier(2)
+        other_finished = threading.Event()
+        finished = threading.Event()
+        start = threading.Thread.start
+
+        def record_start(thread):
+            threads.append(thread)
+            start(thread)
+
+        def work(_):
+            both_running.wait(5)
+            if threading.current_thread() is threads[0]:
+                time.sleep(.25)
+                signal.raise_signal(signal.SIGINT)
+                if other_finished.wait(5):
+                    time.sleep(.2)
+                    finished.set()
+            elif stop.wait(5):
+                other_finished.set()
+
+        previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+        self.addCleanup(signal.signal, signal.SIGINT, previous)
+        self.addCleanup(finished.wait, 5)
+        with mock.patch.object(threading.Thread, "start", record_start):
+            with self.assertRaises(KeyboardInterrupt):
+                run_jobs(range(2), 2, work, stop)
+        self.assertTrue(other_finished.is_set())
+        self.assertTrue(finished.is_set(), "the gate returned while the first workload was still running")
+
     def test_no_work_begins_until_every_worker_has_started(self):
         # A workload can die, and Ctrl-C can arrive, as soon as work begins. An interrupt inside
         # Thread.start can leave its startup lock held: the run then hung, or raised RuntimeError
