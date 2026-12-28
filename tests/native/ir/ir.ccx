@@ -97,7 +97,7 @@ void validates_core_checks_at_their_use_positions(void)
         "  check.range i32 %x, 1, 4294967295\n"
         "  check.range i32 %x, -7, -1\n"
         "  %y = add.wrap.i32 %x, 1\n"
-        "  check.range i32 %y, 3, 8\n"
+        "  check.range i32 %y, 3, 3\n"
         "  br next(%y)\n"
         "next(%z: i32):\n  check.true i32 %z\n  ret %z\n}\n");
     const types::Function *f = function("checked");
@@ -110,7 +110,8 @@ void validates_core_checks_at_their_use_positions(void)
     assert(!c[3].mode && c[4].mode == types::CHECK_UPPER && !c[5].mode);
     assert(c[6].mode == (types::CHECK_LOWER | types::CHECK_UNSIGNED));
     assert(c[7].mode == (types::CHECK_LOWER | types::CHECK_UPPER));
-    assert(c[8].before == 1 && c[8].lower == 3 && c[8].upper == 8 && c[8].value.data.definition == 4);
+    assert(c[8].before == 1 && c[8].lower == 3 && c[8].upper == 3 && c[8].value.data.definition == 4);
+    assert(c[8].mode == (types::CHECK_LOWER | types::CHECK_UPPER));
     assert(c[9].before == 2 && c[9].value.data.definition == 5);
 }
 
@@ -413,6 +414,10 @@ void enumerates_call_and_control_operands_in_use_order(void)
     abi::ir_operation_inputs(&inputs, same, op);
     assert(inputs.count == 3 && inputs.values[0] == &op->args[0]);
     assert(inputs.values[1] == &op->payload.edges[0].args[0] && inputs.values[2] == &op->payload.edges[1].args[0]);
+    /* Folding the branch leaves the other edge in storage, outside the active operands. */
+    op->kind = types::BR;
+    abi::ir_operation_inputs(&inputs, same, op);
+    assert(inputs.count == 1 && inputs.values[0] == &op->payload.edges[0].args[0]);
     abi::ir_operation_inputs(&inputs, same, &same->op[2]);
     assert(inputs.count == 1 && inputs.values[0] == &same->op[2].args[0]);
 }
@@ -965,18 +970,22 @@ static void check_edge_growth_inside_its_chunk(void)
 {
     types::Function owner = {0};
     types::OperandPool *pool = &owner.operand_pool;
-    types::Edge grown = {0}, filler = {0};
-    abi::ir_resize_edge(pool, &grown, 1);
+    types::Edge first = {0}, grown = {0}, filler = {0};
+    /* Fill the first chunk so the copy and clear checks have room in the next one. */
+    abi::ir_resize_edge(pool, &first, 8);
+    abi::ir_resize_edge(pool, &grown, 2);
     grown.args[0].data.integer = 42;
+    grown.args[1].data.integer = 43;
     types::OperandPool mark = *pool;
-    abi::ir_resize_edge(pool, &filler, 7);
-    for (unsigned a = 0; a < 7; ++a)
+    abi::ir_resize_edge(pool, &filler, 8);
+    for (unsigned a = 0; a < 8; ++a)
         filler.args[a].data.integer = 100 + a;
     abi::ir_rewind_operands(pool, mark);
-    abi::ir_resize_edge(pool, &grown, 3);
+    abi::ir_resize_edge(pool, &grown, 4);
     assert(grown.args == filler.args && pool->chunk == mark.chunk);
-    assert(grown.args[0].data.integer == 42 && !grown.args[1].data.integer && !grown.args[2].data.integer);
-    for (unsigned a = 3; a < 7; ++a)
+    assert(grown.args[0].data.integer == 42 && grown.args[1].data.integer == 43);
+    assert(!grown.args[2].data.integer && !grown.args[3].data.integer);
+    for (unsigned a = 4; a < 8; ++a)
         assert(filler.args[a].data.integer == 100 + a);
     abi::ir_free_function(&owner);
 }

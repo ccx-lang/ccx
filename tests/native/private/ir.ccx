@@ -63,6 +63,11 @@ void retains_numbered_lookup_priority_in_definition_index(void)
     assert(names.capacity == 2 * INDEXED_DEFINITIONS);
     assert(resolve_definition(&names, &f, "v2") == 2);
     assert(resolve_definition(&names, &f, "v3") == 1);
+
+    abi::strcpy(defs[0].name, "a0");
+    defs[0].block = defs[0].order = -1;
+    names.capacity = 0;
+    assert(resolve_definition(&names, &f, "a0") == 0 && !names.capacity);
 }
 
 #test
@@ -186,6 +191,73 @@ void intersects_only_reachable_predecessors(void)
     assert(graph.target[2 * 2] == 5);
     abi::ir_validate(m);
     assert(left->block == 5);
+    abi::ir_free_module(m);
+    abi::host_resize(m, 0);
+}
+
+#test
+#mutate[ir_edge_block, arithmetic, comparison, unary]
+#mutate[resolve_edges, comparison]
+void resolves_cached_edges_after_compacting_blocks(void)
+{
+    types::Module *m = abi::host_resize(nullptr, sizeof *m);
+    abi::memset(m, 0, sizeof *m);
+    types::Parser parser;
+    abi::parser_init(&parser, "compact.ir", "ir 1\ntarget riscv64-linux-lp64\n"
+                     "func @compact() -> i32 {\nentry:\n  br done\n"
+                     "unused:\n  ret 1\ndone:\n  ret 42\n}\n");
+    abi::ir_parse(m, &parser);
+    abi::ir_validate(m);
+    types::Function *f = m->functions[0];
+    types::Edge *edge = &f->op[0].payload.edges[0];
+    assert(edge->block == 3);
+
+    /* Dropping an unreachable block can leave the old destination in the table's spare slot. */
+    f->block[1] = f->block[2];
+    f->blocks = 2;
+    assert(abi::ir_edge_block(f, edge) == 1);
+    abi::ir_validate(m);
+    assert(edge->block == 2);
+
+    /* An index still inside the active table also needs its label checked. */
+    edge->block = 1;
+    assert(abi::ir_edge_block(f, edge) == 1);
+    abi::ir_free_module(m);
+    abi::host_resize(m, 0);
+}
+
+#test
+#mutate[resolve_edges, comparison, unary]
+#mutate[ir_graph, arithmetic, comparison, bitwise, return, unary]
+#mutate[ir_graph_postorder, return]
+void resolves_self_loops_and_edges_beyond_a_returning_entry(void)
+{
+    types::Module *m = abi::host_resize(nullptr, sizeof *m);
+    abi::memset(m, 0, sizeof *m);
+    types::Parser parser;
+    abi::parser_init(&parser, "graph_shapes.ir", "ir 1\ntarget riscv64-linux-lp64\n"
+                     "func @loop() -> void {\nentry:\n  br entry\n}\n"
+                     "func @detached() -> void {\nentry:\n  ret\n"
+                     "dead:\n  br done\ndone:\n  ret\n}\n");
+    abi::ir_parse(m, &parser);
+    types::IRGraph graph;
+    types::Function *f = m->functions[0];
+    resolve_edges(f, nullptr);
+    assert(f->op[0].payload.edges[0].block == 1);
+    ir_graph(&graph, f, 1);
+    assert(graph.may_loop && graph.target[0] == 1);
+
+    f = m->functions[1];
+    resolve_edges(f, nullptr);
+    assert(f->op[1].payload.edges[0].block == 3);
+    f->op[0].kind = types::BR;
+    abi::ir_set_edge(f, &f->op[0].payload.edges[0], 1);
+    ir_graph(&graph, f, 1);
+    assert(!graph.may_loop);
+    types::uint16_t order[types::MAX_BLOCKS], rank[types::MAX_BLOCKS];
+    assert(abi::ir_graph_postorder(&graph, order, rank) == 3);
+    assert(order[0] == 2 && order[1] == 1 && order[2] == 0);
+    assert(rank[0] == 3 && rank[1] == 2 && rank[2] == 1);
     abi::ir_free_module(m);
     abi::host_resize(m, 0);
 }
