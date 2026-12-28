@@ -2170,10 +2170,12 @@ run_target()
 
 run_managed_heap()
 {
-    for optimization in -O0 -O1; do
-        "$ccx" build tests/language/managed_heap_allocator.build \
-            --target-file="targets/$1.target" "$optimization" -o "$tmp/managed-$1"
-        run_target "$tmp/managed-$1"
+    for fixture in managed_heap_allocator heap_reference_syntax; do
+        for optimization in -O0 -O1; do
+            "$ccx" build "tests/language/$fixture.build" \
+                --target-file="targets/$1.target" "$optimization" -o "$tmp/managed-$1"
+            run_target "$tmp/managed-$1"
+        done
     done
 }
 
@@ -2187,10 +2189,12 @@ if [ -n "$heap_host_target" ]; then
     sh tests/language/managed_heap_frontend.sh "$ccx" "$heap_host_target"
 fi
 if [ -n "$clang" ] && [ -n "$heap_host_target" ]; then
-    "$ccx" build tests/language/managed_heap_allocator.build \
-        --target-file="targets/$heap_host_target.target" --emit=host-c -o "$tmp/managed_heap_host.c"
-    "$clang" -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror "$tmp/managed_heap_host.c" -o "$tmp/managed_heap_host"
-    runner= run_target "$tmp/managed_heap_host"
+    for fixture in managed_heap_allocator heap_reference_syntax; do
+        "$ccx" build "tests/language/$fixture.build" \
+            --target-file="targets/$heap_host_target.target" --emit=host-c -o "$tmp/managed_heap_host.c"
+        "$clang" -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror "$tmp/managed_heap_host.c" -o "$tmp/managed_heap_host"
+        runner= run_target "$tmp/managed_heap_host"
+    done
     CCX_TEST_CLANG="$clang" sh tests/language/managed_heap_abi.sh "$ccx" "$heap_host_target"
     "$ccx" build tests/language/managed_heap_lifetimes.build \
         --target-file="targets/$heap_host_target.target" --emit=host-c -o "$tmp/managed_heap_lifetimes.c"

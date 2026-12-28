@@ -863,6 +863,8 @@ static void check_heap_borrow(Frontend *c, Expr owner, source::Location loc)
 
 static types::Value heap_return(Frontend *c, Expr source, CType type, source::Location loc)
 {
+    if (kind(c, source.type) == C_NULLPTR)
+        return integer(loc, 0);
     if (source.type != type)
         abi::fail(loc, "heap return requires the declared heap type", nullptr);
     types::Value value = load(c, source, loc);
@@ -878,6 +880,8 @@ static types::Value heap_return(Frontend *c, Expr source, CType type, source::Lo
 static types::Value heap_acquire(Frontend *c, Expr source, CType type, source::Location loc)
 {
     CKind from = kind(c, source.type), to = kind(c, type);
+    if (from == C_NULLPTR)
+        return integer(loc, 0);
     CType wide = scalar(c, C_ULLONG);
     if (!heap_kind(from) || c->types[source.type].ref != c->types[type].ref)
         abi::fail(loc, "heap assignment requires a compatible element type", nullptr);

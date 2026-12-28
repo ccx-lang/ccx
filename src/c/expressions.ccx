@@ -1,5 +1,8 @@
 module ccx.c;
 
+static int visible_heap_tag(Frontend *c, const types::SourceModule *imported, const char *id,
+                            source::Location loc);
+
 static Expr primary(Frontend *c)
 {
     types::Parser *p = c->p;
@@ -34,8 +37,11 @@ static Expr primary(Frontend *c)
             Expr object = entry->object;
             if (entry->initializing)
                 abi::fail(loc, "managed structure cannot refer to itself in its initializer", id);
-            if (entry->alias)
+            if (entry->alias) {
+                if (is(c, "["))
+                    abi::fail(loc, "heap array allocation requires an owning heap destination", nullptr);
                 abi::fail(loc, "typedef name is not an expression", id);
+            }
             if (entry->global_index >= 0)
                 return global_expr(c, (unsigned)entry->global_index, loc);
             if (!imported && kind(c, object.type) == C_RECORD && object.lvalue != HEAP_ELEMENT)
@@ -97,6 +103,10 @@ static Expr primary(Frontend *c)
                 start = retain_across_effects(c, start, bound, loc);
             return span_subrange(c, view, start, count, loc);
         }
+        if (is(c, "[") &&
+            ((!imported && (integer_specifier(id) || !abi::strcmp(id, "void"))) ||
+             visible_heap_tag(c, imported, id, loc) >= 0))
+            abi::fail(loc, "heap array allocation requires an owning heap destination", nullptr);
         abi::fail(loc, imported ? "module does not export identifier" : "unknown C identifier", id);
     }
     if (p->text[0] >= '0' && p->text[0] <= '9')

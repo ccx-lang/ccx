@@ -479,7 +479,7 @@ static int managed_assignment(Frontend *c)
         abi::fail(loc, "assignment requires a modifiable lvalue", nullptr);
     abi::expect(p, "=");
     enter_expression(c);
-    Expr source = assignment(c);
+    Expr source = heap_kind(kind(c, target.type)) ? heap_source(c, target.type, 0) : assignment(c);
     --c->expression_depth;
     abi::expect(p, ";");
     types::Parser end = *p;
@@ -536,7 +536,7 @@ static void statement_body(Frontend *c)
         types::Operation *op;
         CType type = c->function_result;
         if (kind(c, type) != C_VOID) {
-            Expr result = expression(c);
+            Expr result = heap_kind(kind(c, type)) ? heap_source(c, type, 1) : expression(c);
             if (heap_kind(kind(c, type)))
                 v = heap_return(c, result, type, loc);
             else if (managed_record(c, type))

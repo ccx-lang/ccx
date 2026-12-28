@@ -12,7 +12,10 @@ heap-type       = heap-prefix element-type ;
 allocation      = "heap" element-type identifier
                   ( "[" assignment-expression "]"
                   | "[" integer-constant-expression "]" "=" braced-initializer ) ";" ;
-heap-local      = heap-type identifier [ "=" assignment-expression ] ";" ;
+heap-local      = heap-type identifier [ "[" "]" ] [ "=" heap-source ] ";" ;
+heap-field      = heap-type identifier [ "[" "]" ] ;
+heap-result     = heap-type [ "[" "]" ] ;
+heap-source     = assignment-expression | element-type "[" assignment-expression "]" ;
 span-local      = "span" element-type identifier "=" assignment-expression ";" ;
 span-parameter  = "span" element-type [ identifier ] ;
 ```
@@ -28,7 +31,9 @@ span-parameter  = "span" element-type [ identifier ] ;
 | `span const int view = data;` | 从命名对象借用只读元素，直到 `view` 所在块退出 |
 | `int sum(span const int data);` | 在调用期间借用数据，调用方保留所有权 |
 
-分配声明只用于自动局部对象，也可写在 `for` 初始化部分。每条分配声明只声明一个名字，采用一个长度后缀。接收既有值时采用初始化器，例如 `heap int data = make(8);`。字段只声明句柄类型，例如 `heap int data;`。返回类型也只写 `heap int`，长度来自实际返回的分配。普通的 `int data[8];` 仍声明定长数组。
+分配声明只用于自动局部对象，也可写在 `for` 初始化部分。每条分配声明只声明一个名字，采用一个长度后缀。接收既有值时采用初始化器，例如 `heap int data = make(8);`。字段以 `heap int data;` 或 `heap int data[];` 声明空句柄。返回类型可写 `heap int` 或 `heap int[]`，长度来自实际返回的分配。普通的 `int data[8];` 声明定长数组。
+
+强引用的初始化、赋值和返回可直接写 `T[n]`。前端从目标取得引用类型，再沿用分配声明的长度检查和分配降级。源与目标的元素类型须相同，目标可多带 `const`。赋值先计算长度并取得新引用，再定位左侧和释放旧引用。堆声明或直接分配中省略 `struct`、`union` 时，普通标识符优先，可见标签用于后备查找。
 
 `[n]` 只决定载荷长度。长度表达式求值一次，先检查非负及目标能表示的尺寸，再计算 `n * sizeof(T)`。已知无效长度编译时报错，其余尺寸错误在运行时陷入。零长度及分配失败产生空句柄。省略初值时，分配成功后将整个载荷置零。空句柄可用 `!data` 检查。`span_size(data)` 返回元素个数，空的拥有型句柄返回零。两种句柄的 `sizeof` 都是 8 字节。
 
@@ -45,8 +50,9 @@ span-parameter  = "span" element-type [ identifier ] ;
 | `heap T` | `weak heap T` | 对存活的分配取得一份拥有型引用。空或失效时得到空句柄 |
 | `weak heap T` | `heap T` 左值 | 记录该分配的身份，强引用计数保持原值 |
 | `weak heap T` | `weak heap T` | 复制观察引用 |
+| `heap T` 或 `weak heap T` | `nullptr` | 得到空句柄。赋值时释放目标原有的拥有型引用 |
 
-返回具名所有者时转交当前引用并清空源槽，随后按原顺序清理其他局部对象。直接返回同类型的调用结果可以转发所有权。需要提升或降为观察引用时，先用对应的局部类型接收结果，再返回该局部变量。
+返回具名所有者时转交当前引用并清空源槽，随后按原顺序清理其他局部对象。直接返回同类型的调用结果可以转发所有权，`return nullptr;` 返回空句柄。需要提升或降为观察引用时，先用对应的局部类型接收结果，再返回该局部变量。
 
 受管类型的赋值作为独立语句。先求右值并取得新引用，再定位左侧、清理旧值并写入新值。自赋值也遵循这个顺序。首版拒绝把受管赋值嵌入条件运算、逗号表达式或连等赋值。替换或转交正在借用的命名局部所有者须等借用结束。
 

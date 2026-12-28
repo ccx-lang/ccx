@@ -128,10 +128,24 @@ reject 2:67 'span requires a stable array or heap owner' \
     'struct R { int values[64]; }; int main(void) { int a[2]; span int v = ((struct R *)&a)->values; return span_size(v); }'
 reject 2:97 'managed structure cannot refer to itself in its initializer: x' \
     'struct Owner { unsigned long bytes; heap int data; }; int main(void) { struct Owner x = {sizeof x}; return 0; }'
-reject 2:27 'heap assignment requires a compatible element type' \
-    'int main(void) { heap int data = nullptr; return 0; }'
-reject 2:32 'heap assignment requires a compatible element type' \
-    'int main(void) { weak heap int observer = nullptr; return 0; }'
+reject 2:36 'heap list initializer requires an explicit length [n]' \
+    'int main(void) { heap int data[] = {1}; return 0; }'
+reject 2:40 'heap allocation requires a length between brackets' \
+    'int main(void) { heap int data[] = int[]; return 0; }'
+reject 2:37 'heap allocation must use the destination element type' \
+    'int main(void) { heap long data[] = int[1]; return 0; }'
+reject 2:36 'heap allocation must use the destination element type' \
+    'int main(void) { heap int data[] = const int[1]; return 0; }'
+reject 2:42 'weak heap cannot allocate storage' \
+    'int main(void) { weak heap int watch[] = int[1]; return 0; }'
+reject 2:25 'heap array allocation requires an owning heap destination' \
+    'int main(void) { return int[1]; }'
+reject 2:29 'heap allocation is only allowed in a local declaration' \
+    'struct Owner { heap int data[2]; };'
+reject 2:29 'write [] after a heap variable or field name' \
+    'int main(void) { heap int[] data; return 0; }'
+reject 2:16 'write [] before the function name for a heap return' \
+    'heap int make[](void);'
 reject 2:27 'span requires a stable array or heap owner' \
     'int main(void) { span int view = nullptr; return 0; }'
 reject 2:48 'span requires a stable array or heap owner' \

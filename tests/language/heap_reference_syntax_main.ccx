@@ -1,0 +1,222 @@
+module tests.heap_reference_syntax;
+
+import tests.heap_owner as owner;
+
+static unsigned long long arena[1024];
+static unsigned used, allocations, releases, fail_allocation;
+static unsigned steps, releases_before_assignment;
+
+extern "C" void *__ccx_heap_resize(void *old, unsigned long long bytes)
+{
+    if (!bytes) {
+        if (old != nullptr) {
+            ++releases;
+            ((unsigned char *)old)[0] = 0;
+        }
+        return nullptr;
+    }
+    if (old || fail_allocation || bytes > sizeof arena)
+        return nullptr;
+    unsigned words = (unsigned)((bytes + 7) / 8);
+    if (words > sizeof arena / sizeof arena[0] - used)
+        return nullptr;
+    unsigned long long *result = &arena[used];
+    used += words;
+    for (unsigned i = 0; i < words; ++i)
+        result[i] = ~0ULL;
+    ++allocations;
+    return result;
+}
+
+struct Node {
+    heap Node children[];
+    heap int data[];
+    int values[2];
+};
+
+struct Small { int x, y; };
+typedef struct Small Pair;
+typedef int *Pointer;
+enum Kind { first, second };
+union Cell { int value; unsigned bits; };
+
+static heap int[] make_data(unsigned count)
+{
+    return int[count];
+}
+
+static heap int[] empty_data(void)
+{
+    return (nullptr);
+}
+
+static weak heap int[] empty_observer(void)
+{
+    return nullptr;
+}
+
+static int check_empty_and_replacement(void)
+{
+    unsigned before_allocations = allocations, before_releases = releases;
+    heap int original;
+    heap int empty[];
+    heap int null_owner[] = nullptr;
+    weak heap int null_observer[] = nullptr;
+    heap int returned = empty_data();
+    weak heap int returned_weak = empty_observer();
+    if (original || empty || null_owner || null_observer || returned || returned_weak ||
+        allocations != before_allocations || releases != before_releases)
+        return 1;
+
+    heap int data[] = make_data(2);
+    if (!data || data[0] || data[1] || allocations != before_allocations + 1)
+        return 2;
+    data[0] = 4;
+    weak heap int old[] = data;
+    data = int[data[0]];
+    if (old || !data || data[0] || span_size(data) != 4 ||
+        releases != before_releases + 1 || allocations != before_allocations + 2)
+        return 3;
+    old = data;
+    data = nullptr;
+    if (old || data || releases != before_releases + 2)
+        return 4;
+    old = nullptr;
+    return 0;
+}
+
+static int check_element_types(void)
+{
+    unsigned before_allocations = allocations, before_releases = releases;
+    {
+        heap Pair pairs[] = Pair[2];
+        heap owner::Box boxes[] = owner::Box[1];
+        heap bool flags[] = bool[2];
+        heap enum Kind kinds[] = enum Kind[2];
+        heap Pointer pointers[] = Pointer[2];
+        heap Cell cells[] = union Cell[1];
+        if (!pairs || !boxes || !flags || !kinds || !pointers || !cells ||
+            pairs[1].y || boxes[0].inner.data || boxes[0].inner.tag || boxes[0].spare ||
+            flags[0] || kinds[0] != first || pointers[1] != nullptr || cells[0].bits ||
+            allocations != before_allocations + 6 || releases != before_releases)
+            return 5;
+        int value = 42;
+        flags[1] = true;
+        kinds[1] = second;
+        pointers[0] = &value;
+        cells[0].value = *pointers[0];
+        if (!flags[1] || kinds[1] != second || cells[0].value != 42)
+            return 6;
+    }
+    if (releases != before_releases + 6)
+        return 7;
+    {
+        heap const int frozen[] = int[2];
+        heap struct Small explicit_tag[] = struct Small[1];
+        heap const Small frozen_record[] = Small[1];
+        if (!frozen || !explicit_tag || !frozen_record ||
+            frozen[0] || explicit_tag[0].x || frozen_record[0].y)
+            return 8;
+    }
+    return releases != before_releases + 9 ? 9 : 0;
+}
+
+static unsigned right_length(unsigned length)
+{
+    if (releases != releases_before_assignment)
+        unreachable();
+    steps = steps * 10 + 1;
+    return length;
+}
+
+static unsigned left_index(void)
+{
+    if (releases != releases_before_assignment)
+        unreachable();
+    steps = steps * 10 + 2;
+    return 0;
+}
+
+static int check_borrowed_field(void)
+{
+    unsigned before_allocations = allocations, before_releases = releases;
+    {
+        heap Node root[1];
+        {
+            span struct Node rows = root;
+            rows[0].data = int[2];
+            rows[0].data[0] = 3;
+            releases_before_assignment = releases;
+            steps = 0;
+            rows[left_index()].data = int[right_length(rows[0].data[0])];
+            if (steps != 12 || !rows[0].data || span_size(rows[0].data) != 3 ||
+                rows[0].data[0] || releases != before_releases + 1)
+                return 10;
+
+            fail_allocation = 1;
+            releases_before_assignment = releases;
+            steps = 0;
+            rows[left_index()].data = int[right_length(1)];
+            fail_allocation = 0;
+            if (steps != 12 || rows[0].data || releases != before_releases + 2)
+                return 11;
+        }
+
+        root[0].children = Node[1];
+        if (!root[0].children || root[0].children[0].children || root[0].children[0].data)
+            return 12;
+        root[0].children[0].values[0] = 2;
+        weak heap Node watched[] = root[0].children;
+        {
+            span int values = root[0].children[0].values;
+            root[0].children = Node[values[0]];
+            if (!watched || values[0] != 2 || span_size(root[0].children) != 2 ||
+                releases != before_releases + 2)
+                return 13;
+        }
+        if (watched || releases != before_releases + 3)
+            return 14;
+    }
+    return releases != before_releases + 5 || allocations != before_allocations + 5 ? 15 : 0;
+}
+
+static int check_ordinary_names(void)
+{
+    {
+        typedef int Small;
+        heap Small data[] = Small[2];
+        if (!data || data[1])
+            return 16;
+    }
+    {
+        heap struct Node Node[] = struct Node[1];
+        Node[0].data = int[1];
+        Node[0].data[0] = 42;
+        heap int data[] = Node[0].data;
+        if (!data || data[0] != 42)
+            return 17;
+    }
+    {
+        struct Node initialized = {nullptr, int[2]};
+        if (initialized.children || !initialized.data || initialized.data[1])
+            return 18;
+    }
+    return 0;
+}
+
+export int main(void)
+{
+    {
+        heap int warmup[1];
+        if (!warmup)
+            return 19;
+    }
+    int status = check_empty_and_replacement();
+    if (!status)
+        status = check_element_types();
+    if (!status)
+        status = check_borrowed_field();
+    if (!status)
+        status = check_ordinary_names();
+    return status ? status : 42;
+}

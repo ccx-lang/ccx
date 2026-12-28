@@ -74,13 +74,15 @@ EOF
 project "$tmp/view.build" "$tmp/projected-view"
 expect_42 "$tmp/projected-view"
 
-allocator_manifest=tests/language/managed_heap_allocator.build
-for optimization in -O0 -O1; do
-    "$ccx" build "$allocator_manifest" --target-file="targets/$target.target" "$optimization" -o "$tmp/drop_order"
-    expect_42 "$tmp/drop_order"
+for fixture in managed_heap_allocator heap_reference_syntax; do
+    manifest="tests/language/$fixture.build"
+    for optimization in -O0 -O1; do
+        "$ccx" build "$manifest" --target-file="targets/$target.target" "$optimization" -o "$tmp/$fixture"
+        expect_42 "$tmp/$fixture"
+    done
+    project "$manifest" "$tmp/projected-$fixture"
+    expect_42 "$tmp/projected-$fixture"
 done
-project "$allocator_manifest" "$tmp/projected-order"
-expect_42 "$tmp/projected-order"
 
 for optimization in -O0 -O1; do
     "$ccx" build tests/language/managed_heap_lifetimes.build \
