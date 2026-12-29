@@ -15,7 +15,8 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 from performance_build import FROZEN_REVISION
-from performance_records import gate_paths, history_best, measured_tree, record_name, validate_record, write_record
+from performance_records import (check_change, check_range, gate_paths, history_best, measured_tree,
+                                 record_name, validate_record, write_record)
 
 
 def sample_record(**changes):
@@ -160,6 +161,35 @@ class HistoryTest(Repository):
         self.record_commit(["fib"], "slower", "3")
         best = history_best("main", ["vm", "sort", "fib"], repo=self.repo)
         self.assertEqual(best, {"vm": first, "sort": second, "fib": FROZEN_REVISION})
+
+    def test_hooks_and_history_read_old_and_reused_comparisons(self):
+        start = self.commit({"src/a.ccx": "original", "src/b.ccx": "original"})
+        branch = "perf/x"
+        for case, reuse in (("vm", False), ("sort", True)):
+            parent = self.git("rev-parse", "HEAD")
+            source = "src/b.ccx" if reuse else "src/a.ccx"
+            (self.repo / source).write_text("faster")
+            self.git("add", source)
+            record = sample_record(base={"commit": parent, "tree": measured_tree(parent, repo=self.repo)},
+                                   candidate={"tree": measured_tree(self.git("write-tree"), repo=self.repo)})
+            record["cases"][0]["name"] = case
+            historical_case = {key: value for key, value in record["cases"][0].items() if key != "size"}
+            if reuse:
+                historical_case["reason"] = "same images as base"
+            record["history"]["comparisons"] = [
+                {"revision": start, "tree": measured_tree(start, repo=self.repo), "cases": [historical_case]},
+            ]
+            path = write_record(record, self.repo)
+            self.git("add", str(path))
+            self.assertEqual(check_change(parent, self.git("write-tree"), branch, staged=True,
+                                          require_history=False, repo=self.repo), [])
+            self.git("commit", "-q", "-m", "perf(opt): Improve " + case)
+            if not reuse:
+                first = self.git("rev-parse", "HEAD")
+
+        head = self.git("rev-parse", "HEAD")
+        self.assertEqual(check_range(start, head, branch, repo=self.repo), [])
+        self.assertEqual(history_best("main", ["vm", "sort"], repo=self.repo), {"vm": first, "sort": head})
 
     def test_history_skips_unreadable_records(self):
         # One bad record that reached main must not stop every later gate run.
