@@ -20,13 +20,14 @@
 
 <!-- steps: wait-next -->
 有带 `status:` 标签的 Issue 或开放的 PR 时保持监听，下面的命令同时只运行其中一个：
-- 能接收后台通知的会话运行 `python3 tools/collaboration_events.py lead watch`，例如用 Claude Code 的 Monitor，到期后重新启动，已经在运行时继续接收它的输出。监听随会话结束而停止。
-- Codex 会话在[主检出中启动监听](README.md#在-codex-启动监听)，使用 `lead watch`，然后可以结束回合。
-- 其他会话循环运行 `python3 tools/collaboration_events.py lead wait`。
+- Codex 会话若还没有运行监听，在主检出运行 `codex-monitor --watch --name "GitHub 事件" -- python3 -u tools/collaboration_events.py lead watch`。监听启动后可以结束回合，新事件会作为消息送进会话。
+- 其他能接收后台通知的会话运行 `python3 tools/collaboration_events.py lead watch`，例如用 Claude Code 的 Monitor，到期后重新启动，已经在运行时继续接收它的输出。监听随会话结束而停止。
+- 其余会话循环运行 `python3 tools/collaboration_events.py lead wait`。
 <!-- /steps -->
 
 <!-- steps: watch-next -->
-处理完后继续接收 `lead watch` 的输出，它到期或停止后重新启动。
+Codex 会话处理完后可以结束回合，新事件会作为消息送进会话。已处理过的事件不用重复处理。监听退出时，按 `docs/collaboration/README.md` 的「在 Codex 启动监听」判断是否需要重启。需要重启且没有监听在运行时，在主检出运行 `codex-monitor --watch --name "GitHub 事件" -- python3 -u tools/collaboration_events.py lead watch`。
+其他会话处理完后继续接收 `lead watch` 的输出，到期后重新启动。
 <!-- /steps -->
 
 <!-- steps: in-progress -->

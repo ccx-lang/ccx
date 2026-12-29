@@ -24,7 +24,8 @@ Issue 带子任务列表时，从第一个未勾选且没有开放 PR 的子任�
 ## 实现与提交
 
 <!-- steps: implement -->
-还没有分支时，从最新的 `main` 建自己的工作树和分支，分支名用 `<type>/<主题>`，例如 `perf/target-rule-index`。Codex 会话在主检出保持[事件监听](README.md#在-codex-启动监听)。按 AGENTS.md 实现和测试。在 macOS 上开发、用 Linux 虚拟机或容器运行完整门禁时，用 `python3 tools/local_quality.py` 验证同一份暂存内容。配置与运行方法见 `docs/design/compiler.md` 的「在 macOS 上使用 Linux 环境」。除只改 Markdown 的提交外，每个提交都这样做，修正审核意见时也一样。带上性能记录、变更片段和文档。途中发现与本任务无关的问题时，按 `docs/collaboration/implementer.md` 的「反馈发现的问题」写进当前 Issue 的评论。
+还没有分支时，从最新的 `main` 建自己的工作树和分支，分支名用 `<type>/<主题>`，例如 `perf/target-rule-index`。Codex 会话若还没有运行监听，在主检出运行 `codex-monitor --watch --name "GitHub 事件" -- python3 -u tools/collaboration_events.py implementer watch`。
+按 AGENTS.md 实现和测试。在 macOS 上开发、用 Linux 虚拟机或容器运行完整门禁时，用 `python3 tools/local_quality.py` 验证同一份暂存内容。配置与运行方法见 `docs/design/compiler.md` 的「在 macOS 上使用 Linux 环境」。除只改 Markdown 的提交外，每个提交都这样做，修正审核意见时也一样。带上性能记录、变更片段和文档。途中发现与本任务无关的问题时，按 `docs/collaboration/implementer.md` 的「反馈发现的问题」写进当前 Issue 的评论。
 <!-- /steps -->
 
 <!-- steps: check-comments -->
@@ -81,12 +82,13 @@ codex-monitor --name "本机门禁，通过后提交" --stop-grace 45 -- COMMAND
 
 <!-- steps: wait-next -->
 手上的事都处理完后，PR 标上 `status:review` 后也一样，保持接收事件：
-- Codex 会话保持[主检出中的监听](README.md#在-codex-启动监听)，可以结束回合，新事件会作为消息送进会话。
+- Codex 会话若还没有运行监听，在主检出运行 `codex-monitor --watch --name "GitHub 事件" -- python3 -u tools/collaboration_events.py implementer watch`。监听启动后可以结束回合，新事件会作为消息送进会话。
 - 其他会话不结束工作，循环运行 `python3 tools/collaboration_events.py implementer wait`，收到事件就按附带的步骤处理，处理完再运行。
 <!-- /steps -->
 
 <!-- steps: watch-next -->
-处理完后继续接收 `implementer watch` 的输出，它到期或停止后重新启动。
+Codex 会话处理完后可以结束回合，新事件会作为消息送进会话。已处理过的事件不用重复处理。监听退出时，按 `docs/collaboration/README.md` 的「在 Codex 启动监听」判断是否需要重启。需要重启且没有监听在运行时，在主检出运行 `codex-monitor --watch --name "GitHub 事件" -- python3 -u tools/collaboration_events.py implementer watch`。
+其他会话处理完后继续接收 `implementer watch` 的输出，到期后重新启动。
 <!-- /steps -->
 
 <!-- steps: approved -->

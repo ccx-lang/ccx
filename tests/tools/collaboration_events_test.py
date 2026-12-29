@@ -653,23 +653,41 @@ class CommandTest(Events):
             for mode in ("wait", "watch"):
                 with self.subTest(role=role, mode=mode):
                     watcher = self.started(role, [issue(7), issue(8, pull=True), issue(9, pull=True)])
-                    self.github.comments = [comment(11, 7, "角色：审核\n审核意见")]
+                    self.github.review_comments = [comment(11, 9, "这里缺少诊断。", "pull_request_url", review=12)]
+                    self.github.reviews["9"] = [
+                        {"id": 12, "user": {"login": ACCOUNT}, "body": "角色：审核\n结论：需修改",
+                         "submitted_at": "2026-12-25T08:00:45Z", "html_url": "review-12"},
+                        {"id": 13, "user": {"login": ACCOUNT}, "body": "角色：审核\n结论：通过",
+                         "submitted_at": "2026-12-25T08:00:55Z", "html_url": "review-13"},
+                    ]
                     self.github.updated = [issue(7, ["status:changes"]), issue(8, ["status:approved"], pull=True)]
+                    pull_url = f"https://github.com/{REPO}/issues/9"
+                    self.github.comments = [comment(10, 7, "角色：审核\n审核意见")]
                     if role == "implementer":
                         self.github.updated.append(issue(9, ["status:changes"], pull=True))
+                        expected = {f"#9 pull request labeled status:changes: Task {pull_url}": "changes"}
                     else:
-                        self.github.comments = []
                         self.github.updated += [issue(9, ["status:review"], pull=True),
                                                 issue(10, ["status:in-progress"]),
                                                 issue(11, pull=True, created_at=self.clock.time)]
+                        expected = {
+                            f"#9 pull request labeled status:review: Task {pull_url}": "review",
+                            f"#7 comment [角色：审核] 审核意见 https://github.com/{REPO}/issues/7#issuecomment-10":
+                                "comment",
+                            f"#9 review comment [角色：审核] 这里缺少诊断。 {pull_url}#issuecomment-11": "comment",
+                            "#9 review [角色：审核] 结论：需修改 review-12": "review-changes",
+                            "#9 review [角色：审核] 结论：通过 review-13": "review-passed",
+                        }
                     out = StringIO()
                     if mode == "watch":
                         events.watch(watcher, 60, out=out, polls=1)
                     else:
                         self.assertEqual(events.wait(watcher, 60, timeout=0, out=out), 0)
-                    headers = [line for line in out.getvalue().splitlines() if line.startswith("#")]
-                    self.assertEqual(len(headers), 1, headers)
-                    self.assertTrue(headers[0].startswith("#9 pull request labeled"))
+                    blocks = event_blocks(out.getvalue(), keep_url=True)
+                    self.assertEqual(set(blocks), set(expected))
+                    steps = expected_steps(role)
+                    for header, action in expected.items():
+                        self.assertTrue(blocks[header].startswith(steps[action]), header)
                     self.assertEqual(watcher.poll(), [])
 
     def test_watch_does_not_recreate_position_directory_removed_during_poll(self):
@@ -686,6 +704,20 @@ class CommandTest(Events):
         self.assertEqual(events.watch(watcher, 60, sleep=lambda _: None, err=err, polls=2), events.FAILED)
         self.assertFalse(self.state.parent.exists())
         self.assertIn("position directory is unavailable", err.getvalue())
+
+    def test_watch_exits_when_its_working_directory_disappears(self):
+        watcher = self.started("implementer")
+        directory = self.state.parent.parent / "checkout"
+        directory.mkdir()
+        before = self.polls()
+        err = StringIO()
+
+        with mock.patch.object(Path, "cwd", return_value=directory):
+            status = events.watch(watcher, 60, sleep=lambda _: directory.rmdir(), err=err, polls=2)
+
+        self.assertEqual(status, events.FAILED)
+        self.assertEqual(self.polls() - before, 1)
+        self.assertIn("working directory or position directory is unavailable", err.getvalue())
 
     def test_wait_polls_until_an_event_and_exits(self):
         self.started("implementer", [issue(9, ["status:review"], pull=True)])
@@ -738,9 +770,11 @@ class CommandTest(Events):
         # A listener that heard nothing could not tell a broken connection from a quiet repository.
         self.github.comments = None
         for polls, reports in ((events.FAILURES - 1, 0), (events.FAILURES, 1), (events.FAILURES + 2, 1)):
-            out = StringIO()
+            buffer = StringIO()
+            out = mock.Mock(wraps=buffer)
             events.watch(self.watcher("implementer"), 60, sleep=lambda _: None, out=out, err=err, polls=polls)
-            self.assertEqual(out.getvalue().count(f"{events.FAILURES} polls in a row failed"), reports)
+            self.assertEqual(buffer.getvalue().count(f"{events.FAILURES} polls in a row failed"), reports)
+            self.assertEqual(out.flush.call_count, reports)
 
     def test_watch_counts_only_failures_in_a_row(self):
         self.started("implementer")
