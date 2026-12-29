@@ -124,6 +124,8 @@ reject 2:37 'span requires a stable array or heap owner' \
     'int main(void) { int a[2]; span int v = *(int (*)[64])&a; return span_size(v); }'
 reject 2:37 'span requires a stable array or heap owner' \
     'int main(void) { int a[2]; span int v = ((int (*)[64])&a)[0]; return span_size(v); }'
+reject 2:86 'foreach requires a span or a strong heap owner' \
+    'struct R { int values[64]; }; struct R make(void); int main(void) { foreach (item in make().values) { return item; } return 0; }'
 reject 2:78 'span requires a stable array or heap owner' \
     'struct R { int values[64]; }; struct R make(void); int main(void) { span int v = make().values; return v[0]; }'
 reject 2:67 'span requires a stable array or heap owner' \

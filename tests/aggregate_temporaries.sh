@@ -28,10 +28,9 @@ check_slots()
 for opt in O0 O1; do
     "$ccx" --target=riscv64-linux-lp64 "-$opt" --emit=ir "$source" -o "$work/reuse.ir"
     check_slots reuse_across_expressions 1
-    # The call parsed inside sizeof cannot pin the slot shared across blocks.
     check_slots reuse_across_blocks 1
-    # The two branch results, the view copy and the later call need separate slots.
-    check_slots ccx.module.t.aggregate_tmp.conditional_path 4
+    # The call inside sizeof must not leave its discarded slot in the pool.
+    check_slots probe_unevaluated_object 1
 done
 
 for target in riscv64-linux-lp64 aarch64-linux-lp64 x86-64-linux-lp64 aarch64-macos-lp64 x86-64-macos-lp64; do

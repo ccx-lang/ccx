@@ -2,18 +2,6 @@ module t.aggregate_tmp;
 
 struct Packet { long long data[8]; };
 
-static const long long *saved;
-
-static void remember(const long long *data)
-{
-    saved = data;
-}
-
-static long long recall(void)
-{
-    return saved[0];
-}
-
 static struct Packet make_packet(long long value)
 {
     struct Packet p = {{value, value + 1, 2, 3, 4, 5, 6, 7}};
@@ -21,10 +9,14 @@ static struct Packet make_packet(long long value)
 }
 
 impl Packet {
-    long long keep(void)
+    struct Packet *get(void)
     {
-        remember(self->data);
-        return self->data[0];
+        return self;
+    }
+
+    long long add(const long long *other)
+    {
+        return self->data[0] + 10 * other[0];
     }
 }
 
@@ -42,8 +34,14 @@ extern "C" long long reuse_across_blocks(int flag)
         if (make_packet(i + flag).data[0])
             result += make_packet(4).data[1];
     }
-    result += sizeof(make_packet(6).keep());
+    result += sizeof(make_packet(6).data[0]);
     return result + make_packet(10).data[0];
+}
+
+extern "C" long long probe_unevaluated_object(void)
+{
+    unsigned width = sizeof(make_packet(103));
+    return width + make_packet(10).data[0];
 }
 
 static long long combine(struct Packet a, struct Packet b)
@@ -68,32 +66,29 @@ again:
     return result + named.data[0];
 }
 
+static long long sum2(const long long *first, const long long *second)
+{
+    return first[0] + 10 * second[0];
+}
+
 static long long receiver_path(void)
 {
-    long long first = make_packet(31).keep();
-    long long next = make_packet(7).data[0];
-    return first + next + recall();
+    return make_packet(31).get()->add(make_packet(7).data);
 }
 
 static long long decay_path(void)
 {
-    remember(make_packet(40).data);
-    long long next = make_packet(6).data[0];
-    return next + recall();
+    return sum2(make_packet(40).data, make_packet(6).data);
 }
 
 static long long conditional_path(int flag)
 {
-    remember((flag ? make_packet(50) : make_packet(60)).data);
-    long long next = make_packet(5).data[0];
-    return next + recall();
+    return sum2((flag ? make_packet(50) : make_packet(60)).data, make_packet(5).data);
 }
 
 static long long address_path(void)
 {
-    remember(&make_packet(22).data[0]);
-    long long next = make_packet(4).data[0];
-    return next + recall();
+    return sum2(&make_packet(22).data[0], make_packet(4).data);
 }
 
 static long long stable_array_paths(void)
@@ -101,25 +96,32 @@ static long long stable_array_paths(void)
     struct Packet named = {{13, 14, 0, 0, 0, 0, 0, 0}};
     span long long view = named.data;
     const long long *literal = ((struct Packet){{8, 9, 0, 0, 0, 0, 0, 0}}).data;
-    long long next = make_packet(6).data[0];
-    return view[0] + literal[0] + next;
+    long long sum = 0;
+    foreach (i, item in view) {
+        if (i == 2)
+            break;
+        sum += item + make_packet(6).data[0];
+    }
+    return sum + literal[0];
 }
 
 int main(void)
 {
     if (reuse_across_expressions() != 14 || reuse_across_blocks(0) != 23 || reuse_across_blocks(1) != 28)
         return 1;
+    if (probe_unevaluated_object() != 74)
+        return 8;
     if (control_paths(1) != 91 || control_paths(0) != 100)
         return 2;
-    if (receiver_path() != 69)
+    if (receiver_path() != 101)
         return 3;
-    if (decay_path() != 46)
+    if (decay_path() != 100)
         return 4;
-    if (address_path() != 26)
+    if (address_path() != 62)
         return 5;
-    if (conditional_path(1) != 55 || conditional_path(0) != 65)
+    if (conditional_path(1) != 100 || conditional_path(0) != 110)
         return 6;
-    if (stable_array_paths() != 27)
+    if (stable_array_paths() != 47)
         return 7;
     return 42;
 }
