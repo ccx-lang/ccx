@@ -8,9 +8,10 @@ static void definition(Frontend *c, unsigned id, const Declarator *decl, unsigne
         abi::fail(loc, "duplicate C function definition", f->name);
     c->reference_origin = origin;
     c->fn = f;
+    c->function.id = id;
     c->trace.cold_function = f;
     c->trace.has_cold_trap = 0;
-    c->function_result = c->functions[id].prototype.result;
+    c->function.result = c->functions[id].prototype.result;
     c->label_count = 0;
     f->declared = 0;
     if (c->owners)
@@ -38,12 +39,13 @@ static void definition(Frontend *c, unsigned id, const Declarator *decl, unsigne
             if (i || abi::strcmp(decl->params[i].name, "self"))
                 c->mark_source(types::SOURCE_PARAMETER);
         }
-        if (kind(c, t) == C_HEAP) {
-            dest.flags |= EXPR_HEAP_PARAMETER;
+        CKind tag = kind(c, t);
+        if (heap_kind(tag) && !heap_readonly(c, t))
+            heap_infer_parameter(c, dest, i);
+        if (tag == C_HEAP)
             managed_local(c, decl->params[i].name, dest, scope, loc);
-        } else {
+        else
             local(c, decl->params[i].name, dest, 0, scope, loc);
-        }
     }
     unsigned region = c->coverage_region(loc, types::COVERAGE_FUNCTION);
     compound(c, scope, 1);

@@ -100,10 +100,10 @@ enum { LVALUE = 1, AGGREGATE_TEMPORARY = 2, AGGREGATE_VIEW = 3, HEAP_ELEMENT = 4
    string literal uses read-only elements while the expression keeps its C array type. */
 enum {
     EXPR_THROUGH_POINTER = 1, EXPR_NOT_INTEGER_CONSTANT = 2, EXPR_STRING_LITERAL = 4,
-    EXPR_ARRAY_END = 8, EXPR_ARRAY_END_LVALUE = 16, EXPR_HEAP_PARAMETER = 32,
+    EXPR_ARRAY_END = 8, EXPR_ARRAY_END_LVALUE = 16,
     EXPR_VALUE_FLAGS = EXPR_NOT_INTEGER_CONSTANT | EXPR_STRING_LITERAL | EXPR_ARRAY_END | EXPR_ARRAY_END_LVALUE
 };
-static_assert((EXPR_VALUE_FLAGS | EXPR_THROUGH_POINTER | EXPR_HEAP_PARAMETER) <= EXPR_FLAGS_MASK,
+static_assert((EXPR_VALUE_FLAGS | EXPR_THROUGH_POINTER) <= EXPR_FLAGS_MASK,
               "semantic flags must fit in Expr");
 /* Keep logical chains from counting their combined result and retain the known truth of a
    conditional expression whose selected arm is constant even though its IR uses a merge. */
@@ -226,6 +226,8 @@ typedef struct {
     unsigned block;
 } BoundError;
 
+enum { BOUNDS_PROBE = 1, BOUNDS_UNEVALUATED = 2 };
+
 typedef struct {
     BoundError *errors;
     BoundError *address;
@@ -234,6 +236,15 @@ typedef struct {
     unsigned count, capacity;
     int skip;
 } BoundChecks;
+
+typedef struct HeapInference HeapInference;
+typedef struct {
+    CType result;
+    unsigned id;
+    HeapInference *heap;
+} FunctionState;
+
+enum { HEAP_REQUIRE_MUTABLE, HEAP_RETURN_SOURCE, HEAP_MUTABLE_BINDING };
 
 typedef struct Frontend {
     types::Parser *p;
@@ -271,7 +282,7 @@ typedef struct Frontend {
     Label labels[types::MAX_BLOCKS];
     unsigned label_count;
     types::Function *fn;
-    CType function_result;
+    FunctionState function;
     ControlFlow control;
     SourceTrace trace;
     BoundChecks bounds;

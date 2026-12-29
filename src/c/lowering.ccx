@@ -175,6 +175,8 @@ static types::Value load(Frontend *c, Expr e, source::Location loc)
 
 static void store(Frontend *c, Expr dest, types::Value value, source::Location loc)
 {
+    if (dest.lvalue == HEAP_ELEMENT && c->function.heap)
+        heap_use(c, dest, HEAP_REQUIRE_MUTABLE, loc);
     types::Operation *op = c->append(loc, types::STORE);
     layout(c, dest.type, &op->alignment, loc);
     op->volatile_access = (c->types[dest.type].qualified & QUAL_VOLATILE) != 0;
@@ -205,9 +207,11 @@ static Expr field_object(Frontend *c, Expr parent, const Member *m, source::Loca
     CType t = m->type;
     if (c->types[parent.type].qualified)
         t = qualification(c, t, c->types[t].qualified | c->types[parent.type].qualified);
-    return (Expr){t, pointer_add(c, parent.value, integer(loc, m->offset), loc),
-                  parent.lvalue, 0, parent.borrow_root,
-                  parent.flags & ~EXPR_VALUE_FLAGS};
+    Expr result = {t, pointer_add(c, parent.value, integer(loc, m->offset), loc),
+                   parent.lvalue, 0, parent.borrow_root, parent.flags & ~EXPR_VALUE_FLAGS};
+    if (parent.lvalue == HEAP_ELEMENT && c->function.heap)
+        heap_project(c, result.value, parent.value);
+    return result;
 }
 
 static Expr indexed_object(Frontend *c, Expr element, unsigned i, source::Location loc)
@@ -638,13 +642,13 @@ static Expr heap_source(Frontend *c, CType type, int allow_comma);
 static types::Value heap_acquire(Frontend *c, Expr source, CType type, source::Location loc);
 
 static Expr call(Frontend *c, const Prototype *sig, const char *symbol, const Expr *receiver,
-                 const types::Value *callee, source::Location loc)
+                 const types::Value *callee, unsigned id, source::Location loc)
 {
     types::Parser *p = c->p;
     types::Value args[types::MAX_ARGS];
     unsigned borrowed[types::MAX_ARGS] = {0};
     unsigned slots[types::MAX_ARGS];
-    unsigned a = 0, held = 0;
+    unsigned a = 0, held = 0, heap_call = 0;
     types::Operation *op;
     types::Byval layout = {0};
     Expr dest;
@@ -660,10 +664,18 @@ static Expr call(Frontend *c, const Prototype *sig, const char *symbol, const Ex
             CType parameter = sig->args[a];
             CKind parameter_kind = kind(c, parameter);
             if (heap_kind(parameter_kind)) {
+                source::Location argument_loc = p->loc;
                 actual = heap_source(c, parameter, 0);
+                if (heap_inferred_parameter(c, parameter)) {
+                    heap_call = heap_call_argument(c, heap_call, id, a, actual, argument_loc);
+                    if (heap_readonly(c, actual.type))
+                        parameter = heap_field_access_type(c, parameter);
+                }
                 args[a] = heap_acquire(c, actual, parameter, loc);
             } else if (parameter_kind == C_SPAN) {
                 actual = assignment(c);
+                if (c->function.heap)
+                    heap_infer_span(c, parameter, actual, loc);
                 Expr view = span_bind(c, parameter, actual, loc);
                 view = retain_borrow(c, view, borrow_start(c), loc);
                 if (view.flags & BORROW_SLOT)
@@ -722,15 +734,11 @@ static Expr call(Frontend *c, const Prototype *sig, const char *symbol, const Ex
         op->type = types::I32;
         op->args[0] = low;
     }
-    if (!held) {
-        if (layout.size)
-            return dest;
-        return coverage_form(rvalue(sig->result, t == types::VOID ? integer(loc, 0) : c->result(op, t)),
-                             COVERAGE_EFFECT);
-    }
     if (!layout.size)
         dest = coverage_form(rvalue(sig->result, t == types::VOID ? integer(loc, 0) : c->result(op, t)),
                              COVERAGE_EFFECT);
+    if (heap_call)
+        heap_call_result(c, heap_call, dest);
     while (held)
         release_borrow(c, slots[--held], loc);
     return dest;
@@ -742,7 +750,7 @@ static Expr call_fn(Frontend *c, unsigned id, const Expr *receiver, source::Loca
     const types::Function *f = c->module->functions[id];
     /* Evaluating an argument can add a runtime declaration and grow the prototype table. */
     Prototype signature = c->functions[id].prototype;
-    Expr e = call(c, &signature, f->name, receiver, nullptr, loc);
+    Expr e = call(c, &signature, f->name, receiver, nullptr, id, loc);
     if (f->no_return) {
         c->append(loc, types::UNREACHABLE);
         c->end_block();
@@ -762,7 +770,7 @@ static Expr call_indirect(Frontend *c, Expr fn, source::Location loc)
     target = load(c, fn, loc);
     /* An argument's cast can add a prototype and move the table. */
     Prototype signature = c->function_types[c->types[type].ref];
-    return call(c, &signature, nullptr, nullptr, &target, loc);
+    return call(c, &signature, nullptr, nullptr, &target, 0, loc);
 }
 
 static Expr heap_runtime_call(Frontend *c, const char *name, CType result, unsigned argc,
@@ -879,8 +887,10 @@ static types::Value heap_return(Frontend *c, Expr source, CType type, source::Lo
     if (kind(c, source.type) != kind(c, type) ||
         !compatible_heap_element(c, c->types[source.type].ref, c->types[type].ref))
         abi::fail(loc, "heap return requires the declared heap type", nullptr);
+    if (c->function.heap && !heap_readonly(c, type))
+        heap_use(c, source, HEAP_RETURN_SOURCE, loc);
     if (source.lvalue == HEAP_ELEMENT && kind(c, type) == C_HEAP) {
-        if (!source.borrow_root || !(c->locals[source.borrow_root - 1].object.flags & EXPR_HEAP_PARAMETER))
+        if (!source.borrow_root || kind(c, c->locals[source.borrow_root - 1].object.type) != C_HEAP)
             abi::fail(loc, "cannot transfer ownership out of a borrowed element", nullptr);
         return heap_acquire(c, source, type, loc);
     }
@@ -972,6 +982,8 @@ static Expr span_bind(Frontend *c, CType type, Expr source, source::Location loc
         Expr view = span_make(c, type, source.value, integer(loc, c->types[source.type].extent),
                               source.borrow_root, loc);
         view.flags = source.flags & ~EXPR_FLAGS_MASK;
+        if (c->function.heap)
+            heap_project(c, view.value, source.value);
         return view;
     }
 
@@ -984,7 +996,10 @@ static Expr span_bind(Frontend *c, CType type, Expr source, source::Location loc
     Expr handle = rvalue(wide, load(c, source, loc));
     Expr count = heap_unary_call(c, "__ccx_heap_length", wide, handle, loc);
     Expr address = heap_unary_call(c, "__ccx_heap_data", ptr, handle, loc);
-    return span_make(c, type, address.value, count.value, root, loc);
+    Expr view = span_make(c, type, address.value, count.value, root, loc);
+    if (c->function.heap)
+        heap_project(c, view.value, source.value);
+    return view;
 }
 
 static Expr global_expr(Frontend *c, unsigned index, source::Location loc)

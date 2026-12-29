@@ -116,8 +116,8 @@ reject 2:71 'managed structure cannot refer to itself in its initializer: x' \
     'struct Owner { heap int data[]; }; int main(void) { struct Owner x = {x.data}; return 0; }'
 reject 2:89 'managed structure cannot refer to itself in its initializer: x' \
     'struct Owner { heap int data[]; }; int main(void) { struct Owner x; { struct Owner x = {x.data}; } return 0; }'
-reject 2:90 'cannot transfer ownership out of a borrowed element' \
-    'struct Entry { heap int data[]; }; heap int[] take(void) { heap struct Entry entries[1]; return entries[0].data; }'
+reject 2:81 'cannot transfer ownership out of a borrowed element' \
+    'struct Entry { heap int data[]; }; heap int[] take(span struct Entry entries) { return entries[0].data; }'
 reject 2:51 'heap return requires the declared heap type' \
     'heap int[] take(void) { weak heap int observer[]; return observer; }'
 reject 2:37 'span requires a stable array or heap owner' \
@@ -390,7 +390,7 @@ reject 2:99 'assignment requires a modifiable lvalue' \
     'struct Node { heap Node next; int value; }; void f(void) { const struct Node n = {}; n.next.value = 1; }'
 reject 2:70 'heap return requires the declared heap type' \
     'struct Node { heap Node next; }; heap Node leak(heap const Node n) { return n.next; }'
-reject 2:82 'heap assignment requires a compatible element type' \
+reject 2:88 "read-only heap argument cannot satisfy mutable parameter: ccx.module.tests.invalid.clear requires a mutable heap argument at $tmp/invalid.ccx:2:29" \
     'struct Node { int value; }; void clear(heap Node n); void f(heap const Node n) { clear(n); }'
 reject 2:45 'assignment requires a modifiable lvalue' \
     'void f(heap const int values[]) { values[0] = 1; }'
@@ -406,7 +406,7 @@ module tests.heap_call_const;
 import tests.heap_parameters_lib as lib;
 void reject_const(heap const lib::Node node)
 {
-    lib::forward(node);
+    lib::unlink(node);
 }
 SOURCE
 printf 'target targets/%s.target\nmodule tests.heap_parameters_lib tests/language/heap_parameters_lib.ccx\nmodule tests.heap_call_const %s/heap_call_const.ccx\nentry tests.heap_call_const\n' \
@@ -415,5 +415,178 @@ if "$ccx" build "$tmp/heap_call_const.build" --emit=host-c -o "$tmp/heap_call_co
     printf '%s\n' 'expected rejection when passing a const heap reference across modules' >&2
     exit 1
 fi
-grep -Fxq "$tmp/heap_call_const.ccx:5:5: heap assignment requires a compatible element type" "$tmp/error"
+mutation=$(awk '/parent.next = nullptr;/ { line = NR } END { print line }' tests/language/heap_parameters_lib.ccx)
+grep -Fxq "$tmp/heap_call_const.ccx:5:17: read-only heap argument cannot satisfy mutable parameter: ccx.module.tests.heap_parameters_lib.unlink requires a mutable heap argument at tests/language/heap_parameters_lib.ccx:$mutation:17" "$tmp/error"
 test ! -e "$tmp/heap_call_const.c"
+
+
+reject_inferred()
+{
+    printf 'module tests.inference;\n%s\n%s\n' "$1" "$2" > "$tmp/inference.ccx"
+    if "$ccx" --target="$target" --emit=ir "$tmp/inference.ccx" -o "$tmp/inference.ir" 2>"$tmp/error"; then
+        printf 'expected inference rejection: %s\n%s\n' "$1" "$2" >&2
+        exit 1
+    fi
+    if ! grep -Eq "^$tmp/inference.ccx:3:[0-9]+: $3" "$tmp/error"; then
+        cat "$tmp/error" >&2
+        exit 1
+    fi
+    test ! -e "$tmp/inference.ir"
+}
+
+requires_mutable()
+{
+    reject_inferred "$1" "$2" 'read-only heap argument cannot satisfy mutable parameter'
+}
+
+requires_mutable \
+    'struct Node { int value; }; void clear(heap Node node) { node.value = 0; }' \
+    'void call(heap const Node node) { clear(node); }'
+requires_mutable \
+    'struct Node { heap Node next; }; void deep(heap Node node) { node.next.next = node.next; }' \
+    'void call(heap const Node node) { deep(node); }'
+requires_mutable \
+    'struct Node { heap int values[]; }; void reset(heap Node node) { node.values[0] += node.values[1]; }' \
+    'void call(heap const Node node) { reset(node); }'
+requires_mutable \
+    'struct Pair { int x, y; }; void copy(heap Pair values[]) { values[0] = values[1]; }' \
+    'void call(heap const Pair values[]) { copy(values); }'
+requires_mutable \
+    'struct Node { heap Node next; }; void reset(heap Node node) { node.next = Node{}; }' \
+    'void call(heap const Node node) { reset(node); }'
+requires_mutable \
+    'struct Node { int value; }; void late(heap Node node) { heap Node x = nullptr; heap Node y = nullptr; for (int i = 0; i < 3; ++i) { if (x) x.value++; x = y; y = node; } }' \
+    'void call(heap const Node node) { late(node); }'
+requires_mutable \
+    'struct Node { int value; }; struct Box { heap Node node; }; struct Box wrap(heap Node node) { struct Box b = {node}; return b; }' \
+    'void call(heap const Node node) { struct Box b = wrap(node); }'
+requires_mutable \
+    'struct Node { int value; }; struct Box { weak heap Node node; }; void wrap(heap Node node) { const struct Box b = {node}; }' \
+    'void call(heap const Node node) { wrap(node); }'
+requires_mutable \
+    'struct Node { int value; heap Node next; }; heap Node shallow(heap Node node) { return Node{node.value, node.next}; }' \
+    'void call(heap const Node node) { heap Node copy = shallow(node); }'
+requires_mutable \
+    'struct Node { int value; }; void clear(weak heap Node ref) { heap Node n = ref; if (n) n.value = 0; }' \
+    'void call(weak heap const Node ref) { clear(ref); }'
+requires_mutable \
+    'void borrow(heap int data[]) { span int view = data; }' \
+    'void call(heap const int data[]) { borrow(data); }'
+requires_mutable \
+    'void change(heap int data[]) { foreach (item in data) ++item; }' \
+    'void call(heap const int data[]) { change(data); }'
+requires_mutable \
+    'struct Node { int value; }; void missing(heap Node);' \
+    'void call(heap const Node node) { missing(node); }'
+requires_mutable \
+    'struct Node { int value; }; void second(heap Node n, int d); void first(heap Node n, int d) { if (d) second(n, d - 1); } void second(heap Node n, int d) { if (d) first(n, d - 1); else n.value = 0; }' \
+    'void call(heap const Node node) { first(node, 2); }'
+reject_inferred \
+    'struct Node { heap Node next; }; heap Node find(heap Node node) { heap Node local = node; return local.next; } heap Node forward(heap Node n) { return find(n); }' \
+    'void call(heap const Node node) { heap Node result = forward(node); }' \
+    'cannot use a read-only heap result as mutable'
+reject_inferred \
+    'struct Node { int value; }; heap Node select(heap Node a, heap Node b, int pick) { if (pick) return a; return b; }' \
+    'void call(heap Node a, heap const Node b) { heap Node result = select(a, b, 1); }' \
+    'cannot use a read-only heap result as mutable'
+reject_inferred \
+    'struct Box { heap int data[]; }; struct Node { struct Box box; };' \
+    'void call(heap Node node) { struct Box copy = node.box; }' \
+    'managed structure requires a matching owning return value'
+
+requires_mutable \
+    'struct Node { int value; }; int clear(heap Node node) { return node.value = 0; } heap Node identity(heap Node node) { return node; }' \
+    'int call(heap const Node node) { return sizeof(clear(identity(node))); }'
+
+# Rebuild only the provider, then check when its importer is reused.
+cat > "$tmp/effects.ccx" <<'SOURCE'
+module tests.effects;
+export struct Cell { int value; };
+export int read(heap Cell cell);
+export heap Cell make(heap Cell cell);
+SOURCE
+
+write_effects()
+{
+    cat > "$tmp/effects-body.ccx" <<SOURCE
+module tests.effects;
+export int read(heap Cell cell)
+{
+    $1
+}
+export heap Cell make(heap Cell cell)
+{
+    $2
+}
+SOURCE
+}
+
+write_importer()
+{
+    cat > "$tmp/importer.ccx" <<SOURCE
+module tests.importer;
+import tests.effects as lib;
+extern "C" void *__ccx_heap_resize(void *old, unsigned long long bytes) { return nullptr; }
+int main(void)
+{
+    heap lib::Cell owner = nullptr;
+    heap const lib::Cell readonly = owner;
+    heap lib::Cell other = lib::make($1);
+    return lib::read($1);
+}
+SOURCE
+}
+
+cat > "$tmp/effects.build" <<MANIFEST
+target targets/$target.target
+module runtime.managed_heap runtime/managed_heap.ccx
+module runtime.heap_clear runtime/heap_clear.ccx
+module runtime.heap_abi runtime/heap_abi.ccx
+module tests.effects $tmp/effects.ccx
+module-part tests.effects $tmp/effects-body.ccx
+module tests.importer $tmp/importer.ccx
+link runtime.heap_abi
+entry tests.importer
+MANIFEST
+
+build_effects()
+{
+    "$ccx" build "$tmp/effects.build" --cache-dir="$tmp/effects-cache" \
+        --stats="$tmp/effects.stats" "$@"
+}
+
+write_effects 'return cell.value;' 'return Cell{cell.value};'
+write_importer readonly
+build_effects -O0 -o "$tmp/effects-cold"
+build_effects -O0 -o "$tmp/effects-warm"
+grep -Fxq 'reused 5' "$tmp/effects.stats"
+cmp "$tmp/effects-cold" "$tmp/effects-warm"
+write_effects 'return cell.value + 1;' 'return Cell{cell.value};'
+build_effects -O0 -o "$tmp/effects-warm"
+grep -Fxq 'reused 4' "$tmp/effects.stats"
+
+write_effects 'cell.value = 0; return cell.value;' 'return Cell{cell.value};'
+if build_effects -O0 -o "$tmp/effects-rejected" 2>"$tmp/error"; then
+    printf 'cache reused an importer after a parameter became mutable\n' >&2
+    exit 1
+fi
+mutable_error="$tmp/importer.ccx:9:22: read-only heap argument cannot satisfy mutable parameter: ccx.module.tests.effects.read requires a mutable heap argument at $tmp/effects-body.ccx:4:16"
+grep -Fxq "$mutable_error" "$tmp/error"
+test ! -e "$tmp/effects-rejected"
+write_importer owner
+build_effects -O0 -o "$tmp/effects-mutable"
+write_importer readonly
+if build_effects -O0 -o "$tmp/effects-rejected" 2>"$tmp/error"; then
+    printf 'cached provider lost the mutable requirement\n' >&2
+    exit 1
+fi
+grep -Fxq "$mutable_error" "$tmp/error"
+test ! -e "$tmp/effects-rejected"
+
+write_effects 'return cell.value;' 'return cell;'
+if build_effects -O0 -o "$tmp/effects-rejected" 2>"$tmp/error"; then
+    printf 'cache reused an importer after the return became dependent on the argument\n' >&2
+    exit 1
+fi
+grep -Fxq "$tmp/importer.ccx:8:20: cannot use a read-only heap result as mutable" "$tmp/error"
+test ! -e "$tmp/effects-rejected"

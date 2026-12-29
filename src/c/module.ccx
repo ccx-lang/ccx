@@ -149,7 +149,14 @@ impl InterfaceDigest {
         const types::Function *function = c->module->functions[id];
         self->name(function->name);
         self->number(function->no_return);
-        self->prototype(&c->functions[id].prototype);
+        const Prototype *signature = &c->functions[id].prototype;
+        self->prototype(signature);
+        unsigned inferred = heap_parameter_mask(c, signature);
+        if (inferred) {
+            const HeapEffects *effects = heap_effects(c, id);
+            self->number(effects ? effects->needs_mutable : inferred);
+            self->number(effects ? effects->returned : 0);
+        }
     }
 
     void record(unsigned id)
@@ -286,7 +293,10 @@ enum {
     SNAPSHOT_FUNCTION, SNAPSHOT_GLOBAL, SNAPSHOT_FOREIGN_FUNCTION, SNAPSHOT_FOREIGN_GLOBAL
 };
 
-enum { SNAPSHOT_DEFINITION = 1, SNAPSHOT_RETURN = 2, SNAPSHOT_NORETURN = 4, SNAPSHOT_INTERNAL = 8 };
+enum {
+    SNAPSHOT_DEFINITION = 1, SNAPSHOT_RETURN = 2, SNAPSHOT_NORETURN = 4,
+    SNAPSHOT_INTERNAL = 8, SNAPSHOT_HEAP_EFFECTS = 16, SNAPSHOT_FUNCTION_FLAGS = 31
+};
 enum { SNAPSHOT_VISIBLE = 1, SNAPSHOT_EXPLICIT_NORETURN = 2, SNAPSHOT_C_BINDING = 4 };
 enum { SNAPSHOT_NEW_TYPE, SNAPSHOT_IMPORTED_TYPE, SNAPSHOT_TYPE_REF };
 
@@ -339,10 +349,27 @@ impl InterfaceWriter {
         if (defined)
             for (i = 0; i < f->operations; ++i)
                 returns |= f->op[i].kind == types::RET;
+        const Prototype *signature = &c->functions[id].prototype;
+        unsigned inferred = heap_parameter_mask(c, signature);
         self->name(f->name);
         self->number((defined ? SNAPSHOT_DEFINITION : 0) | (returns ? SNAPSHOT_RETURN : 0) |
-                                (f->no_return ? SNAPSHOT_NORETURN : 0) | (f->internal ? SNAPSHOT_INTERNAL : 0));
-        self->prototype(&c->functions[id].prototype);
+                     (f->no_return ? SNAPSHOT_NORETURN : 0) | (f->internal ? SNAPSHOT_INTERNAL : 0) |
+                     (inferred ? SNAPSHOT_HEAP_EFFECTS : 0));
+        self->prototype(signature);
+        if (inferred) {
+            const HeapEffects *effects = heap_effects(c, id);
+            unsigned mutable = effects ? effects->needs_mutable : inferred;
+            self->number(mutable);
+            self->number(effects ? effects->returned : 0);
+            for (i = 0; mutable; ++i)
+                if (mutable & (1U << i)) {
+                    source::Location loc = effects ? effects->writes[i] : f->loc;
+                    self->number(heap_source_file(c->unit, loc.path));
+                    self->number(loc.line);
+                    self->number(loc.column);
+                    mutable &= ~(1U << i);
+                }
+        }
     }
 
     void record(unsigned id)
@@ -614,6 +641,26 @@ impl InterfaceReader {
         }
         id = (unsigned)add_function(c, self->loc, name, &prototype);
         f = c->module->functions[id];
+        if (flags & SNAPSHOT_HEAP_EFFECTS) {
+            unsigned inferred = heap_parameter_mask(c, &prototype);
+            unsigned mutable = self->bounded(inferred), returned = self->bounded(inferred);
+            if (!inferred || ((mutable | returned) & ~inferred) ||
+                (returned && !heap_inferred_parameter(c, prototype.result)))
+                abi::fail(self->loc, "invalid heap effects in module interface", name);
+            HeapEffects *effects = heap_add_effects(c, id);
+            effects->needs_mutable = mutable;
+            effects->returned = returned;
+            for (i = 0; mutable; ++i)
+                if (mutable & (1U << i)) {
+                    unsigned file = self->bounded(~0U);
+                    const char *path = heap_source_path(c->unit, file);
+                    unsigned line = self->bounded(~0U), column = self->bounded(~0U);
+                    if (file && !path)
+                        abi::fail(self->loc, "invalid heap effect source in module interface", name);
+                    effects->writes[i] = (source::Location){path, line, column};
+                    mutable &= ~(1U << i);
+                }
+        }
         if ((flags & SNAPSHOT_DEFINITION) && (!f->declared || c->functions[id].cached_definition))
             abi::fail(self->loc, "duplicate C function definition", name);
         if (flags & SNAPSHOT_NORETURN) {
@@ -673,7 +720,7 @@ impl InterfaceReader {
             abi::strcpy(field->name, self->name());
             if (self->bounded(1)) {
                 const char *symbol = self->name();
-                unsigned method_flags = self->bounded(15);
+                unsigned method_flags = self->bounded(SNAPSHOT_FUNCTION_FLAGS);
                 self->function(symbol, method_flags, 0, 0);
                 field->method = find_function(c, symbol);
                 field->type = c->functions[field->method].prototype.result;
@@ -830,7 +877,7 @@ static int restore_interface(Frontend *c, types::SourceModule *unit, int mapped)
                 binding = SNAPSHOT_C_BINDING | reader.bounded(SNAPSHOT_VISIBLE | SNAPSHOT_EXPLICIT_NORETURN);
             name = reader.name();
             if (action == SNAPSHOT_FUNCTION || action == SNAPSHOT_FOREIGN_FUNCTION) {
-                unsigned flags = reader.bounded(15);
+                unsigned flags = reader.bounded(SNAPSHOT_FUNCTION_FLAGS);
                 reader.function(name, flags, binding, action == SNAPSHOT_FUNCTION);
             } else {
                 reader.global(name, binding, action == SNAPSHOT_GLOBAL);
@@ -1013,6 +1060,8 @@ extern "C" void c_parse_modules(types::Module *m, const types::Target *t, types:
         }
         if (unit->test_source)
             parse_test_source(c, unit->test_source);
+        if (c->function.heap)
+            heap_finish_inference(c);
         usage_roots(c, unit);
         if (host_c)
             host_method_linkage(c, unit);
@@ -1058,5 +1107,6 @@ extern "C" void c_parse_modules(types::Module *m, const types::Target *t, types:
     abi::host_resize(c->foreign, 0);
     abi::host_resize(c->trace.operations, 0);
     abi::host_resize(c->bounds.errors, 0);
+    heap_free_inference(c);
     abi::host_resize(c, 0);
 }

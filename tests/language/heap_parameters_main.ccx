@@ -33,7 +33,7 @@ extern "C" void *__ccx_heap_resize(void *old, unsigned long long bytes)
 struct Reader { int offset; };
 
 impl Reader {
-    int read(heap const lib::Node node) const {
+    int read(heap lib::Node node) const {
         return self->offset + node.value;
     }
 }
@@ -110,9 +110,43 @@ static int groups(void)
     if (!data)
         return 11;
     lib::update_group(data);
-    if (first_two(data) != 42 || lib::group_total(data) != 42 || lib::group_total(int[2]) != 0)
+    heap const int readonly[] = data;
+    if (first_two(data) != 42 || lib::group_total(data) != 42 || lib::group_total(int[2]) != 0 ||
+        lib::sum_group(readonly) != 42)
         return 12;
     return 0;
+}
+
+static int inferred_references(void)
+{
+    heap lib::Node root = {20};
+    root.next = lib::Node{42};
+    heap const lib::Node readonly = root;
+    heap const lib::Node child = lib::find(readonly);
+    heap const lib::Node recursive = lib::even_link(readonly, 1);
+    weak heap const lib::Node observer = readonly;
+    heap const lib::Node promoted = lib::promote(observer);
+    if (child.value != 42 || recursive.value != 42 || promoted.value != 20)
+        return 16;
+
+    heap lib::Node selected = lib::first_of(root, readonly);
+    heap lib::Node fresh = lib::clone(readonly);
+    heap const lib::Node either = lib::either(fresh, readonly, 1);
+    fresh.value = 21;
+    if (selected.value != 20 || either.value != 21 || readonly.value != 20)
+        return 17;
+
+    heap lib::Node last = lib::find(root);
+    root.next = nullptr;
+    last.value += 1;
+    if (last.value != 43 || child.value != 43)
+        return 18;
+
+    heap lib::Node owner = {0};
+    owner.next = lib::Node{42};
+    heap lib::Node retained = lib::find(owner);
+    owner = nullptr;
+    return retained.value == 42 ? 0 : 19;
 }
 
 export int main(void)
@@ -128,6 +162,8 @@ export int main(void)
         status = ownership();
     if (!status)
         status = groups();
+    if (!status)
+        status = inferred_references();
     if (status)
         return status;
     for (unsigned i = before; i < used; ++i)

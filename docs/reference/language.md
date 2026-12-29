@@ -350,7 +350,31 @@ heap int owner[] = observer;
 
 `heap T name` 和 `heap T name[]` 作形参时分别拥有一个对象和一组对象的引用。调用时取得一份拥有型引用，退出函数时释放。对象与调用方共享，形参变量可改为引用另一个对象。实参可以是局部引用、字段、拥有型返回值、`T{}`、`T[n]` 或 `nullptr`。从弱引用取得拥有型实参时，过期的引用得到空值。`weak heap` 形参接收观察引用。参数按现有的调用求值顺序各求值一次。组形参写 `[]`。`heap T name[n]` 和 `heap int n` 作形参会报错。单个基础值用普通形参，一组基础值用 `span T name` 或 `heap T name[]`。
 
-`heap const T` 形参接受可修改引用或只读引用。函数体只读地访问这条引用路径，返回形参或其下层引用时用 `heap const T`。例如，`heap const struct Node next(heap const struct Node node) { return node.next; }` 返回一个只读引用。省略 `const` 的 `heap` 形参要求实参可以修改。带堆形参的函数使用 CCX 直接调用，也可作为跨模块函数或方法。
+`heap const T` 形参接受可修改引用或只读引用，由函数作者承诺只读地访问这条路径。返回形参或其下层引用时用 `heap const T`。函数体试图修改对象或丢掉 `const` 时，在函数体内报错。带堆形参的函数使用 CCX 直接调用，也可跨模块调用，或用作方法。
+
+省略 `const` 的 `heap T` 和 `weak heap T` 形参按每次调用的实参决定是否只读。经形参或下层引用写入，把它们存入声明为可修改的堆字段，借用为可写的 `span`，或传给需要可修改的形参，都要求原实参可以修改。用该引用初始化受管结构体的可修改字段时也遵守这条规则。仅遍历 `foreach` 可以接受只读实参，经迭代绑定写入必须使用可修改的实参。只有声明的函数要求可修改实参。调用方希望保护对象时传入 `heap const T`，编译器会在需要可修改实参的调用处报错，并给出函数内的位置。
+
+返回形参或沿其路径取得的下层引用时，结果跟随实参。如果多个形参都可能成为来源，其中任何一个实参只读，结果就只读。新分配的结果可修改，除非返回类型显式写了 `const`。局部强引用的下层引用可以返回，函数先取得一份返回用的引用，再清理局部对象。
+
+```c
+struct Node { int value; heap Node next; };
+
+heap Node find(heap Node node) { return node.next; }
+void clear(heap Node node) { node.value = 0; }
+
+int main(void)
+{
+    heap Node root;
+    root.next = Node{42};
+    heap const Node readonly = root;
+    heap Node mutable_child = find(root);
+    heap const Node readonly_child = find(readonly);
+    clear(mutable_child);
+    return readonly_child.value;
+}
+```
+
+把 `find(readonly)` 存入可修改的堆引用，或调用 `clear(readonly)` 都会报错。仅读取对象的接口可以显式承诺 `const`，也可以省略它，让返回的引用跟随调用方。
 
 经 `heap const T`、`span const T` 和 `const` 结构体读到的堆引用也只读。比如 `node` 是只读引用时，`node.next` 能读取，`node.next.value = 1` 和 `node.next = nullptr` 都会报错。赋值的许可由左侧路径决定。复制、传参、返回、弱引用提升和借用都保留只读限制，可修改的引用可以转为只读引用。从只读路径取得的受管结构体值只能交给带 `const` 的对象或返回类型。经另一个可修改引用仍可修改同一对象。裸指针字段沿用普通 C 的访问规则。
 

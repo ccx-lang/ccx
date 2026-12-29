@@ -311,6 +311,8 @@ static Expr heap_element(Frontend *c, Expr base, Expr index, source::Location lo
     if (!root)
         root = local;
     Expr result = {element, address.value, HEAP_ELEMENT, 0, root, 0};
+    if (c->function.heap)
+        heap_project(c, result.value, base.value);
     if (base.lvalue == HEAP_ELEMENT)
         result.flags |= borrow_value(c, handle.value) << BORROW_VALUE_SHIFT;
     if (base.flags & BORROW_SLOT) {
@@ -361,6 +363,8 @@ static Expr span_element(Frontend *c, Expr view, Expr index, source::Location lo
     types::Value base = load(c, span_field(c, view, 0, loc), loc);
     Expr result = bounded_element(c, element, base, position, count, view.borrow_root, loc);
     result.flags = view.flags & ~EXPR_FLAGS_MASK;
+    if (c->function.heap)
+        heap_project(c, result.value, view.value);
     return result;
 }
 
@@ -399,6 +403,8 @@ static Expr span_subrange(Frontend *c, Expr view, Expr start, Expr count, source
     types::Value base = load(c, span_field(c, view, 0, loc), loc);
     Expr result = span_make(c, view.type, base, size, view.borrow_root, loc);
     result.flags = view.flags & ~EXPR_FLAGS_MASK;
+    if (c->function.heap)
+        heap_project(c, result.value, view.value);
     unsigned nonempty = c->new_block(loc), done = c->new_block(loc);
     c->branch(rvalue(wide, size), nonempty, done, loc, 0, (source::Location){0}, (source::Location){0});
     c->enter_block(nonempty);
@@ -472,6 +478,8 @@ static Expr postfix_tail(Frontend *c, Expr base, const char *start, source::Loca
                 Expr element = bounded_element(c, array_element(c, base.type), base.value, position,
                                                count, base.borrow_root, loc);
                 element.flags = base.flags & ~EXPR_FLAGS_MASK;
+                if (c->function.heap)
+                    heap_project(c, element.value, base.value);
                 base = element;
             } else if (heap_kind(kind(c, base.type))) {
                 if (!c->types[base.type].extent)
@@ -1087,6 +1095,8 @@ static void copy_bytes(Frontend *c, Expr dest, Expr source, unsigned size, sourc
 static void receive_record(Frontend *c, Expr dest, Expr source, source::Location loc)
 {
     unsigned alignment;
+    if (c->function.heap && dest.lvalue == HEAP_ELEMENT)
+        heap_use(c, dest, HEAP_REQUIRE_MUTABLE, loc);
     if (source.lvalue != AGGREGATE_TEMPORARY ||
         qualification(c, source.type, 0) != qualification(c, dest.type, 0))
         abi::fail(loc, "managed structure requires a matching owning return value", nullptr);
@@ -1122,6 +1132,8 @@ static void copy_object(Frontend *c, Expr dest, Expr source, source::Location lo
         abi::fail(loc, "managed structure cannot be copied", nullptr);
     if (k == C_RECORD || k == C_ARRAY) {
         unsigned i, alignment, size;
+        if (dest.lvalue == HEAP_ELEMENT && c->function.heap)
+            heap_use(c, dest, HEAP_REQUIRE_MUTABLE, loc);
         if (qualification(c, dest.type, 0) != qualification(c, source.type, 0) || !source.lvalue)
             abi::fail(loc, "aggregate copy requires a compatible object", nullptr);
         size = layout(c, dest.type, &alignment, loc);
