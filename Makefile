@@ -88,7 +88,6 @@ check: ccx build/unit
 	./build/unit
 	$(PYTHON) tests/tools/doc_links_test.py
 	$(PYTHON) tools/check_markdown.py
-	$(PYTHON) tests/tools/codex_monitor_test.py
 	$(PYTHON) tests/tools/benchmark_pair_test.py
 	$(PYTHON) tests/tools/performance_verdict_test.py
 	$(PYTHON) tests/tools/performance_build_test.py

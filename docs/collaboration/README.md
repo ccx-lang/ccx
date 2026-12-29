@@ -56,7 +56,7 @@ python3 tools/collaboration_events.py ROLE watch     # 持续打印事件，直�
 
 | 会话 | 命令 | 事件怎样到达 |
 | --- | --- | --- |
-| Codex | `ROLE watch`，由 [Codex 后台监控](../reference/codex-monitor.md)运行 | 打印，由监控送进启动它的会话 |
+| Codex | `ROLE watch`，由 `codex-monitor` 运行 | 打印，由监控送进启动它的会话 |
 | Claude Code | `ROLE watch`，由 Monitor 运行 | 打印，由 Monitor 送进会话 |
 | 其他 | 循环运行 `ROLE wait` | 在前台等到事件后打印 |
 
@@ -79,10 +79,10 @@ python3 tools/collaboration_events.py ROLE watch     # 持续打印事件，直�
 
 ### 在 Codex 启动监听
 
-从主检出启动，按所在角色使用 `implementer` 或 `lead`。每个会话启动一次：
+按 [codex-monitor 安装说明](https://github.com/ccx-lang/codex-monitor#安装)把命令放入 `PATH`。从主检出启动，按所在角色使用 `implementer` 或 `lead`。每个会话启动一次。
 
 ```sh
-python3 tools/codex_monitor.py --watch --name "GitHub 事件" -- python3 -u tools/collaboration_events.py implementer watch
+codex-monitor --watch --name "GitHub 事件" -- python3 -u tools/collaboration_events.py implementer watch
 ```
 
 启动时保存打印的停止命令 `kill -TERM PID`。工具或规则更新后，先停止旧监听，更新主检出，再在其中启动监听。事件工具读取启动时的检出和规则。工作目录或位置目录消失时，监听退出，由监控向会话送达退出通知。收到通知后，检出恢复可用时重新启动，并运行 `pending` 检查待办。后台命令的用法见[等待后台任务](implementer.md#等待后台任务)。

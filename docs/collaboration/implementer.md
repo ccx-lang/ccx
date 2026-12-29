@@ -69,10 +69,10 @@ Change record 通过后请求审核，`P` 是 PR 编号：新开的 PR 运行 `g
 
 ## 等待后台任务
 
-Codex 会话用 [通用监控](../reference/codex-monitor.md)运行后台门禁。`--name` 写明任务及结束后的下一步。按主机的排队约定，把 `cpu run --` 连同任务放在被监控命令的位置。有后台任务完成通知的其他会话可使用自己的通知。
+Codex 会话用 `codex-monitor` 运行后台门禁。安装方法见 [codex-monitor 的 README](https://github.com/ccx-lang/codex-monitor#安装)。`--name` 写明任务及结束后的下一步。按主机的排队约定，把 `cpu run --` 连同任务放在被监控命令的位置。有后台任务完成通知的其他会话可使用自己的通知。
 
 ```sh
-python3 tools/codex_monitor.py --name "本机门禁，通过后提交" --stop-grace 45 -- COMMAND
+codex-monitor --name "本机门禁，通过后提交" --stop-grace 45 -- COMMAND
 ```
 
 收到退出通知后读取其中的命令日志。退出状态为 0 时核对验收结果并继续。失败时定位原因，修正后重跑。命令尚未运行时查明原因，恢复运行条件后再启动。工作目录消失时等检出恢复，再检查待办和中断命令的结果。

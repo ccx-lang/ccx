@@ -10,7 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
+import select
 import signal
 import subprocess
 import sys
@@ -905,6 +905,7 @@ class ActionTest(Events):
         self.assertIn("status:review", head)
         expected = expected_steps("lead")
         self.assertEqual(steps, f"{expected['review']}\n{expected['watch-next']}\n")
+        self.assertEqual(out.mock_calls, [mock.call.write(head + "\n" + steps), mock.call.flush()])
 
     def test_only_the_lead_sees_an_external_accounts_comment(self):
         self.github.comments = [comment(1, 7, "角色：主管\n\n外部评论。", login="outside")]
@@ -1014,7 +1015,7 @@ class ActionTest(Events):
 
 
 class ListenerProcessTest(Events):
-    """Run the ordinary listener with local GitHub and Codex substitutes."""
+    """Run the ordinary listener with a local GitHub substitute."""
 
     def setUp(self):
         super().setUp()
@@ -1042,7 +1043,7 @@ print(json.dumps([payload]))
 
     def stub(self, name, body):
         file = self.bin / name
-        file.write_text(f"#!{sys.executable}\nimport json, os, sys\nfrom pathlib import Path\n" + body)
+        file.write_text(f"#!{sys.executable}\nimport json, sys\nfrom pathlib import Path\n" + body)
         file.chmod(0o700)
 
     def publish(self, issues=(), comments=()):
@@ -1082,57 +1083,26 @@ print(json.dumps([payload]))
                     process.terminate()
                 process.communicate(timeout=10)
 
-    def test_monitor_delivers_event_and_steps_once_after_queue_failure(self):
-        attempts = self.directory / "attempts"
-        delivered = self.directory / "delivered"
-        release = self.directory / "release"
-        self.stub("codex", r'''
-assert sys.argv[1:4] == ["queue", "--thread=test-thread", "--resume"], sys.argv
-data = sys.argv[sys.argv.index("--message") + 1]
-encoded = json.dumps(json.loads(data.split("\n", 1)[1])) + "\n"
-with Path(ATTEMPTS).open("a") as log:
-    log.write(encoded)
-if not Path(RELEASE).exists():
-    sys.exit(1)
-with Path(DELIVERED).open("a") as log:
-    log.write(encoded)
-'''.replace("ATTEMPTS", repr(str(attempts))).replace("DELIVERED", repr(str(delivered)))
-           .replace("RELEASE", repr(str(release))))
-
-        def records(path):
-            if not path.exists():
-                return []
-            return [json.loads(line) for line in path.read_text().splitlines(keepends=True) if line.endswith("\n")]
-
+    def test_watch_flushes_only_actionable_output_while_running(self):
         self.prime(self.state)
         self.publish([issue(7, ["status:ready"]), issue(8, ["status:approved"], pull=True),
                       issue(9, ["status:changes"])],
                      [comment(11, 7, "角色：审核\n等裁决")])
-        monitor = events.ROOT / "tools" / "codex_monitor.py"
-        command = [sys.executable, str(monitor), "--foreground", "--watch", "--stop-grace", "1", "--",
-                   *self.command("watch", self.state)]
-        with subprocess.Popen(command, cwd=self.directory, env=self.env,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
-            try:
-                first = self.until(lambda: records(attempts), "monitor did not try to deliver")[0]
-                self.assertFalse(delivered.exists())
-                release.touch()
-                sent, = self.until(lambda: records(delivered), "event was not delivered after retry")
-                self.assertEqual(first, sent)
-                steps = expected_steps("implementer")
-                self.assertEqual(sent["lines"], [f"#7 issue labeled status:ready: Task https://github.com/{REPO}/issues/7",
-                                                 *steps["ready"].splitlines(), *steps["watch-next"].splitlines()])
-                self.assertEqual(records(attempts)[0], records(attempts)[1])
-                process.terminate()
-                _, stderr = process.communicate(timeout=10)
-                self.assertEqual(process.returncode, 143, stderr)
-                self.assertEqual([event["event"] for event in records(delivered)], ["stdout", "stopped"])
-            finally:
-                release.touch()
-                if process.poll() is None:
-                    process.kill()
-                for event in records(attempts)[:1]:
-                    shutil.rmtree(Path(event["log"]).parent)
+        steps = expected_steps("implementer")
+        expected = (f"#7 issue labeled status:ready: Task https://github.com/{REPO}/issues/7\n"
+                    f"{steps['ready']}\n{steps['watch-next']}\n").encode()
+        with self.foreground("watch", self.state) as process:
+            output = bytearray()
+            deadline = time.monotonic() + 8
+            while len(output) < len(expected):
+                remaining = max(0, deadline - time.monotonic())
+                ready, _, _ = select.select([process.stdout], [], [], remaining)
+                self.assertTrue(ready, "watch did not flush its output")
+                chunk = os.read(process.stdout.fileno(), 16384)
+                self.assertTrue(chunk, "watch exited before reporting the event")
+                output.extend(chunk)
+            self.assertEqual(output, expected)
+            self.assertIsNone(process.poll())
         self.prime(self.state)
 
     def test_two_foreground_listeners_cannot_share_a_position(self):
