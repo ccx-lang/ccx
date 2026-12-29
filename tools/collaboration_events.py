@@ -513,35 +513,57 @@ def codex_message(role, notices, actions):
     return "\n\n".join([*blocks, actions["codex-next"]])
 
 
-def queue_message(codex, thread, message):
+def queue_message(codex, thread, message, *, start_new_session=False):
     command = [codex, "queue", "--thread", thread, "--message", message]
     try:
-        result = subprocess.run(command, capture_output=True, text=True, timeout=30)
+        # Queue diagnostics can contain the thread identifier or message.
+        result = subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30,
+                                start_new_session=start_new_session)
     except (OSError, subprocess.TimeoutExpired) as error:
         # TimeoutExpired includes the original command, including the entire queued message.
         raise DeliveryError(f"codex queue: {type(error).__name__}") from error
     if result.returncode:
-        raise DeliveryError(f"codex queue exited {result.returncode}: {result.stderr.strip()[:300]}")
+        raise DeliveryError(f"codex queue exited with status {result.returncode}")
+
+
+def signal_background_group(child, signum):
+    """Send a signal and report whether the child's process group may still exist."""
+    for _ in range(2):
+        try:
+            os.killpg(child.pid, signum)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            # Darwin can return EPERM while the group has only unreaped processes.
+            # Reap the leader if it exited and retry without assuming the group is gone.
+            child.poll()
+    return True
 
 
 def stop_background_command(child, signum):
     """Allow the group to clean up, then kill any members still running."""
-    try:
-        os.killpg(child.pid, signum)
-        deadline = time.monotonic() + 2
+    if signal_background_group(child, signum):
+        deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
             child.poll()
-            os.killpg(child.pid, 0)
+            if not signal_background_group(child, 0):
+                break
             time.sleep(0.05)
-        os.killpg(child.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
+        else:
+            signal_background_group(child, signal.SIGKILL)
     return child.wait()
 
 
-def run_background(command):
+def run_background(command, steps):
     # Take only the basename and limit its characters so argv cannot inject log or message lines.
     name = re.sub(r"[^A-Za-z0-9._+-]", "?", os.path.basename(command[0]))[:80] or "command"
+    thread = os.environ.get("CODEX_THREAD_ID")
+    codex = shutil.which("codex") if thread else None
+    if not codex:
+        reason = "codex was not found on PATH" if thread else "CODEX_THREAD_ID is missing"
+        print(f"collaboration events: cannot notify Codex: {reason}", file=sys.stderr)
+
     interrupted = None
 
     def interrupt(signum, _frame):
@@ -550,7 +572,9 @@ def run_background(command):
             interrupted = signum
 
     # Record interrupts during startup too, when the child's PID is not yet available.
-    signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+    signals = (signal.SIGINT, signal.SIGTERM)
+    if signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:
+        signals += (signal.SIGHUP,)
     previous = {signum: signal.signal(signum, interrupt) for signum in signals}
     started = time.monotonic()
     try:
@@ -568,26 +592,19 @@ def run_background(command):
                     pass
             if interrupted is not None:
                 status = stop_background_command(child, interrupted)
+        if codex:
+            elapsed = time.monotonic() - started
+            result = f"{128 - status} ({signal.Signals(-status).name})" if status < 0 else str(status)
+            action = "background-success" if status == 0 else "background-failure"
+            message = f"后台命令 `{name}` 已结束，退出状态 {result}，耗时 {elapsed:.1f} 秒。\n\n{steps[action]}"
+            try:
+                queue_message(codex, thread, message, start_new_session=True)
+            except DeliveryError as error:
+                print(f"collaboration events: could not notify Codex: {error}", file=sys.stderr)
+        return 128 - status if status < 0 else status
     finally:
         for signum, handler in previous.items():
             signal.signal(signum, handler)
-
-    elapsed = time.monotonic() - started
-    result = f"{128 - status} ({signal.Signals(-status).name})" if status < 0 else str(status)
-    try:
-        thread = os.environ.get("CODEX_THREAD_ID")
-        if not thread:
-            raise DeliveryError("CODEX_THREAD_ID is missing")
-        codex = shutil.which("codex")
-        if not codex:
-            raise DeliveryError("codex was not found on PATH")
-        steps = read_actions(ROLES["implementer"])
-        action = "background-success" if status == 0 else "background-failure"
-        message = f"后台命令 `{name}` 已结束，退出状态 {result}，耗时 {elapsed:.1f} 秒。\n\n{steps[action]}"
-        queue_message(codex, thread, message)
-    except (OSError, RuntimeError, ValueError) as error:
-        print(f"collaboration events: could not notify Codex: {error}", file=sys.stderr)
-    return 128 - status if status < 0 else status
 
 
 class CodexDelivery:
@@ -909,15 +926,15 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.idle < 0:
         parser.error("--idle must be nonnegative")
-    if args.command == "run":
-        if args.role != "implementer" or not args.codex or not command:
-            parser.error("use implementer run --codex -- COMMAND")
-        return run_background(command)
-    if args.codex and args.command != "watch":
+    if args.command == "run" and (args.role != "implementer" or not args.codex or not command):
+        parser.error("use implementer run --codex -- COMMAND")
+    if args.codex and args.command not in ("watch", "run"):
         parser.error("--codex is only valid with watch or implementer run")
     role = ROLES[args.role]
     thread = os.environ.get("CODEX_THREAD_ID")
     try:
+        if args.command == "run":
+            return run_background(command, read_actions(role))
         plain_watch_in_codex = args.command == "watch" and thread and not args.codex
         codex = require_codex(role.name, thread) if args.codex and args.worker is None else None
         repo = args.repo or (None if plain_watch_in_codex else default_repo())

@@ -69,10 +69,10 @@ Change record 通过后请求审核，`P` 是 PR 编号：新开的 PR 运行 `g
 
 ## 等待后台任务
 
-Codex 会话把后台门禁放在 `implementer run --codex` 内，任务结束后会收到通知。需要排队时，把排队命令放在通知命令里面，排队失败也会通知。有后台任务完成通知的会话可以直接使用自己的通知。
+Codex 会话把后台门禁放在 `implementer run --codex` 内，任务结束后会收到通知。按主机上的排队约定，把排队命令连同任务一起放在 `COMMAND` 的位置，排队失败也会通知。有后台任务完成通知的会话可以直接使用自己的通知。
 
 ```sh
-python3 tools/collaboration_events.py implementer run --codex -- cpu run -- make quality
+python3 tools/collaboration_events.py implementer run --codex -- COMMAND
 ```
 
 <!-- steps: background-success -->
@@ -80,7 +80,7 @@ python3 tools/collaboration_events.py implementer run --codex -- cpu run -- make
 <!-- /steps -->
 
 <!-- steps: background-failure -->
-读取后台任务的日志，定位失败原因，修正后按当前事项的验收要求继续。退出状态 75 表示排队命令未运行，稍后重新排队。
+读取后台任务的日志，定位失败原因，修正后按当前事项的验收要求继续。任务未运行时，查明原因，稍后重新启动。
 <!-- /steps -->
 
 ## 提交之后
