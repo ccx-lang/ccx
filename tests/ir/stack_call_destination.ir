@@ -1,0 +1,32 @@
+ir 1
+target riscv64-linux-lp64
+
+func @triple(%first: i64, %second: i64, %third: i64) -> byval(24, 8) {
+entry:
+  %object = alloc 24, 8
+  store i64 %object, %first, align 8
+  %middle = ptradd %object, 8
+  store i64 %middle, %second, align 8
+  %tail = ptradd %object, 16
+  store i64 %tail, %third, align 8
+  ret %object
+}
+
+func @main() -> i32 {
+entry:
+  %object = alloc 32, 8
+  %other = alloc 32, 8
+  %initial = ptradd %object, 8
+  store i64 %initial, 0, align 8
+  %destination = ptradd %object, 8
+  %decoy = ptradd %other, 8
+  store i64 %decoy, -1, align 8
+  call byval(24, 8) %destination, @triple(42, 17, 19)
+  %value = load i64 %initial, align 8
+  %kept = load i64 %decoy, align 8
+  %correct = cmp eq i64 %value, 42
+  %untouched = cmp eq i64 %kept, -1
+  %ok = and.i32 %correct, %untouched
+  %answer = mul.wrap.i32 %ok, 42
+  ret %answer
+}

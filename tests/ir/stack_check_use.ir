@@ -1,0 +1,16 @@
+ir 1
+target riscv64-linux-lp64
+
+func @checked_value(%input: i32) -> i32 {
+entry:
+  %bounded = and.i32 %input, 7
+  %answer = add.wrap.i32 %input, 37
+  check.range i32 %bounded, 0, 7
+  ret %answer
+}
+
+func @main() -> i32 {
+entry:
+  %answer = call i32 @checked_value(5)
+  ret %answer
+}
