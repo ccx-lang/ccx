@@ -52,19 +52,18 @@
 python3 tools/collaboration_events.py ROLE pending   # 列出现在等待本角色处理的 Issue 和 PR
 python3 tools/collaboration_events.py ROLE wait      # 等到有事件时打印事件并退出
 python3 tools/collaboration_events.py ROLE watch     # 持续打印事件，直到被停止
-python3 tools/collaboration_events.py ROLE watch --codex   # 把需要处理的事件送进当前的 Codex 会话
 ```
 
 | 会话 | 命令 | 事件怎样到达 |
 | --- | --- | --- |
-| Codex | `ROLE watch --codex` | 用 `codex queue` 送进启动它的会话 |
+| Codex | `ROLE watch`，由 `codex-monitor` 运行 | 打印，由监控送进启动它的会话 |
 | Claude Code | `ROLE watch`，由 Monitor 运行 | 打印，由 Monitor 送进会话 |
 | 其他 | 循环运行 `ROLE wait` | 在前台等到事件后打印 |
 
 | 角色 | 报告的事件 | `pending` 列出 |
 | --- | --- | --- |
-| 实现者 | 加上 `status:ready`、`status:changes`、`status:approved` 或 `status:blocked`；PR 合并或关闭；Issue 关闭；共用账号下其他角色及维护者的评论和审核。PR 只限带有效实现者签名的 PR | 自己的 PR 中带 `status:changes` 的；带 `status:ready` 或 `status:in-progress` 的 Issue；带 `status:blocked` 的 Issue 和自己的 PR；自己负责事项上的新评论 |
-| 主管 | 加上 `status:in-progress`、`status:review` 或 `status:blocked`；其他角色新开的 PR；PR 合并或关闭；Issue 关闭；其他角色、维护者及外部账号的评论和审核 | 带 `status:review` 或 `status:approved` 的 PR；带 `status:blocked` 的 Issue 和 PR |
+| 实现者 | 加上 `status:ready`、`status:changes` 或 `status:blocked`；PR 合并或关闭；Issue 关闭；共用账号下其他角色及维护者的评论和审核。PR 只限带有效实现者签名的 PR | 自己的 PR 中带 `status:changes` 的；带 `status:ready` 或 `status:in-progress` 的 Issue；带 `status:blocked` 的 Issue 和自己的 PR；自己负责事项上的新评论 |
+| 主管 | 加上 `status:review` 或 `status:blocked`；PR 合并或关闭；Issue 关闭；其他角色、维护者及外部账号的评论和审核 | 带 `status:review` 或 `status:approved` 的 PR；带 `status:blocked` 的 Issue 和 PR |
 
 - 每个角色只听通常由其他角色设置的标签，所以实现者领取和提交审核、主管排期和放行都不会报回给自己。主管在自己的 PR 上设置 `status:review` 或 `status:blocked` 时仍会收到。`status:blocked` 两个角色都会设置，所以双方都会收到。
 - 标签按相邻两次轮询的差别判断：去掉标签不算事件，一个轮询间隔内加上又去掉的标签也不会报告。
@@ -74,14 +73,25 @@ python3 tools/collaboration_events.py ROLE watch --codex   # 把需要处理的�
 - `implementer pending` 还检查正在实现的 Issue、已回复过的受阻 Issue 及自己开放的 PR。每个事项只列出该事项上最后一次实现者回复之后的其他角色和维护者评论。代码提交和事件位置文件都不参与这个判断。查询时机见[实现与提交](implementer.md#实现与提交)。
 - 工具把每个角色读到的位置记在 Git 公共目录下的 `ccx-collaboration/ROLE.json`，同一仓库的各工作树共用，下次运行时报告期间发生的事件。第一次运行只记录位置，已有的状态和此前发生的事件都不报告。`wait` 报出的事件如果没处理完会话就中断了，下次不会再报。所以会话开始时先运行 `pending`。
 - `wait` 收到事件或提示后以状态 0 退出。加 `--timeout SECONDS` 时，到时限仍没有事件就以状态 3 退出，再运行一次即可；运行命令的时长有限制时使用。连续 5 次查询 GitHub 失败时以状态 2 退出。`watch` 遇到连续 5 次失败时打印一行说明，然后继续重试。
-- `watch --codex` 启动监听后打印进程号和日志路径，启动命令随即返回。监听从位置文件旁的程序、规则文档和启用的空闲提示副本运行，启动它的工作树删除后仍可使用。工具或规则更新后，重新运行同一命令换成新的副本。位置文件所在的目录被删除后，监听自行退出。显式指定 `--state` 时，把文件放在持续存在的目录。它需要 `CODEX_THREAD_ID` 和支持 `queue` 的 Codex，否则改用前台的 `wait`。Codex 会话运行 `watch` 时须加 `--codex`。
-- Codex 监听每次轮询最多送一条消息。GitHub 事件只带种类、编号、链接和本地规则步骤，空闲提示取自本地文档。不送的事件：实现者的 `status:approved`、用错的标签，以及带 `角色：审核` 签名的评论和审核，审核意见等 `status:changes` 到达时一起处理；主管的 `status:in-progress`、新开的 PR 和用错的标签。GitHub 事件送达失败时保留待送批次和位置并重试，已经处理过的事件可能再次送达。空闲提示送达失败时保留位置，下次轮询先查询事件，再判断是否提示。连续 5 次查询失败时送一条提醒，详情见本地日志。
-- 同一位置文件同时只由一个监听使用。后启动的 `watch --codex` 会接管旧 Codex 监听。Codex 监听运行时，`wait` 和普通 `watch` 报出接收事件的会话后退出。普通 `wait` 或 `watch` 运行时，`watch --codex` 提示先停止它。`pending` 可同时运行。
+- `watch` 和 `wait` 都过滤用错的标签。实现者的 `status:approved` 和审核者签名的单条意见、审核总结由主管处理，需修改时通过 `status:changes` 通知实现者。主管只在 PR 请求审核时收到通知，实现者领取任务和打开草稿 PR 时无需处理。
+- 同一个位置文件同时只由一个监听使用。后启动的 `watch` 或 `wait` 会报错并指出占用者的 PID。`pending` 可同时运行。
 - 默认每 60 秒查询一次，可用 `--interval` 调整。两个角色默认使用各自的位置文件。需要独立监听时，用 `--state FILE` 给每个进程指定不同的位置文件。`--repo OWNER/NAME` 指定仓库，默认取当前检出的仓库。
 
-### 后台命令完成通知
+### 在 Codex 启动监听
 
-实现者在 Codex 会话里用 `implementer run --codex -- COMMAND` 运行后台门禁，见[等待后台任务](implementer.md#等待后台任务)。工具保留命令的输出和退出状态，命令无法启动或被信号结束时也送一条通知。通知包含命令的简短名称、退出状态、耗时和实现者文档中的后续步骤。送达失败时在标准错误上说明，命令的退出状态照常返回。启动前校验通知中的处理步骤，缺少 Codex 或会话编号时会在启动前提醒。用 `SIGTERM` 中断时，工具将信号转发给内层进程组，最多给 10 秒清理，再强制结束仍在运行的组成员。用 `SIGKILL` 结束通知命令会让内层任务继续运行，也不会送达通知。
+按 [codex-monitor 安装说明](https://github.com/ccx-lang/codex-monitor#安装)把命令放入 `PATH`。从主检出启动，按所在角色使用 `implementer` 或 `lead`。每个会话启动一次。
+
+```sh
+codex-monitor --watch --name "GitHub 事件" -- python3 -u tools/collaboration_events.py implementer watch
+```
+
+启动时保存打印的停止命令 `kill -TERM PID`。工具或规则更新后，先停止旧监听，更新主检出，再在其中启动监听。事件工具读取启动时的检出和规则。
+
+- 收到 `stopped` 通知表示主动停止，无需因这条通知重启。
+- 收到退出状态 2 时先读命令日志。日志指出位置文件被占用时，按其中的 PID 确认占用者是否属于本会话。占用者是本会话的监听时继续使用它。其他会话占用时使用独立的位置文件，或等占用者退出后再启动。
+- 其他意外退出先读命令日志，排除原因后在主检出重启并运行 `pending` 检查待办。工作目录或位置目录不可用时，等目录恢复再重启。
+
+后台命令的用法见[等待后台任务](implementer.md#等待后台任务)。
 
 ## 与 main 同步
 

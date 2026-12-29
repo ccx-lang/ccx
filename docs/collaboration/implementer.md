@@ -24,7 +24,8 @@ Issue 带子任务列表时，从第一个未勾选且没有开放 PR 的子任�
 ## 实现与提交
 
 <!-- steps: implement -->
-还没有分支时，从最新的 `main` 建自己的工作树和分支，分支名用 `<type>/<主题>`，例如 `perf/target-rule-index`。Codex 会话随后在新的工作树中运行一次 `python3 tools/collaboration_events.py implementer watch --codex`，让监听使用最新的工具和规则。按 AGENTS.md 实现和测试。在 macOS 上开发、用 Linux 虚拟机或容器运行完整门禁时，用 `python3 tools/local_quality.py` 验证同一份暂存内容。配置与运行方法见 `docs/design/compiler.md` 的「在 macOS 上使用 Linux 环境」。除只改 Markdown 的提交外，每个提交都这样做，修正审核意见时也一样。带上性能记录、变更片段和文档。途中发现与本任务无关的问题时，按 `docs/collaboration/implementer.md` 的「反馈发现的问题」写进当前 Issue 的评论。
+还没有分支时，从最新的 `main` 建自己的工作树和分支，分支名用 `<type>/<主题>`，例如 `perf/target-rule-index`。Codex 会话若还没有运行监听，在主检出运行 `codex-monitor --watch --name "GitHub 事件" -- python3 -u tools/collaboration_events.py implementer watch`。
+按 AGENTS.md 实现和测试。在 macOS 上开发、用 Linux 虚拟机或容器运行完整门禁时，用 `python3 tools/local_quality.py` 验证同一份暂存内容。配置与运行方法见 `docs/design/compiler.md` 的「在 macOS 上使用 Linux 环境」。除只改 Markdown 的提交外，每个提交都这样做，修正审核意见时也一样。带上性能记录、变更片段和文档。途中发现与本任务无关的问题时，按 `docs/collaboration/implementer.md` 的「反馈发现的问题」写进当前 Issue 的评论。
 <!-- /steps -->
 
 <!-- steps: check-comments -->
@@ -69,34 +70,25 @@ Change record 通过后请求审核，`P` 是 PR 编号：新开的 PR 运行 `g
 
 ## 等待后台任务
 
-Codex 会话把后台门禁放在 `implementer run --codex` 内，任务结束后会收到通知。按主机上的排队约定，把排队命令连同任务一起放在 `COMMAND` 的位置，排队失败也会通知。有后台任务完成通知的会话可以直接使用自己的通知。
+Codex 会话用 `codex-monitor` 运行后台门禁。安装方法见 [codex-monitor 的 README](https://github.com/ccx-lang/codex-monitor#安装)。`--name` 写明任务及结束后的下一步。按主机的排队约定，把 `cpu run --` 连同任务放在被监控命令的位置。有后台任务完成通知的其他会话可使用自己的通知。
 
 ```sh
-python3 tools/collaboration_events.py implementer run --codex -- COMMAND
+codex-monitor --name "本机门禁，通过后提交" --stop-grace 45 -- COMMAND
 ```
 
-<!-- steps: background-success -->
-读取后台任务的日志，核对结果，按当前事项的验收要求继续下一步。
-<!-- /steps -->
-
-<!-- steps: background-failure -->
-读取后台任务的日志，定位失败原因，修正后按当前事项的验收要求继续。任务未运行时，查明原因，稍后重新启动。
-<!-- /steps -->
+收到退出通知后读取其中的命令日志。退出状态为 0 时核对验收结果并继续。失败时定位原因，修正后重跑。命令尚未运行时查明原因，恢复运行条件后再启动。工作目录消失时等检出恢复，再检查待办和中断命令的结果。
 
 ## 提交之后
 
 <!-- steps: wait-next -->
 手上的事都处理完后，PR 标上 `status:review` 后也一样，保持接收事件：
-- Codex 会话运行 `python3 tools/collaboration_events.py implementer watch --codex`，然后可以结束回合，新的事件会作为消息送进会话。每个会话启动一次，重复运行时新的监听接管旧的。
+- Codex 会话若还没有运行监听，在主检出运行 `codex-monitor --watch --name "GitHub 事件" -- python3 -u tools/collaboration_events.py implementer watch`。监听启动后可以结束回合，新事件会作为消息送进会话。
 - 其他会话不结束工作，循环运行 `python3 tools/collaboration_events.py implementer wait`，收到事件就按附带的步骤处理，处理完再运行。
 <!-- /steps -->
 
 <!-- steps: watch-next -->
-处理完后继续接收 `implementer watch` 的输出，它到期或停止后重新启动。
-<!-- /steps -->
-
-<!-- steps: codex-next -->
-已经处理过的事件不用重复处理。处理完后可以结束回合，之后的事件会作为新消息送来。
+Codex 会话处理完后可以结束回合，新事件会作为消息送进会话。已处理过的事件不用重复处理。监听退出时，按 `docs/collaboration/README.md` 的「在 Codex 启动监听」判断是否需要重启。需要重启且没有监听在运行时，在主检出运行 `codex-monitor --watch --name "GitHub 事件" -- python3 -u tools/collaboration_events.py implementer watch`。
+其他会话处理完后继续接收 `implementer watch` 的输出，到期后重新启动。
 <!-- /steps -->
 
 <!-- steps: approved -->

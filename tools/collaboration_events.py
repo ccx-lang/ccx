@@ -10,11 +10,11 @@ implementer follows only the pull requests that it signed.
 
 `wait` polls until at least one event arrives, prints the events and exits, so that an agent without
 background notifications runs it again after handling them. `watch` prints events as they arrive
-until it is stopped, and `watch --codex` queues events into an existing Codex session. The lead
+until it is stopped. The lead
 also gets rotating prompts from docs/collaboration/idle-prompts.md during a period without events.
 `pending` prints the issues and pull requests that wait on the role now. Run it
 when a session starts: an event that an earlier session received but did not handle is not reported
-again. `implementer run --codex -- COMMAND` runs a background command and queues its outcome.
+again.
 
 Each role keeps its position under the Git common directory, so a later run reports what happened
 in between and the worktrees of one repository share it. The first run only records the position,
@@ -24,16 +24,11 @@ import argparse
 from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-import errno
 import fcntl
-from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import re
-import select
-import shutil
-import signal
 import subprocess
 import sys
 import time
@@ -100,14 +95,13 @@ class Notice:
     line: str
     action: str
     external_author: Optional[str] = None
-    delivery_line: Optional[str] = None
     reviewer: bool = False
 
 
 def item_notice(number, event, entry, action):
     subject = f"#{number} {event}"
     url = entry["html_url"]
-    return Notice(f"{subject}: {entry['title']} {url}", action, delivery_line=f"{subject} {url}")
+    return Notice(f"{subject}: {entry['title']} {url}", action)
 
 
 def read_step_fragments(path):
@@ -144,11 +138,11 @@ def read_actions(role, root=ROOT):
     """Load and validate the role's steps before reading or advancing the event position."""
     path = root / "docs" / "collaboration" / f"{role.name}.md"
     fragments = read_step_fragments(path)
-    required = {"issue-closed", "pull-ended", "comment", "label-mismatch", "wait-next", "watch-next", "codex-next"}
+    required = {"issue-closed", "pull-ended", "comment", "label-mismatch", "wait-next", "watch-next"}
     required.update(label.removeprefix("status:") for label in role.labels)
     required.update(label.removeprefix("status:") for label, _ in role.pending)
     if role.own_pulls_only:
-        required.update({"pending-comment", "background-success", "background-failure"})
+        required.add("pending-comment")
     else:
         required.update({"pull-opened", "review-changes", "review-passed", "external-comment", "idle"})
     recipes = {action: ACTION_STEPS[role.name].get(action, (action,)) for action in required}
@@ -267,9 +261,8 @@ def comment_notice(role, account, number, what, entry, inherited=None, pending=F
         if len(lines) > 1 and lines[0].strip() == "角色：审核":
             action = {"结论：通过": "review-passed", "结论：需修改": "review-changes"}.get(lines[1].strip(), action)
     url = entry["html_url"]
-    delivery_kind = what if action == "comment" else action
     return Notice(f"#{number} {what} [{signature}] {text} {url}", action, author,
-                  f"#{number} {delivery_kind} {url}", signature.startswith("角色：审核"))
+                  reviewer=signature.startswith("角色：审核"))
 
 
 class Watcher:
@@ -285,9 +278,8 @@ class Watcher:
         self.idle = idle if role.name == "lead" else 0
         self.prompts = read_idle_prompts(ROOT / IDLE_PROMPTS) if self.idle else []
 
-    def poll(self, before_save=None):
-        """Return new events and advance the position. Run delivery before committing an updated
-        position so that failure leaves the same events available on the next poll."""
+    def poll(self):
+        """Return new events and advance the position after a complete poll."""
         started = self.clock()
         self.account = github_account(self.api)
         if not self.state_path.exists():
@@ -297,8 +289,7 @@ class Watcher:
             self.append_idle_notice([], state)
             self.save(state)
             return []
-        previous = self.state_path.read_bytes()
-        state = json.loads(previous)
+        state = json.loads(self.state_path.read_bytes())
         since = max(earlier(state["since"], OVERLAP), state.get("floor", ""))
         seen = set(state["seen"])
         notices = []
@@ -352,8 +343,6 @@ class Watcher:
                 raise ValueError(f"missing event action {notice.action!r} for {self.role.name}")
         state["since"] = started
         state["seen"] = state["seen"][-SEEN:]
-        if before_save is not None:
-            before_save(notices, state, sha256(previous).hexdigest())
         self.save(state)
         return notices
 
@@ -383,7 +372,7 @@ class Watcher:
             idle.update(last=key, last_at=checked)
             seconds = int((now - datetime.strptime(idle["since"], FORMAT)).total_seconds())
             message = f"主管已连续 {seconds} 秒没有收到事件。\n\n{key[0]}\n\n{text}"
-            notices.append(Notice(message, "idle", delivery_line=message))
+            notices.append(Notice(message, "idle"))
             break
 
     def item_events(self, entry, items, since, seen, order):
@@ -430,7 +419,6 @@ class Watcher:
         return [notice] if notice else []
 
     def save(self, state):
-        self.state_path.parent.mkdir(parents=True, exist_ok=True)
         write_json(self.state_path, state)
 
 
@@ -440,6 +428,13 @@ def write_json(path, data):
     temporary.replace(path)
 
 
+def actionable_notices(watcher):
+    ignored = {"label-mismatch"}
+    ignored.update(("approved",) if watcher.role.own_pulls_only else ("in-progress", "pull-opened"))
+    return [notice for notice in watcher.poll()
+            if notice.action not in ignored and not (watcher.role.own_pulls_only and notice.reviewer)]
+
+
 def wait(watcher, interval, timeout=None, sleep=time.sleep, out=sys.stdout, err=sys.stderr):
     """Poll until there is a notice. Return 0 after notices, TIMED_OUT when `timeout`
     seconds pass without any, and FAILED after FAILURES polls in a row fail."""
@@ -447,7 +442,7 @@ def wait(watcher, interval, timeout=None, sleep=time.sleep, out=sys.stdout, err=
     failures = 0
     while True:
         try:
-            notices = watcher.poll()
+            notices = actionable_notices(watcher)
             failures = 0
         except Exception as error:  # Network and API errors are retried at the next poll.
             failures += 1
@@ -471,10 +466,15 @@ def watch(watcher, interval, sleep=time.sleep, out=sys.stdout, err=sys.stderr, p
     a listener does not mistake a broken connection for a quiet repository."""
     failures = 0
     count = 0
+    directory = Path.cwd()
     while polls is None or count < polls:
+        if not directory.is_dir() or not watcher.state_path.parent.is_dir():
+            print("watch: working directory or position directory is unavailable; stopping",
+                  file=err, flush=True)
+            return FAILED
         count += 1
         try:
-            notices = watcher.poll()
+            notices = actionable_notices(watcher)
             failures = 0
         except Exception as error:  # Network and API errors are retried at the next poll.
             failures += 1
@@ -488,353 +488,22 @@ def watch(watcher, interval, sleep=time.sleep, out=sys.stdout, err=sys.stderr, p
             sleep(interval)
 
 
-class DeliveryError(RuntimeError):
-    """The poll reached Codex but its message was not accepted."""
-
-
-class ListenerStopped(Exception):
-    """The listener was asked to hand the position to another session."""
-
-
-def codex_message(role, notices, actions):
-    ignored = {"label-mismatch"}
-    ignored.update(("approved",) if role.own_pulls_only else ("in-progress", "pull-opened"))
-    blocks = []
-    for notice in notices:
-        if notice.action in ignored or (role.own_pulls_only and notice.reviewer):
-            continue
-        if notice.delivery_line is None:
-            raise ValueError(f"missing delivery header for {notice.action!r}")
-        # GitHub events use only their kind, number and URL. Idle notices come from the local
-        # prompt document.
-        blocks.append(f"{notice.delivery_line}\n{actions[notice.action]}")
-    if not blocks:
-        return None
-    return "\n\n".join([*blocks, actions["codex-next"]])
-
-
-def queue_message(codex, thread, message, *, start_new_session=False):
-    command = [codex, "queue", "--thread", thread, "--message", message]
-    try:
-        # Queue diagnostics can contain the thread identifier or message.
-        result = subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30,
-                                start_new_session=start_new_session)
-    except (OSError, subprocess.TimeoutExpired) as error:
-        # TimeoutExpired includes the original command, including the entire queued message.
-        raise DeliveryError(f"codex queue: {type(error).__name__}") from error
-    if result.returncode:
-        raise DeliveryError(f"codex queue exited with status {result.returncode}")
-
-
-def signal_background_group(child, signum):
-    """Send a signal and report whether the child's process group may still exist."""
-    for _ in range(2):
-        try:
-            os.killpg(child.pid, signum)
-            return True
-        except ProcessLookupError:
-            return False
-        except PermissionError:
-            # Darwin can return EPERM while the group has only unreaped processes.
-            # Reap the leader if it exited and retry without assuming the group is gone.
-            child.poll()
-    return True
-
-
-def stop_background_command(child, signum):
-    """Allow the group to clean up, then kill any members still running."""
-    if signal_background_group(child, signum):
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            child.poll()
-            if not signal_background_group(child, 0):
-                break
-            time.sleep(0.05)
-        else:
-            signal_background_group(child, signal.SIGKILL)
-    return child.wait()
-
-
-def run_background(command, steps):
-    # Take only the basename and limit its characters so argv cannot inject log or message lines.
-    name = re.sub(r"[^A-Za-z0-9._+-]", "?", os.path.basename(command[0]))[:80] or "command"
-    thread = os.environ.get("CODEX_THREAD_ID")
-    codex = shutil.which("codex") if thread else None
-    if not codex:
-        reason = "codex was not found on PATH" if thread else "CODEX_THREAD_ID is missing"
-        print(f"collaboration events: cannot notify Codex: {reason}", file=sys.stderr)
-
-    interrupted = None
-
-    def interrupt(signum, _frame):
-        nonlocal interrupted
-        if interrupted is None:
-            interrupted = signum
-
-    # Record interrupts during startup too, when the child's PID is not yet available.
-    signals = (signal.SIGINT, signal.SIGTERM)
-    if signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:
-        signals += (signal.SIGHUP,)
-    previous = {signum: signal.signal(signum, interrupt) for signum in signals}
-    started = time.monotonic()
-    try:
-        try:
-            child = subprocess.Popen(command, start_new_session=True)
-        except OSError as error:
-            print(f"collaboration events: cannot start {name}: {error.strerror}", file=sys.stderr)
-            status = 127 if isinstance(error, FileNotFoundError) else 126
-        else:
-            while interrupted is None:
-                try:
-                    status = child.wait(timeout=0.2)
-                    break
-                except subprocess.TimeoutExpired:
-                    pass
-            if interrupted is not None:
-                status = stop_background_command(child, interrupted)
-        if codex:
-            elapsed = time.monotonic() - started
-            result = f"{128 - status} ({signal.Signals(-status).name})" if status < 0 else str(status)
-            action = "background-success" if status == 0 else "background-failure"
-            message = f"后台命令 `{name}` 已结束，退出状态 {result}，耗时 {elapsed:.1f} 秒。\n\n{steps[action]}"
-            try:
-                queue_message(codex, thread, message, start_new_session=True)
-            except DeliveryError as error:
-                print(f"collaboration events: could not notify Codex: {error}", file=sys.stderr)
-        return 128 - status if status < 0 else status
-    finally:
-        for signum, handler in previous.items():
-            signal.signal(signum, handler)
-
-
-class CodexDelivery:
-    """Keep the batch and its next cursor until Codex acknowledges the message."""
-
-    def __init__(self, watcher, send, stopping):
-        self.watcher = watcher
-        self.send = send
-        self.stopping = stopping
-        self.pending = position_path(watcher.state_path, ".codex-pending")
-
-    def deliver(self, message):
-        if self.stopping(0):
-            raise ListenerStopped()
-        self.send(message)
-
-    def stage(self, notices, state, previous):
-        if self.stopping(0):
-            raise ListenerStopped()
-        if message := codex_message(self.watcher.role, notices, self.watcher.actions):
-            if notices[0].action != "idle":
-                # Label transitions can disappear before a retry. An idle prompt can be
-                # recomputed after polling for fresh events.
-                write_json(self.pending, {"previous": previous, "next": state, "message": message})
-            self.deliver(message)
-
-    def poll(self):
-        if self.pending.exists():
-            batch = json.loads(self.pending.read_bytes())
-            path = self.watcher.state_path
-            # A crash after saving the cursor, or a foreground poll after shutdown, can
-            # leave a staged batch whose cursor has already been superseded.
-            if path.exists() and sha256(path.read_bytes()).hexdigest() == batch["previous"]:
-                self.deliver(batch["message"])
-                self.watcher.save(batch["next"])
-        else:
-            self.watcher.poll(before_save=self.stage)
-        self.pending.unlink(missing_ok=True)
-
-
-def watch_codex(watcher, interval, send, stopping, log_path, err=sys.stderr):
-    failures = 0
-    warning_pending = False
-    delivery = CodexDelivery(watcher, send, stopping)
-
-    while not stopping(0):
-        try:
-            delivery.poll()
-            failures = 0
-        except ListenerStopped:
-            break
-        except DeliveryError as error:
-            failures = 0
-            print(f"delivery failed (will retry): {error}", file=err, flush=True)
-        except Exception as error:
-            failures += 1
-            warning_pending |= failures == FAILURES
-            print(f"poll failed: {error}", file=err, flush=True)
-        if warning_pending and not stopping(0):
-            try:
-                # Details from the API or command stay in the local log, outside the session.
-                send(f"watch: {FAILURES} polls in a row failed; the listener will keep retrying.\n"
-                     f"Log: {log_path}\n\n"
-                     f"{watcher.actions['codex-next']}")
-                warning_pending = False
-            except DeliveryError as error:
-                print(f"warning delivery failed (will retry): {error}", file=err, flush=True)
-        if stopping(interval):
-            break
-
-
 def position_path(state, suffix):
     return state.with_name(state.name + suffix)
 
 
-def try_lock(file):
+def claim_position(owner, role):
+    """Hold the cursor lock until the listener exits."""
     try:
-        fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        return False
-    return True
-
-
-def request_stop(path):
-    try:
-        descriptor = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
-    except OSError as error:
-        # The old listener may finish while the launcher is asking it to stop.
-        if error.errno not in (errno.ENOENT, errno.ENXIO):
-            raise
-    else:
-        with os.fdopen(descriptor, "wb", buffering=0) as pipe:
-            try:
-                pipe.write(b"\0")
-            except BrokenPipeError:
-                pass
-
-
-def claim_position(owner, role, codex, plain_watch_in_codex):
-    """Acquire the position with the startup lock held. Ownership survives transfer of the fd."""
-    if try_lock(owner):
-        if plain_watch_in_codex:
-            raise RuntimeError(f"use {role} watch --codex to receive events in Codex")
-        return
-    owner.seek(0)
-    record = json.load(owner)
-    thread = record["thread"]
-    pid = record.get("pid")
-    holder = f" (PID {pid})" if pid is not None else ""
-    if not codex:
-        reason = (f"this position is watched by Codex session {thread}" if thread
-                  else f"another {role} wait or watch is already using this position")
-        reason += holder
-        if plain_watch_in_codex:
-            reason += f"; use {role} watch --codex to receive events in Codex"
-        raise RuntimeError(reason)
-    if not thread:
-        raise RuntimeError(f"stop the running {role} wait or watch{holder} before using watch --codex")
-    request_stop(record["stop"])
-    # The old process checks the request between GitHub calls and before delivery. Let a call
-    # already in progress finish under its original cursor lock, even if a client times out.
-    deadline = time.monotonic() + 135
-    while not try_lock(owner):
-        if time.monotonic() >= deadline:
-            raise RuntimeError("the previous Codex listener did not release this position")
-        time.sleep(0.05)
-
-
-def record_owner(owner, pid, thread=None, stop=None):
+        fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as error:
+        owner.seek(0)
+        pid = json.load(owner)["pid"]
+        raise RuntimeError(f"another {role} wait or watch (PID {pid}) is already using this position") from error
     owner.seek(0)
     owner.truncate()
-    json.dump({"pid": pid, "thread": thread, "stop": str(stop) if stop else None}, owner)
+    json.dump({"pid": os.getpid()}, owner)
     owner.flush()
-
-
-def require_codex(role, thread):
-    codex = shutil.which("codex")
-    error = f"use {role} wait in the foreground"
-    if not thread:
-        raise RuntimeError(f"watch --codex needs CODEX_THREAD_ID; {error}")
-    if codex:
-        try:
-            help_text = subprocess.run([codex, "queue", "--help"], capture_output=True, text=True, timeout=10)
-            if help_text.returncode == 0 and "--thread" in help_text.stdout and "--message" in help_text.stdout:
-                return os.path.abspath(codex)
-        except (OSError, subprocess.TimeoutExpired):
-            pass
-    raise RuntimeError(f"codex queue is unavailable; {error}")
-
-
-def runtime_path(state):
-    return position_path(state, ".codex-runtime")
-
-
-def snapshot_listener(root, role, idle):
-    script = root / "tools" / "collaboration_events.py"
-    doc = Path("docs") / "collaboration" / f"{role.name}.md"
-    script.parent.mkdir(parents=True, exist_ok=True)
-    (root / doc).parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(__file__, script)
-    shutil.copyfile(ROOT / doc, root / doc)
-    if idle:
-        shutil.copyfile(ROOT / IDLE_PROMPTS, root / IDLE_PROMPTS)
-    return script
-
-
-def start_codex_listener(watcher, interval, owner, thread, codex):
-    root = runtime_path(watcher.state_path)
-    log_path = position_path(watcher.state_path, ".codex.log")
-    script = snapshot_listener(root, watcher.role, watcher.idle)
-    stop_path = root / "stop"
-    try:
-        os.mkfifo(stop_path, 0o600)
-    except FileExistsError:
-        pass  # A process killed before cleanup left its own FIFO behind.
-    read_fd, write_fd = os.pipe()
-    child = None
-    with os.fdopen(read_fd, "rb", buffering=0) as ready:
-        try:
-            with os.fdopen(write_fd, "wb", buffering=0) as started, log_path.open("ab") as log:
-                command = [sys.executable, "-B", str(script), watcher.role.name, "watch", "--codex",
-                           "--repo", watcher.repo, "--state", str(watcher.state_path), "--interval", str(interval),
-                           "--idle", str(watcher.idle),
-                           "--worker", str(owner.fileno()), str(started.fileno()), codex]
-                child = subprocess.Popen(command, cwd=root, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                                         start_new_session=True, pass_fds=(owner.fileno(), started.fileno()))
-            if not select.select([ready], [], [], 10)[0] or ready.read(1) != b"1":
-                raise RuntimeError(f"Codex listener failed to start; see {log_path}")
-            record_owner(owner, child.pid, thread, stop_path)
-        except BaseException:
-            if child is not None and child.poll() is None:
-                child.kill()
-                child.wait()
-            raise
-    return child.pid, log_path
-
-
-def run_codex_listener(role, repo, state, interval, worker, thread, idle):
-    if ROOT != runtime_path(state):
-        raise ValueError("a Codex listener must run from its snapshot")
-    owner_fd, ready_fd, codex = worker
-    with os.fdopen(int(owner_fd), "rb"), os.fdopen(int(ready_fd), "wb", buffering=0) as ready:
-        # The inherited owner fd keeps the position locked even after the startup command exits.
-        stop_path = ROOT / "stop"
-        stop_fd = os.open(stop_path, os.O_RDWR | os.O_NONBLOCK)
-        own_pipe = os.fstat(stop_fd)
-        with os.fdopen(stop_fd, "rb") as stop:
-            def stopping(timeout):
-                # A removed or rebuilt position directory no longer contains this listener's
-                # FIFO. Stop even if a replacement has already created a FIFO at the old path.
-                try:
-                    current_pipe = stop_path.stat()
-                except (FileNotFoundError, NotADirectoryError):
-                    return True
-                return not os.path.samestat(own_pipe, current_pipe) or bool(select.select([stop], [], [], timeout)[0])
-
-            def api(path):
-                if stopping(0):
-                    raise ListenerStopped()
-                return gh_api(path)
-
-            previous_handler = signal.signal(signal.SIGTERM, lambda *_: os.write(stop_fd, b"\0"))
-            try:
-                watcher = Watcher(role, repo, api, state, idle=idle)
-                ready.write(b"1")
-                ready.close()
-                watch_codex(watcher, interval, lambda message: queue_message(codex, thread, message),
-                            stopping, position_path(state, ".codex.log"))
-            finally:
-                signal.signal(signal.SIGTERM, previous_handler)
 
 
 def pending_comments(role, account, repo, api, entry):
@@ -907,68 +576,37 @@ def default_state(role):
 
 
 def main(argv=None):
-    argv = list(sys.argv[1:] if argv is None else argv)
-    command = []
-    if argv[1:2] == ["run"] and "--" in argv:
-        delimiter = argv.index("--")
-        argv, command = argv[:delimiter], argv[delimiter + 1:]
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("role", choices=sorted(ROLES), help="the role whose events to report")
-    parser.add_argument("command", choices=("wait", "watch", "pending", "run"))
+    parser.add_argument("command", choices=("wait", "watch", "pending"))
     parser.add_argument("--repo", help="OWNER/NAME (default: the repository of this checkout)")
     parser.add_argument("--state", help="position file (default: ccx-collaboration/ROLE.json in the Git common directory)")
     parser.add_argument("--interval", type=int, default=60, help="seconds between polls (default: 60)")
     parser.add_argument("--idle", type=int, default=IDLE_SECONDS,
                         help=f"seconds without events before a lead prompt (default: {IDLE_SECONDS}, 0: disabled)")
     parser.add_argument("--timeout", type=int, help=f"wait: give up after this many seconds with status {TIMED_OUT}")
-    parser.add_argument("--codex", action="store_true", help="watch or implementer run: deliver to the current Codex session")
-    parser.add_argument("--worker", nargs=3, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.idle < 0:
         parser.error("--idle must be nonnegative")
-    if args.command == "run" and (args.role != "implementer" or not args.codex or not command):
-        parser.error("use implementer run --codex -- COMMAND")
-    if args.codex and args.command not in ("watch", "run"):
-        parser.error("--codex is only valid with watch or implementer run")
     role = ROLES[args.role]
-    thread = os.environ.get("CODEX_THREAD_ID")
     try:
-        if args.command == "run":
-            return run_background(command, read_actions(role))
-        plain_watch_in_codex = args.command == "watch" and thread and not args.codex
-        codex = require_codex(role.name, thread) if args.codex and args.worker is None else None
-        repo = args.repo or (None if plain_watch_in_codex else default_repo())
+        repo = args.repo or default_repo()
         if args.command == "pending":
             pending(role, repo, gh_api)
             return 0
         state = Path(args.state or default_state(role.name)).resolve()
-        if args.worker is not None:
-            if not args.codex or not thread:
-                parser.error("invalid Codex listener worker")
-            run_codex_listener(role, repo, state, args.interval, args.worker, thread, args.idle)
-            return 0
-        watcher = None if plain_watch_in_codex else Watcher(role, repo, gh_api, state, idle=args.idle)
+        watcher = Watcher(role, repo, gh_api, state, idle=args.idle)
         state.parent.mkdir(parents=True, exist_ok=True)
         with position_path(state, ".owner").open("a+") as owner:
             with position_path(state, ".startup").open("a") as startup:
                 fcntl.flock(startup, fcntl.LOCK_EX)
-                claim_position(owner, role.name, args.codex, plain_watch_in_codex)
-                if codex:
-                    try:
-                        pid, log_path = start_codex_listener(watcher, args.interval, owner, thread, codex)
-                    except (OSError, RuntimeError, ValueError) as error:
-                        raise RuntimeError(f"{error}; no listener is running for this position. "
-                                           f"Retry {role.name} watch --codex or use {role.name} wait in the foreground") from error
-                    print(f"Codex listener PID {pid}; log {log_path}", flush=True)
-                    return 0
-                record_owner(owner, os.getpid())
+                claim_position(owner, role.name)
             if args.command == "wait":
                 return wait(watcher, args.interval, args.timeout)
-            watch(watcher, args.interval)
+            return watch(watcher, args.interval)
     except (OSError, RuntimeError, ValueError) as error:
         print(f"collaboration events: {error}", file=sys.stderr)
         return FAILED
-    return 0
 
 
 if __name__ == "__main__":

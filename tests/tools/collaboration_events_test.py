@@ -10,7 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
+import select
 import signal
 import subprocess
 import sys
@@ -28,15 +28,14 @@ ACCOUNT = "shared-account"
 STATUS = ("status:ready", "status:in-progress", "status:blocked", "status:review", "status:changes", "status:approved")
 # The labels that the table of docs/collaboration/README.md lists for each role, written out here so
 # that a change to the tool's own table cannot also change what the test expects.
-DOCUMENTED = {"implementer": ("status:ready", "status:changes", "status:approved", "status:blocked"),
-              "lead": ("status:in-progress", "status:review", "status:blocked")}
+DOCUMENTED = {"implementer": ("status:ready", "status:changes", "status:blocked"),
+              "lead": ("status:review", "status:blocked")}
 SHARED_STEPS = {
     "blocked": ("blocked",),
     "comment": ("comment",),
     "label-mismatch": ("label-mismatch",),
     "wait-next": ("wait-next",),
     "watch-next": ("watch-next",),
-    "codex-next": ("codex-next",),
 }
 EXPECTED_STEPS = {
     "implementer": {
@@ -46,8 +45,6 @@ EXPECTED_STEPS = {
         "changes": ("read-review", "check-comments", "reply-review", "request-review"),
         "approved": ("approved",),
         "pending-comment": ("pending-comment", "comment"),
-        "background-success": ("background-success",),
-        "background-failure": ("background-failure",),
         "issue-closed": ("issue-closed",),
         "pull-ended": ("pull-ended",),
     },
@@ -175,6 +172,7 @@ class Events(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.state = Path(folder.name) / "state" / "role.json"
+        self.state.parent.mkdir()
         self.github = FakeGitHub()
         self.clock = Clock()
 
@@ -237,15 +235,14 @@ class LabelTest(Events):
                 events.pending(events.ROLES["implementer"], REPO, self.github, out)
                 self.assertIn("#7 pull request status:changes", out.getvalue())
 
-    def test_a_label_on_the_wrong_item_keeps_the_event_but_has_no_action(self):
+    def test_a_label_on_the_wrong_item_does_not_wake_the_listener(self):
         for role, label in (("implementer", "status:changes"), ("lead", "status:review")):
             with self.subTest(role=role):
                 watcher = self.started(role, [issue(7)])
                 self.github.updated = [issue(7, [label])]
                 output = watch_once(watcher)
-                self.assertIn(f"#7 issue labeled {label}:", output)
-                self.assertIn(expected_steps(role)["label-mismatch"], output)
-                self.assertNotIn("gh pr", output)
+                self.assertEqual(output, "")
+                self.assertEqual(watcher.poll(), [])
 
 
 class StateChangeTest(Events):
@@ -626,46 +623,6 @@ class IdlePromptTest(Events):
         self.assertEqual(out.getvalue(), "主管已连续 120 秒没有收到事件。\n\nFirst?\n\nFirst body.\n"
                          f"{actions['idle']}\n{actions['wait-next']}\n")
 
-    def test_codex_recomputes_an_idle_prompt_without_consuming_it_early(self):
-        watcher = self.started("lead")
-        self.at("08:30:00")
-        before = self.state.read_bytes()
-        send = mock.Mock(side_effect=events.DeliveryError("retry"))
-        delivery = events.CodexDelivery(watcher, send, lambda _: False)
-        with self.assertRaises(events.DeliveryError):
-            delivery.poll()
-        self.assertEqual(self.state.read_bytes(), before)
-        self.assertFalse(delivery.pending.exists())
-        send.side_effect = None
-        delivery = events.CodexDelivery(self.watcher("lead"), send, lambda _: False)
-        delivery.poll()
-        message = send.call_args.args[0]
-        self.assertEqual(send.call_args_list[0].args[0], message)
-        actions = expected_steps("lead")
-        self.assertEqual(message, "主管已连续 1800 秒没有收到事件。\n\nFirst?\n\nFirst body.\n"
-                         f"{actions['idle']}\n\n{actions['codex-next']}")
-        delivery.poll()
-        self.assertEqual(send.call_count, 2)
-
-    def test_codex_checks_for_new_events_after_an_idle_prompt_delivery_fails(self):
-        watcher = self.started("lead", [issue(9, pull=True)])
-        self.at("08:30:00")
-        send = mock.Mock(side_effect=events.DeliveryError("retry"))
-        with self.assertRaises(events.DeliveryError):
-            events.CodexDelivery(watcher, send, lambda _: False).poll()
-
-        self.at("11:00:00")
-        self.github.updated = [issue(9, ["status:review"], pull=True)]
-        send.reset_mock(side_effect=True)
-        delivery = events.CodexDelivery(self.watcher("lead"), send, lambda _: False)
-        delivery.poll()
-        actions = expected_steps("lead")
-        send.assert_called_once_with(
-            f"#9 pull request labeled status:review https://github.com/{REPO}/issues/9\n"
-            f"{actions['review']}\n\n{actions['codex-next']}")
-        delivery.poll()
-        self.assertEqual(send.call_count, 1)
-
 
 class CommandTest(Events):
     def run_wait(self, role, edits, timeout=None):
@@ -690,6 +647,77 @@ class CommandTest(Events):
             return apply
         self.github.comments = None if fails[0] else []
         return [edit(index) for index in range(1, len(fails))]
+
+    def test_wait_and_watch_filter_unactionable_events(self):
+        for role in ("implementer", "lead"):
+            for mode in ("wait", "watch"):
+                with self.subTest(role=role, mode=mode):
+                    watcher = self.started(role, [issue(7), issue(8, pull=True), issue(9, pull=True)])
+                    self.github.review_comments = [comment(11, 9, "这里缺少诊断。", "pull_request_url", review=12)]
+                    self.github.reviews["9"] = [
+                        {"id": 12, "user": {"login": ACCOUNT}, "body": "角色：审核\n结论：需修改",
+                         "submitted_at": "2026-12-25T08:00:45Z", "html_url": "review-12"},
+                        {"id": 13, "user": {"login": ACCOUNT}, "body": "角色：审核\n结论：通过",
+                         "submitted_at": "2026-12-25T08:00:55Z", "html_url": "review-13"},
+                    ]
+                    self.github.updated = [issue(7, ["status:changes"]), issue(8, ["status:approved"], pull=True)]
+                    pull_url = f"https://github.com/{REPO}/issues/9"
+                    self.github.comments = [comment(10, 7, "角色：审核\n审核意见")]
+                    if role == "implementer":
+                        self.github.updated.append(issue(9, ["status:changes"], pull=True))
+                        expected = {f"#9 pull request labeled status:changes: Task {pull_url}": "changes"}
+                    else:
+                        self.github.updated += [issue(9, ["status:review"], pull=True),
+                                                issue(10, ["status:in-progress"]),
+                                                issue(11, pull=True, created_at=self.clock.time)]
+                        expected = {
+                            f"#9 pull request labeled status:review: Task {pull_url}": "review",
+                            f"#7 comment [角色：审核] 审核意见 https://github.com/{REPO}/issues/7#issuecomment-10":
+                                "comment",
+                            f"#9 review comment [角色：审核] 这里缺少诊断。 {pull_url}#issuecomment-11": "comment",
+                            "#9 review [角色：审核] 结论：需修改 review-12": "review-changes",
+                            "#9 review [角色：审核] 结论：通过 review-13": "review-passed",
+                        }
+                    out = StringIO()
+                    if mode == "watch":
+                        events.watch(watcher, 60, out=out, polls=1)
+                    else:
+                        self.assertEqual(events.wait(watcher, 60, timeout=0, out=out), 0)
+                    blocks = event_blocks(out.getvalue(), keep_url=True)
+                    self.assertEqual(set(blocks), set(expected))
+                    steps = expected_steps(role)
+                    for header, action in expected.items():
+                        self.assertTrue(blocks[header].startswith(steps[action]), header)
+                    self.assertEqual(watcher.poll(), [])
+
+    def test_watch_does_not_recreate_position_directory_removed_during_poll(self):
+        watcher = self.watcher("implementer")
+        original = watcher.api
+
+        def remove_directory(path):
+            if "issues?state=open" in path:
+                self.state.parent.rmdir()
+            return original(path)
+
+        watcher.api = remove_directory
+        err = StringIO()
+        self.assertEqual(events.watch(watcher, 60, sleep=lambda _: None, err=err, polls=2), events.FAILED)
+        self.assertFalse(self.state.parent.exists())
+        self.assertIn("position directory is unavailable", err.getvalue())
+
+    def test_watch_exits_when_its_working_directory_disappears(self):
+        watcher = self.started("implementer")
+        directory = self.state.parent.parent / "checkout"
+        directory.mkdir()
+        before = self.polls()
+        err = StringIO()
+
+        with mock.patch.object(Path, "cwd", return_value=directory):
+            status = events.watch(watcher, 60, sleep=lambda _: directory.rmdir(), err=err, polls=2)
+
+        self.assertEqual(status, events.FAILED)
+        self.assertEqual(self.polls() - before, 1)
+        self.assertIn("working directory or position directory is unavailable", err.getvalue())
 
     def test_wait_polls_until_an_event_and_exits(self):
         self.started("implementer", [issue(9, ["status:review"], pull=True)])
@@ -742,9 +770,11 @@ class CommandTest(Events):
         # A listener that heard nothing could not tell a broken connection from a quiet repository.
         self.github.comments = None
         for polls, reports in ((events.FAILURES - 1, 0), (events.FAILURES, 1), (events.FAILURES + 2, 1)):
-            out = StringIO()
+            buffer = StringIO()
+            out = mock.Mock(wraps=buffer)
             events.watch(self.watcher("implementer"), 60, sleep=lambda _: None, out=out, err=err, polls=polls)
-            self.assertEqual(out.getvalue().count(f"{events.FAILURES} polls in a row failed"), reports)
+            self.assertEqual(buffer.getvalue().count(f"{events.FAILURES} polls in a row failed"), reports)
+            self.assertEqual(out.flush.call_count, reports)
 
     def test_watch_counts_only_failures_in_a_row(self):
         self.started("implementer")
@@ -791,8 +821,6 @@ class ActionTest(Events):
                 output = watch_once(watcher)
                 route = {"#7 issue closed": "issue-closed", "#9 pull request merged": "pull-ended",
                          "#10 pull request closed": "pull-ended"}
-                if role == "lead":
-                    route["#12 pull request opened"] = "pull-opened"
                 route["#7 comment"] = "comment"
                 steps = expected_steps(role)
                 expected = {subject: steps[action] + "\n" for subject, action in route.items()}
@@ -870,7 +898,6 @@ class ActionTest(Events):
         self.assertEqual(self.state.read_bytes(), previous)
         guidance = out.getvalue()
         self.assertLess(guidance.index("lead watch"), guidance.index("lead wait"))
-        self.assertIn("lead watch --codex", guidance)
         self.assertEqual(guidance.strip(), watcher.actions["wait-next"])
 
     def test_external_pr_cannot_claim_an_implementers_signature(self):
@@ -912,6 +939,7 @@ class ActionTest(Events):
         self.assertIn("status:review", head)
         expected = expected_steps("lead")
         self.assertEqual(steps, f"{expected['review']}\n{expected['watch-next']}\n")
+        self.assertEqual(out.mock_calls, [mock.call.write(head + "\n" + steps), mock.call.flush()])
 
     def test_only_the_lead_sees_an_external_accounts_comment(self):
         self.github.comments = [comment(1, 7, "角色：主管\n\n外部评论。", login="outside")]
@@ -1020,128 +1048,8 @@ class ActionTest(Events):
 
 
 
-class CodexDeliveryTest(Events):
-    def test_delivery_failure_keeps_the_position_and_retries_the_same_batch(self):
-        watcher = self.started("implementer", [issue(7), issue(9, pull=True)])
-        previous = self.state.read_bytes()
-        self.github.updated = [issue(7, ["status:ready"], title="UNTRUSTED TITLE"),
-                               issue(9, ["status:approved"], pull=True)]
-        self.github.comments = [comment(1, 7, "角色：主管\nUNTRUSTED BODY")]
-        delivered = []
-
-        def send(notices, state, previous_digest):
-            self.assertEqual(self.state.read_bytes(), previous)
-            delivered.append(events.codex_message(watcher.role, notices, watcher.actions))
-            if len(delivered) == 1:
-                raise RuntimeError("queue unavailable")
-
-        with self.assertRaisesRegex(RuntimeError, "queue unavailable"):
-            watcher.poll(before_save=send)
-        self.assertEqual(self.state.read_bytes(), previous)
-        watcher.poll(before_save=send)
-        self.assertNotEqual(self.state.read_bytes(), previous)
-        message, retry = delivered
-        self.assertEqual(message, retry)
-        self.assertIn(f"#7 issue labeled status:ready https://github.com/{REPO}/issues/7", message)
-        self.assertIn(f"#7 comment https://github.com/{REPO}/issues/7#issuecomment-1", message)
-        self.assertNotIn("UNTRUSTED", message)
-        self.assertNotIn("#9", message)
-        self.assertTrue(message.rstrip().endswith(watcher.actions["codex-next"]))
-        self.assertEqual(watcher.poll(), [])
-
-    def test_filtered_events_advance_the_cursor_for_both_roles(self):
-        for role in ("implementer", "lead"):
-            with self.subTest(role=role):
-                watcher = self.started(role, [issue(7), issue(9, pull=True)])
-                self.github.updated = [issue(7, ["status:changes"]), issue(9, ["status:approved"], pull=True)]
-                self.github.comments = [comment(2, 7, "角色：审核\nreviewer issue comment")]
-                self.github.review_comments = [comment(3, 9, "inline without signature", "pull_request_url", review=4)]
-                self.github.reviews = {
-                    "9": [dict(comment(4, 9, "角色：审核\n结论：需修改"), submitted_at=self.clock.time)]
-                }
-                if role == "lead":
-                    self.github.updated = [issue(7, ["status:in-progress"]), issue(9, ["status:review"]),
-                                           issue(11, pull=True, created_at=self.clock.time)]
-                    self.github.comments = self.github.review_comments = []
-                    self.github.reviews = {}
-                before = self.state.read_bytes()
-                send = mock.Mock()
-                delivery = events.CodexDelivery(watcher, send, lambda _: False)
-                delivery.poll()
-                send.assert_not_called()
-                self.assertNotEqual(self.state.read_bytes(), before)
-                self.assertFalse(delivery.pending.exists())
-                self.assertEqual(watcher.poll(), [])
-
-    def test_the_lead_only_gets_a_link_to_an_external_comment(self):
-        watcher = self.started("lead", [issue(7)])
-        self.github.comments = [comment(1, 7, "UNTRUSTED COMMENT", login="external-account")]
-        send = mock.Mock()
-        delivery = events.CodexDelivery(watcher, send, lambda _: False)
-        delivery.poll()
-        expected = expected_steps("lead")
-        send.assert_called_once_with(f"#7 external-comment https://github.com/{REPO}/issues/7#issuecomment-1\n"
-                                     f"{expected['external-comment']}\n\n{expected['codex-next']}")
-
-    def test_restart_after_cursor_save_does_not_requeue_the_old_batch(self):
-        watcher = self.started("implementer", [issue(7)])
-        self.github.updated = [issue(7, ["status:ready"])]
-        send = mock.Mock()
-        delivery = events.CodexDelivery(watcher, send, lambda _: False)
-        watcher.poll(before_save=delivery.stage)  # Interrupt just after saving the position.
-        self.assertTrue(delivery.pending.exists())
-        delivery.poll()
-        self.assertEqual(send.call_count, 1)
-        self.assertFalse(delivery.pending.exists())
-
-    def test_codex_reports_a_poll_outage_once_and_retries_failed_warning_delivery(self):
-        watcher = self.started("lead")
-        failed_polls = []
-        attempted_warnings = []
-
-        def offline(_):
-            failed_polls.append(len(failed_polls) + 1)
-            raise RuntimeError("DETAIL THAT MUST STAY IN THE LOG")
-
-        def send(message):
-            attempted_warnings.append((len(failed_polls), message))
-            if len(attempted_warnings) == 1:
-                raise events.DeliveryError("queue offline")
-
-        def stopping(timeout):
-            return timeout and len(failed_polls) == 8
-
-        watcher.api = offline
-        log = StringIO()
-        log_path = self.state.with_name("lead.json.codex.log")
-        events.watch_codex(watcher, 60, send, stopping, log_path, err=log)
-        self.assertEqual([poll for poll, _ in attempted_warnings], [5, 6])
-        warning = (f"watch: 5 polls in a row failed; the listener will keep retrying.\n"
-                   f"Log: {log_path}\n\n{expected_steps('lead')['codex-next']}")
-        self.assertTrue(all(message == warning for _, message in attempted_warnings))
-        self.assertIn("DETAIL THAT MUST STAY IN THE LOG", log.getvalue())
-
-    def test_codex_flag_checks_leave_the_position_untouched(self):
-        self.started("implementer")
-        previous = self.state.read_bytes()
-        argv = [sys.executable, str(events.ROOT / "tools/collaboration_events.py"), "implementer"]
-        argv_end = ["--repo", REPO, "--state", str(self.state), "--timeout", "0"]
-        for mode, thread, expected in (
-            (["watch", "--codex"], "", "implementer wait"),
-            (["watch"], "test-thread", "implementer watch --codex"),
-            (["wait", "--codex"], "test-thread", "--codex is only valid with watch"),
-            (["pending", "--codex"], "test-thread", "--codex is only valid with watch"),
-        ):
-            with self.subTest(mode=mode):
-                result = subprocess.run(argv + mode + argv_end,
-                                        env=dict(os.environ, CODEX_THREAD_ID=thread),
-                                        capture_output=True, text=True, timeout=4)
-                self.assertEqual(result.returncode, events.FAILED)
-                self.assertIn(expected, result.stderr)
-                self.assertEqual(self.state.read_bytes(), previous)
-
-class CodexProcessTest(Events):
-    """Exercise the public CLI, real detachment and OS cursor locks, with local gh and Codex stubs."""
+class ListenerProcessTest(Events):
+    """Run the ordinary listener with a local GitHub substitute."""
 
     def setUp(self):
         super().setUp()
@@ -1150,13 +1058,8 @@ class CodexProcessTest(Events):
         self.bin.mkdir()
         self.fixture = self.directory / "github.json"
         self.publish()
-        self.queues = self.directory / "queues.jsonl"
-        self.attempts = self.directory / "attempts.jsonl"
-        self.reject = self.directory / "reject"
         self.stub("gh", '''
-if os.environ.get("CCX_TEST_GH_FAILURE"):
-    sys.exit(1)
-data = json.loads(Path("GITHUB").read_text())
+data = json.loads(Path(FIXTURE).read_text())
 request = sys.argv[-1]
 if request == "user":
     payload = {"login": "shared-account"}
@@ -1167,322 +1070,45 @@ elif "issues/comments?" in request:
 else:
     payload = []
 print(json.dumps([payload]))
-'''.replace('"GITHUB"', repr(str(self.fixture))))
-        self.stub("codex", '''
-if sys.argv[1:] == ["queue", "--help"]:
-    if os.environ.get("CCX_TEST_QUEUE_UNAVAILABLE"):
-        sys.exit(2)
-    print("queue --thread <THREAD> --message <TEXT>")
-    sys.exit()
-assert sys.argv[1:3] == ["queue", "--thread"] and sys.argv[4] == "--message"
-entry = json.dumps({"thread": sys.argv[3], "message": sys.argv[5]}) + "\\n"
-with Path("ATTEMPTS").open("a") as f:
-    f.write(entry)
-if Path("REJECT").exists():
-    print("queue rejected the message", sys.argv[3], sys.argv[5], file=sys.stderr)
-    sys.exit(1)
-if release := os.environ.get("CCX_TEST_QUEUE_RELEASE"):
-    import time
-    for _ in range(200):
-        if Path(release).exists():
-            break
-        time.sleep(0.05)
-    else:
-        sys.exit(9)
-with Path("QUEUES").open("a") as f:
-    f.write(entry)
-'''.replace('"ATTEMPTS"', repr(str(self.attempts))).replace('"QUEUES"', repr(str(self.queues)))
-           .replace('"REJECT"', repr(str(self.reject))))
-        self.env = dict(os.environ, PATH=f"{self.bin}{os.pathsep}{os.environ['PATH']}")
-        self.env.pop("CODEX_THREAD_ID", None)
+'''.replace("FIXTURE", repr(str(self.fixture))))
+        self.env = dict(os.environ, CODEX_THREAD_ID="test-thread",
+                        PATH=f"{self.bin}{os.pathsep}{os.environ['PATH']}")
         self.script = events.ROOT / "tools" / "collaboration_events.py"
 
     def stub(self, name, body):
         file = self.bin / name
-        file.write_text(f"#!{sys.executable}\nimport json, os, sys\nfrom pathlib import Path\n" + body)
+        file.write_text(f"#!{sys.executable}\nimport json, sys\nfrom pathlib import Path\n" + body)
         file.chmod(0o700)
-
-    def background_command(self, *command, script=None):
-        return [sys.executable, "-B", str(script or self.script), "implementer", "run", "--codex", "--", *command]
-
-    def assert_completion(self, record, name, result, action):
-        self.assertEqual(record["thread"], "background-thread")
-        message = record["message"]
-        self.assertRegex(message, re.escape(f"后台命令 `{name}` 已结束，退出状态 {result}，耗时 ")
-                         + r"[0-9]+\.[0-9] 秒。")
-        self.assertTrue(message.endswith(expected_steps("implementer")[action]))
-        for private in (str(self.directory), "argv-secret", "env-secret", "background-thread", "child output"):
-            self.assertNotIn(private, message)
-
-    def test_background_command_notifies_for_each_exit_path(self):
-        self.stub("gate", """
-import signal
-assert sys.argv[2:] == ["--", "argv-secret"]
-assert os.environ["CCX_SECRET"] == "env-secret"
-os.write(1, b"child output\\n")
-os.write(2, b"child error\\n")
-if sys.argv[1] == "signal":
-    os.kill(os.getpid(), signal.SIGTERM)
-sys.exit(int(sys.argv[1]))
-""")
-        denied = self.bin / "denied"
-        denied.write_text("not executable")
-        env = dict(self.env, CODEX_THREAD_ID="background-thread", CCX_SECRET="env-secret", CCX_TEST_GH_FAILURE="1")
-        cases = (
-            ("gate", ["0"], 0, "0", "background-success"),
-            ("gate", ["19"], 19, "19", "background-failure"),
-            ("gate", ["75"], 75, "75", "background-failure"),
-            ("missing", [], 127, "127", "background-failure"),
-            ("denied", [], 126, "126", "background-failure"),
-            ("gate", ["signal"], 143, "143 (SIGTERM)", "background-failure"),
-        )
-        for name, args, status, result_text, action in cases:
-            with self.subTest(name=name, args=args):
-                self.attempts.unlink(missing_ok=True)
-                self.queues.unlink(missing_ok=True)
-                result = subprocess.run(self.background_command(str(self.bin / name), *args, "--", "argv-secret"),
-                                        cwd=self.directory, env=env, capture_output=True, timeout=10)
-                self.assertEqual(result.returncode, status, result.stderr)
-                if name == "gate":
-                    self.assertEqual(result.stdout, b"child output\n")
-                    self.assertEqual(result.stderr, b"child error\n")
-                else:
-                    self.assertEqual(result.stdout, b"")
-                    self.assertIn(f"cannot start {name}".encode(), result.stderr)
-                attempts = self.records(self.attempts)
-                self.assertEqual(len(attempts), 1)
-                self.assertEqual(self.records(self.queues), attempts)
-                self.assert_completion(attempts[0], name, result_text, action)
-
-    def test_background_command_keeps_status_when_delivery_fails(self):
-        self.reject.touch()
-        command = self.background_command(sys.executable, "-c", "import sys; sys.exit(19)")
-        result = subprocess.run(command, env=dict(self.env, CODEX_THREAD_ID="background-thread"),
-                                capture_output=True, text=True, timeout=10)
-        self.assertEqual(result.returncode, 19, result.stderr)
-        self.assertEqual(result.stdout, "")
-        self.assertEqual(result.stderr, "collaboration events: could not notify Codex: codex queue exited with status 1\n")
-        self.assertEqual(self.records(self.queues), [])
-        attempts = self.records(self.attempts)
-        self.assertEqual(len(attempts), 1)
-        self.assert_completion(attempts[0], Path(sys.executable).name, "19", "background-failure")
-
-    def test_background_command_warns_before_start_when_delivery_is_unavailable(self):
-        empty_path = self.directory / "empty"
-        empty_path.mkdir()
-        command = self.background_command(sys.executable, "-c",
-                                          "import sys; print('started', file=sys.stderr); sys.exit(19)")
-        cases = ((self.env, "CODEX_THREAD_ID is missing"),
-                 (dict(self.env, PATH=str(empty_path), CODEX_THREAD_ID="background-thread"),
-                  "codex was not found on PATH"))
-        for env, reason in cases:
-            with self.subTest(reason=reason):
-                result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=10)
-                self.assertEqual(result.returncode, 19, result.stderr)
-                self.assertEqual(result.stderr, f"collaboration events: cannot notify Codex: {reason}\nstarted\n")
-                self.assertEqual(self.records(self.attempts), [])
-
-    def test_background_command_validates_steps_before_start(self):
-        script = self.directory / "tools" / self.script.name
-        script.parent.mkdir()
-        shutil.copyfile(self.script, script)
-        document = self.directory / "docs" / "collaboration" / "implementer.md"
-        document.parent.mkdir(parents=True)
-        original = (events.ROOT / "docs" / "collaboration" / "implementer.md").read_text()
-        invalid = original.replace("<!-- steps: background-failure -->", "<!-- steps: missing -->")
-        document.write_text(original)
-        self.stub("gate", """
-document = Path(sys.argv[1])
-document.write_text(document.read_text().replace("<!-- steps: background-failure -->", "<!-- steps: missing -->"))
-print("started")
-sys.exit(19)
-""")
-        command = self.background_command(str(self.bin / "gate"), str(document), script=script)
-        env = dict(self.env, CODEX_THREAD_ID="background-thread")
-
-        result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=10)
-        self.assertEqual(result.returncode, 19, result.stderr)
-        self.assertEqual(result.stdout, "started\n")
-        self.assertEqual(result.stderr, "")
-        self.assertEqual(document.read_text(), invalid)
-        attempts = self.records(self.attempts)
-        self.assertEqual(len(attempts), 1)
-        self.assertEqual(self.records(self.queues), attempts)
-        self.assert_completion(attempts[0], "gate", "19", "background-failure")
-
-        result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=10)
-        self.assertEqual(result.returncode, 2, result.stderr)
-        self.assertEqual(result.stdout, "")
-        self.assertRegex(result.stderr, "missing step fragments.*background-failure")
-        self.assertEqual(self.records(self.attempts), attempts)
-
-    def test_background_command_keeps_status_when_interrupted_during_delivery(self):
-        release = self.directory / "release"
-        env = dict(self.env, CODEX_THREAD_ID="background-thread", CCX_TEST_QUEUE_RELEASE=str(release))
-        command = self.background_command(sys.executable, "-c", "raise SystemExit(19)")
-        with subprocess.Popen(command, env=env, start_new_session=True,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
-            try:
-                attempts = self.until(lambda: self.records(self.attempts), "codex queue did not start")
-                self.assertEqual(len(attempts), 1)
-                os.killpg(process.pid, signal.SIGINT)
-                os.killpg(process.pid, signal.SIGTERM)
-            finally:
-                release.touch()
-            stdout, stderr = process.communicate(timeout=15)
-        self.assertEqual((stdout, stderr), (b"", b""))
-        self.assertEqual(process.returncode, 19)
-        self.assertEqual(self.records(self.attempts), attempts)
-        self.assertEqual(self.records(self.queues), attempts)
-        self.assert_completion(attempts[0], Path(sys.executable).name, "19", "background-failure")
-
-    def test_background_command_preserves_ignored_sighup(self):
-        self.stub("gate", """
-import signal, time
-assert signal.getsignal(signal.SIGHUP) == signal.SIG_IGN
-Path("ready").touch()
-for _ in range(200):
-    if Path("release").exists():
-        sys.exit(0)
-    time.sleep(0.05)
-sys.exit(9)
-""")
-        env = dict(self.env, CODEX_THREAD_ID="background-thread")
-        command = ["nohup", *self.background_command(str(self.bin / "gate"))]
-        with subprocess.Popen(command, cwd=self.directory, env=env, stdin=subprocess.DEVNULL,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
-            try:
-                self.until((self.directory / "ready").exists, "background command did not start")
-                os.kill(process.pid, signal.SIGHUP)
-            finally:
-                (self.directory / "release").touch()
-            stdout, stderr = process.communicate(timeout=15)
-        self.assertEqual((stdout, stderr), (b"", b""))
-        self.assertEqual(process.returncode, 0)
-        attempts = self.records(self.attempts)
-        self.assertEqual(len(attempts), 1)
-        self.assertEqual(self.records(self.queues), attempts)
-        self.assert_completion(attempts[0], "gate", "0", "background-success")
-
-    def test_background_command_kills_a_group_that_ignores_termination(self):
-        self.stub("gate", """
-import signal, time
-signal.signal(signal.SIGTERM, signal.SIG_IGN)
-Path("starting").write_text(str(os.getpid()))
-Path("starting").replace("ready")
-time.sleep(30)
-""")
-        env = dict(self.env, CODEX_THREAD_ID="background-thread")
-        ready = self.directory / "ready"
-        with subprocess.Popen(self.background_command(str(self.bin / "gate")), cwd=self.directory,
-                              env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
-            try:
-                self.until(ready.exists, "background command did not start")
-                pid = int(ready.read_text())
-                self.addCleanup(self.stop_listener, pid, signal.SIGKILL)
-                started = time.monotonic()
-                process.terminate()
-                stdout, stderr = process.communicate(timeout=17)
-                self.assertGreaterEqual(time.monotonic() - started, 10)
-                self.assertEqual((stdout, stderr), (b"", b""))
-                self.assertEqual(process.returncode, 137)
-                self.assertFalse(self.pid_alive(pid))
-            finally:
-                if process.poll() is None:
-                    process.kill()
-        attempts = self.records(self.attempts)
-        self.assertEqual(len(attempts), 1)
-        self.assertEqual(self.records(self.queues), attempts)
-        self.assert_completion(attempts[0], "gate", "137 (SIGKILL)", "background-failure")
-
-    def test_background_command_interrupt_stops_the_process_group(self):
-        self.stub("gate", """
-import signal, subprocess
-child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(20)"])
-def terminate(signum, _frame):
-    child.wait()
-    raise SystemExit(128 + signum)
-signal.signal(signal.SIGTERM, terminate)
-with Path("starting").open("w") as output:
-    json.dump([os.getpid(), child.pid], output)
-Path("starting").replace("ready")
-import time
-time.sleep(20)
-""")
-        env = dict(self.env, CODEX_THREAD_ID="background-thread")
-        ready = self.directory / "ready"
-        command = self.background_command(str(self.bin / "gate"))
-        inject_eperm = """
-import errno, os, sys
-from pathlib import Path
-sys.path.insert(0, sys.argv.pop(1))
-import collaboration_events
-killpg = os.killpg
-def with_race(pid, sig):
-    if not Path("injected-eperm").exists():
-        Path("injected-eperm").touch()
-        raise PermissionError(errno.EPERM, "process group contains only zombies")
-    killpg(pid, sig)
-os.killpg = with_race
-sys.exit(collaboration_events.main())
-"""
-        command = [*command[:2], "-c", inject_eperm, str(self.script.parent), *command[3:]]
-        with subprocess.Popen(command, cwd=self.directory, env=env,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
-            try:
-                self.until(ready.exists, "background command did not start")
-                pids = json.loads(ready.read_text())
-                for pid in pids:
-                    self.addCleanup(self.stop_listener, pid, signal.SIGKILL)
-                process.terminate()
-                stdout, stderr = process.communicate(timeout=10)
-                self.assertEqual((stdout, stderr), (b"", b""))
-                self.assertEqual(process.returncode, 143)
-                self.assertFalse(any(self.pid_alive(pid) for pid in pids))
-            finally:
-                if process.poll() is None:
-                    process.kill()
-        attempts = self.records(self.attempts)
-        self.assertEqual(len(attempts), 1)
-        self.assertEqual(self.records(self.queues), attempts)
-        self.assert_completion(attempts[0], "gate", "143", "background-failure")
-        self.assertTrue((self.directory / "injected-eperm").exists())
 
     def publish(self, issues=(), comments=()):
         temporary = self.fixture.with_suffix(".tmp")
         temporary.write_text(json.dumps({"issues": issues, "comments": comments}))
         temporary.replace(self.fixture)
 
-    def records(self, file):
-        if not file.exists():
-            return []
-        data = file.read_text()
-        # An observer may open the append-only log just before the writer flushes its final entry.
-        return [json.loads(line) for line in data.splitlines(keepends=True) if line.endswith("\n")]
-
     def until(self, condition, message):
-        deadline = time.monotonic() + 20
+        deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
             if result := condition():
                 return result
             time.sleep(0.025)
         self.fail(message)
 
-    def command(self, role, mode, state=None, script=None):
-        return [sys.executable, "-B", str(script or self.script), role, *mode, "--repo", REPO,
-                "--state", str(state or self.state), "--interval", "1"]
+    def command(self, mode, state):
+        return [sys.executable, "-B", str(self.script), "implementer", mode, "--repo", REPO,
+                "--state", str(state), "--interval", "1"]
 
-    def run_cli(self, mode, role="implementer", state=None, script=None, thread=None, **overrides):
-        env = dict(self.env, **overrides)
-        if thread:
-            env["CODEX_THREAD_ID"] = thread
-        return subprocess.run(self.command(role, mode, state, script), env=env,
-                              capture_output=True, text=True, timeout=20)
+    def run_cli(self, args, state):
+        return subprocess.run(self.command(args[0], state) + args[1:], env=self.env,
+                              capture_output=True, text=True, timeout=10)
+
+    def prime(self, state):
+        result = self.run_cli(["wait", "--timeout", "0"], state)
+        self.assertEqual(result.returncode, events.TIMED_OUT, result.stderr)
 
     @contextmanager
     def foreground(self, mode, state):
-        command = self.command("implementer", [mode], state) + ["--interval", "60"]
-        with subprocess.Popen(command, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+        with subprocess.Popen(self.command(mode, state), env=self.env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
             try:
                 self.until(state.exists, "foreground listener did not initialize")
                 yield process
@@ -1491,159 +1117,27 @@ sys.exit(collaboration_events.main())
                     process.terminate()
                 process.communicate(timeout=10)
 
-    def prime(self, state=None, role="implementer"):
-        result = self.run_cli(["wait", "--timeout", "0"], state=state, role=role)
-        self.assertEqual(result.returncode, events.TIMED_OUT, result.stderr)
-
-    def start_listener(self, thread, state=None, script=None, role="implementer", options=(), **overrides):
-        result = self.run_cli(["watch", "--codex", *options], role=role, thread=thread, state=state,
-                              script=script, **overrides)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        line = re.fullmatch(r"Codex listener PID ([0-9]+); log (.+)\n", result.stdout)
-        self.assertIsNotNone(line, result.stdout)
-        pid = int(line[1])
-        self.addCleanup(self.stop_listener, pid)
-        self.assertEqual(os.getpgid(pid), pid)
-        self.assertTrue(Path(line[2]).is_file())
-        return pid
-
-    def pid_alive(self, pid):
-        result = subprocess.run(["ps", "-p", str(pid), "-o", "stat="], capture_output=True, text=True)
-        return result.returncode == 0 and not result.stdout.lstrip().startswith("Z")
-
-    def stop_listener(self, pid, sig=signal.SIGTERM):
-        if self.pid_alive(pid):
-            try:
-                os.kill(pid, sig)
-            except ProcessLookupError:
-                return
-            self.until(lambda: not self.pid_alive(pid), f"listener {pid} did not stop")
-
-    def test_queue_failure_retries_one_batched_message(self):
-        self.prime()
-        before = self.state.read_bytes()
-        self.reject.touch()
-        self.publish([issue(7, ["status:ready"], title="UNTRUSTED TITLE")],
-                     [comment(11, 7, "角色：主管\nUNTRUSTED BODY")])
-        self.start_listener("thread-a")
-        first = self.until(lambda: self.records(self.attempts), "no queue attempt")[0]
-        self.assertEqual(self.state.read_bytes(), before)
-        self.assertEqual(self.records(self.queues), [])
-        # This label is gone by the retry. A replacement must still deliver the saved batch.
-        self.publish()
-        retry_pid = self.start_listener("thread-b")
-        self.assertTrue(self.pid_alive(retry_pid))
-        self.reject.unlink()
-        self.until(lambda: self.records(self.queues), "queue was not retried")
-        self.until(lambda: self.state.read_bytes() != before, "delivery did not advance the cursor")
+    def test_watch_flushes_only_actionable_output_while_running(self):
+        self.prime(self.state)
+        self.publish([issue(7, ["status:ready"]), issue(8, ["status:approved"], pull=True),
+                      issue(9, ["status:changes"])],
+                     [comment(11, 7, "角色：审核\n等裁决")])
         steps = expected_steps("implementer")
-        self.assertEqual(first["message"],
-                         f"#7 issue labeled status:ready https://github.com/{REPO}/issues/7\n{steps['ready']}\n\n"
-                         f"#7 comment https://github.com/{REPO}/issues/7#issuecomment-11\n{steps['comment']}\n\n"
-                         f"{steps['codex-next']}")
-        self.assertEqual(self.records(self.queues), [dict(first, thread="thread-b")])
-
-    def test_handover_after_idle_or_sigkill_preserves_other_positions(self):
-        # Include paths with the same stem: their temporary cursor files must also differ.
-        other = self.state.with_suffix(".other")
-        old = self.start_listener("old")
-        independent = self.start_listener("independent", state=other)
-        self.until(lambda: self.state.exists() and other.exists(), "positions not initialized")
-        replacement = self.start_listener("replacement")
-        self.until(lambda: not self.pid_alive(old), "replaced listener did not exit")
-        self.publish([issue(7, ["status:ready"])])
-        self.until(lambda: len(self.records(self.queues)) >= 2, "both positions did not receive the new event")
-        self.assertCountEqual([item["thread"] for item in self.records(self.queues)], ["replacement", "independent"])
-        self.until(lambda: json.loads(self.state.read_bytes())["items"].get("7"), "cursor did not advance")
-        self.stop_listener(replacement, signal.SIGKILL)
-        final = self.start_listener("after-kill")
-        self.publish([issue(7, ["status:ready"]), issue(8, ["status:ready"])])
-        self.until(lambda: len(self.records(self.queues)) >= 4, "delivery after SIGKILL did not reach both listeners")
-        after = self.records(self.queues)[2:]
-        self.assertCountEqual([item["thread"] for item in after], ["after-kill", "independent"])
-        self.assertTrue(all(item["message"].startswith("#8 ") for item in after))
-        self.assertTrue(self.pid_alive(independent) and self.pid_alive(final))
-
-    def test_foreground_conflicts_and_pending_does_not_take_the_lock(self):
-        self.prime()
-        previous = self.state.read_bytes()
-        pid = self.start_listener("owning-thread", CCX_TEST_GH_FAILURE="1")
-        for mode in ("wait", "watch"):
-            with self.subTest(mode=mode):
-                rejected = self.run_cli([mode])
-                self.assertEqual(rejected.returncode, events.FAILED, rejected.stdout)
-                self.assertIn("Codex session owning-thread", rejected.stderr)
-                self.assertIn(f"PID {pid}", rejected.stderr)
-                self.assertEqual(self.state.read_bytes(), previous)
-        inside_codex = self.run_cli(["watch"], thread="other-thread")
-        self.assertEqual(inside_codex.returncode, events.FAILED)
-        self.assertIn("Codex session owning-thread", inside_codex.stderr)
-        self.assertIn("implementer watch --codex", inside_codex.stderr)
-        self.assertEqual(self.run_cli(["pending"]).returncode, 0)
-        self.assertEqual(self.state.read_bytes(), previous)
-        self.stop_listener(pid)
-        for mode in ("wait", "watch"):
-            with self.subTest(foreground=mode):
-                state = self.directory / mode / "foreground.json"
-                with self.foreground(mode, state) as owner:
-                    before = state.read_bytes()
-                    rejected = self.run_cli(["watch", "--codex"], state=state, thread="next")
-                    self.assertEqual(rejected.returncode, events.FAILED, rejected.stdout)
-                    self.assertIn("stop the running implementer wait or watch", rejected.stderr)
-                    self.assertIn(f"PID {owner.pid}", rejected.stderr)
-                    self.assertEqual(state.read_bytes(), before)
-
-    def test_running_listener_follows_the_codex_shim_after_upgrade(self):
-        self.prime()
-        before = self.state.read_bytes()
-        shim = self.bin / "codex"
-        old_codex = self.directory / "codex-1"
-        new_codex = self.directory / "codex-2"
-        shim.replace(old_codex)
-        shutil.copy2(old_codex, new_codex)
-        shim.symlink_to(old_codex)
-        self.start_listener("upgrading")
-        updated_shim = self.bin / "codex-next"
-        updated_shim.symlink_to(new_codex)
-        updated_shim.replace(shim)
-        old_codex.unlink()
-        self.publish([issue(7, ["status:ready"])])
-        self.until(lambda: self.records(self.queues), "the upgraded CLI did not deliver the event")
-        self.until(lambda: self.state.read_bytes() != before, "the upgraded CLI did not advance the position")
-        self.assertEqual([item["thread"] for item in self.records(self.queues)], ["upgrading"])
-
-    def test_replaced_or_removed_control_pipe_stops_the_old_listener(self):
-        for operation in ("remove", "replace"):
-            with self.subTest(operation=operation):
-                state = self.directory / operation / "role.json"
-                self.prime(state)
-                old = self.start_listener(operation, state=state)
-                fifo = events.runtime_path(state) / "stop"
-                if operation == "remove":
-                    shutil.rmtree(state.parent)
-                else:
-                    new_fifo = fifo.with_name("replacement")
-                    os.mkfifo(new_fifo)
-                    new_fifo.replace(fifo)
-                self.until(lambda: not self.pid_alive(old), "orphan listener stayed alive")
-                if operation == "remove":
-                    self.assertFalse(state.parent.exists())
-
-    def test_failed_replacement_reports_that_no_listener_is_left(self):
-        self.prime()
-        previous = self.state.read_bytes()
-        old = self.start_listener("old", CCX_TEST_GH_FAILURE="1")
-        log = self.state.with_name(self.state.name + ".codex.log")
-        log.rename(log.with_suffix(".saved"))
-        log.mkdir()  # Fail the replacement after it has acquired the released position.
-        result = self.run_cli(["watch", "--codex"], thread="replacement")
-        self.assertEqual(result.returncode, events.FAILED, result.stdout)
-        self.assertIn("no listener is running", result.stderr)
-        self.assertIn("implementer watch --codex", result.stderr)
-        self.assertIn("implementer wait", result.stderr)
-        self.until(lambda: not self.pid_alive(old), "old listener did not exit")
-        self.assertEqual(self.state.read_bytes(), previous)
-        self.prime()
+        expected = (f"#7 issue labeled status:ready: Task https://github.com/{REPO}/issues/7\n"
+                    f"{steps['ready']}\n{steps['watch-next']}\n").encode()
+        with self.foreground("watch", self.state) as process:
+            output = bytearray()
+            deadline = time.monotonic() + 8
+            while len(output) < len(expected):
+                remaining = max(0, deadline - time.monotonic())
+                ready, _, _ = select.select([process.stdout], [], [], remaining)
+                self.assertTrue(ready, "watch did not flush its output")
+                chunk = os.read(process.stdout.fileno(), 16384)
+                self.assertTrue(chunk, "watch exited before reporting the event")
+                output.extend(chunk)
+            self.assertEqual(output, expected)
+            self.assertIsNone(process.poll())
+        self.prime(self.state)
 
     def test_two_foreground_listeners_cannot_share_a_position(self):
         for mode in ("wait", "watch"):
@@ -1666,64 +1160,6 @@ sys.exit(collaboration_events.main())
                     owner.send_signal(sig)
                     self.assertEqual(owner.wait(timeout=10), -sig)
                 self.prime(state)
-
-    def test_missing_queue_support_leaves_cursor_unchanged(self):
-        self.prime()
-        previous = self.state.read_bytes()
-        for overrides in ({"PATH": ""}, {"CCX_TEST_QUEUE_UNAVAILABLE": "1"}):
-            with self.subTest(overrides=overrides):
-                result = self.run_cli(["watch", "--codex"], thread="no-queue", **overrides)
-                self.assertEqual(result.returncode, events.FAILED)
-                self.assertIn("codex queue is unavailable", result.stderr)
-                self.assertIn("implementer wait", result.stderr)
-                self.assertEqual(self.state.read_bytes(), previous)
-
-    def test_lead_codex_worker_uses_the_prompt_snapshot_and_the_idle_flag(self):
-        self.prime(role="lead")
-        self.start_listener("lead", role="lead", options=("--idle", "1"))
-        prompt = events.ROOT / events.IDLE_PROMPTS
-        copied = events.runtime_path(self.state) / events.IDLE_PROMPTS
-        self.assertEqual(copied.read_bytes(), prompt.read_bytes())
-        messages = self.until(lambda: self.records(self.queues), "lead worker did not send an idle prompt")
-        self.assertEqual(messages[0]["thread"], "lead")
-        message = messages[0]["message"]
-        (title, _), text = events.read_idle_prompts(prompt)[0]
-        self.assertIn(f"\n\n{title}\n\n{text}\n", message)
-        self.assertIn(expected_steps("lead")["idle"], message)
-        self.assertTrue(message.endswith(expected_steps("lead")["codex-next"]))
-
-    def test_source_worktree_can_be_removed_and_lead_watch_keeps_running(self):
-        repo = self.directory / "repo"
-        worktree = self.directory / "worktree"
-        subprocess.run(["git", "init", "-q", str(repo)], check=True)
-        git = ["git", "-C", str(repo), "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false"]
-        subprocess.run(git + ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
-                              "commit", "--allow-empty", "-qm", "Fixture"], check=True)
-        subprocess.run(git + ["worktree", "add", "-q", "--detach", str(worktree), "HEAD"], check=True)
-        for relative in ("tools/collaboration_events.py", "docs/collaboration/implementer.md"):
-            target = worktree / relative
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(events.ROOT / relative, target)
-        self.prime()
-        pid = self.start_listener("detached", script=worktree / "tools" / "collaboration_events.py")
-        subprocess.run(git + ["worktree", "remove", "--force", str(worktree)], check=True)
-        self.assertFalse(worktree.exists())
-        lead = self.state.with_name("lead.json")
-        self.prime(lead, "lead")
-        output = self.directory / "lead.out"
-        with output.open("w") as out, subprocess.Popen(self.command("lead", ["watch"], lead),
-                                                        env=self.env, stdout=out, stderr=subprocess.PIPE) as monitor:
-            try:
-                self.publish([issue(7, ["status:ready"]), issue(8, ["status:in-progress"])])
-                messages = self.until(lambda: self.records(self.queues), "deleted worktree stopped delivery")
-                self.assertEqual([item["thread"] for item in messages], ["detached"])
-                self.assertIn("#7 issue labeled status:ready", messages[0]["message"])
-                self.until(lambda: "#8 issue labeled status:in-progress" in output.read_text(),
-                           "lead watch stopped reporting events")
-                self.assertTrue(self.pid_alive(pid))
-            finally:
-                monitor.terminate()
-                monitor.communicate(timeout=10)
 
 
 def event_blocks(output, keep_url=False):
