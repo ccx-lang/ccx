@@ -79,6 +79,10 @@ python3 tools/collaboration_events.py ROLE watch --codex   # 把需要处理的�
 - 同一位置文件同时只由一个监听使用。后启动的 `watch --codex` 会接管旧 Codex 监听。Codex 监听运行时，`wait` 和普通 `watch` 报出接收事件的会话后退出。普通 `wait` 或 `watch` 运行时，`watch --codex` 提示先停止它。`pending` 可同时运行。
 - 默认每 60 秒查询一次，可用 `--interval` 调整。两个角色默认使用各自的位置文件。需要独立监听时，用 `--state FILE` 给每个进程指定不同的位置文件。`--repo OWNER/NAME` 指定仓库，默认取当前检出的仓库。
 
+### 后台命令完成通知
+
+实现者在 Codex 会话里用 `implementer run --codex -- COMMAND` 运行后台门禁，见[等待后台任务](implementer.md#等待后台任务)。工具保留命令的输出和退出状态，命令无法启动或被信号结束时也送一条通知。通知包含命令的简短名称、退出状态、耗时和实现者文档中的后续步骤。送达失败时在标准错误上说明，命令的退出状态照常返回。启动前校验通知中的处理步骤，缺少 Codex 或会话编号时会在启动前提醒。用 `SIGTERM` 中断时，工具将信号转发给内层进程组，最多给 10 秒清理，再强制结束仍在运行的组成员。用 `SIGKILL` 结束通知命令会让内层任务继续运行，也不会送达通知。
+
 ## 与 main 同步
 
 `main` 要求分支与它同步才能合并。Change record 检查和推送钩子拒绝含合并提交的功能分支。GitHub 的 Update branch 要么产生合并提交，要么在服务器上变基而绕过本地门禁和性能记录，所以不使用。PR 落后于 `main` 而不能合并，或与 `main` 冲突时：
