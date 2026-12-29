@@ -38,10 +38,15 @@ static void definition(Frontend *c, unsigned id, const Declarator *decl, unsigne
             if (i || abi::strcmp(decl->params[i].name, "self"))
                 c->mark_source(types::SOURCE_PARAMETER);
         }
-        local(c, decl->params[i].name, dest, 0, scope, loc);
+        if (kind(c, t) == C_HEAP) {
+            dest.flags |= EXPR_HEAP_PARAMETER;
+            managed_local(c, decl->params[i].name, dest, scope, loc);
+        } else {
+            local(c, decl->params[i].name, dest, 0, scope, loc);
+        }
     }
     unsigned region = c->coverage_region(loc, types::COVERAGE_FUNCTION);
-    compound(c, scope);
+    compound(c, scope, 1);
     c->coverage_end(region, c->p->previous_end);
     for (i = 0; i < c->label_count; ++i)
         if (!c->labels[i].defined)
@@ -911,9 +916,13 @@ static void external(Frontend *c)
         abi::fail(loc, "symbol is both a function and a global object", symbol);
     parameter_list(c, &decl, type);
     if (c_abi)
-        for (unsigned arg = 0; arg < decl.type.argc; ++arg)
-            if (kind(c, decl.type.args[arg]) == C_SPAN)
+        for (unsigned arg = 0; arg < decl.type.argc; ++arg) {
+            CKind parameter = kind(c, decl.type.args[arg]);
+            if (parameter == C_SPAN)
                 abi::fail(loc, "span parameter is not part of the C ABI", nullptr);
+            if (heap_kind(parameter))
+                abi::fail(loc, "heap parameter is not part of the C ABI", nullptr);
+        }
     if (method_record >= 0)
         method_receiver(c, &decl, (unsigned)method_record, 0, loc);
     id = find_function(c, symbol);

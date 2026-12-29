@@ -28,12 +28,12 @@ static Label *label(Frontend *c, source::Location loc, const char *id)
     return entry;
 }
 
-static void compound(Frontend *c, unsigned scope)
+static void compound(Frontend *c, unsigned scope, int function_body)
 {
     unsigned heap_scope = c->control.heap_scope;
     unsigned parent = begin_source_construct(c, "block", c->p->loc);
     abi::expect(c->p, "{");
-    while (!abi::take(c->p, "}")) {
+    while (!is(c, "}")) {
         if (c->block < 0 && !is(c, "case") && !is(c, "default") && !label_ahead(c->p))
             c->enter_block(c->new_block(c->p->loc));
         if (abi::static_assert_keyword(c->p->text))
@@ -45,8 +45,12 @@ static void compound(Frontend *c, unsigned scope)
         } else
             statement(c);
     }
-    if (c->block >= 0 && c->control.heap_scope != heap_scope)
-        heap_cleanup(c, scope, c->p->loc);
+    source::Location closing = c->p->loc;
+    abi::next(c->p);
+    /* Parameters and the outermost locals share a cleanup boundary. */
+    int release_parameters = function_body && heap_scope;
+    if (c->block >= 0 && (c->control.heap_scope != heap_scope || release_parameters))
+        heap_cleanup(c, scope, release_parameters ? closing : c->p->loc);
     c->control.heap_scope = heap_scope;
     c->local_count = scope;
     c->trace.parent = parent;
@@ -511,7 +515,7 @@ static void statement_body(Frontend *c)
     if (test_syntax(c) && is(c, "assert")) {
         test_assertion(c);
     } else if (is(c, "{")) {
-        compound(c, c->local_count);
+        compound(c, c->local_count, 0);
     } else if (abi::take(p, "goto")) {
         char id[types::NAME_SIZE];
         Label *dest;

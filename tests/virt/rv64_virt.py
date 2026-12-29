@@ -78,13 +78,14 @@ def main():
     args = parser.parse_args()
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
-    for name in ("boot", "returned", "managed_heap"):
+    for name in ("boot", "returned", "managed_heap", "heap_parameters"):
         subprocess.run([args.compiler.resolve(), "build", f"tests/virt/{name}.build", "-o", output / f"{name}.elf"],
                        check=True)
     variants(output / "boot.elf", output)
     _, returned = program_headers((output / "returned.elf").read_bytes())
     assert [hdr[1] for hdr in returned] == [5, 4]
     program_headers((output / "managed_heap.elf").read_bytes())
+    program_headers((output / "heap_parameters.elf").read_bytes())
     if args.compile_only:
         return
     qemu = shutil.which(os.environ.get("QEMU_SYSTEM_RISCV64", "qemu-system-riscv64"))
@@ -96,6 +97,7 @@ def main():
     boot(qemu, output / "bad-data.elf", 7, b"rv64 virt: failed\n", 10)
     boot(qemu, output / "returned.elf", None, b"rv64 virt: returned\n", 3)
     boot(qemu, output / "managed_heap.elf", 0, b"rv64 virt: managed heap ok\n", 10)
+    boot(qemu, output / "heap_parameters.elf", 0, b"rv64 virt: heap parameters ok\n", 10)
 
 
 if __name__ == "__main__":

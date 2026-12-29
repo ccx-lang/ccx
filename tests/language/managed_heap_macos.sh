@@ -49,6 +49,12 @@ grep -Fq 'read_heap_and_pointer subscript -> index - 1' "$tmp/heap-mutations"
 grep -Eq '^KILLED [0-9]+ .*increment_borrowed_element store i32 -> delete by .*mutates_increment_of_a_borrowed_element \(assertion ' \
     "$tmp/borrow-mutations"
 
+"$ccx" test tests/language/managed_heap_macos.build --target-file="targets/$target.target" \
+    --filter=tests.heap_language::releases_heap_parameter_on_fallthrough --mutate > "$tmp/fallthrough-mutations"
+grep -Fxq 'Baseline: 1 passed, 0 failed, 0 errors' "$tmp/fallthrough-mutations"
+grep -Eq '^KILLED [0-9]+ .*store_then_fall_through store i32 -> delete by .*releases_heap_parameter_on_fallthrough \(assertion ' \
+    "$tmp/fallthrough-mutations"
+
 sh tests/language/managed_heap_frontend.sh "$ccx" "$target"
 
 cat > "$tmp/view.ccx" <<'EOF'
@@ -74,7 +80,7 @@ EOF
 project "$tmp/view.build" "$tmp/projected-view"
 expect_42 "$tmp/projected-view"
 
-for fixture in managed_heap_allocator heap_reference_syntax; do
+for fixture in managed_heap_allocator heap_reference_syntax heap_parameters; do
     manifest="tests/language/$fixture.build"
     for optimization in -O0 -O1; do
         "$ccx" build "$manifest" --target-file="targets/$target.target" "$optimization" -o "$tmp/$fixture"

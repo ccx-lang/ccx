@@ -16,6 +16,10 @@ mkdir -p "$out"
 "$ccx" --target="$target" -O1 --emit=exe tests/language/unreachable.ccx -o "$out/unreachable.exe"
 "$ccx" build tests/language/managed_heap_allocator.build --target-file="targets/$target.target" \
     -O1 -o "$out/managed-heap.exe"
+for optimization in 0 1; do
+    "$ccx" build tests/language/heap_parameters.build --target-file="targets/$target.target" \
+        -O"$optimization" -o "$out/heap-parameters-O$optimization.exe"
+done
 if [ -n "$clang" ]; then
     "$clang" --target=x86_64-pc-windows-msvc -O1 -ffreestanding -fno-stack-protector \
         -c tests/interop/pe/pdb_probe.c -o "$out/pdb-probe.obj"

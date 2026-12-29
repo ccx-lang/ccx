@@ -255,6 +255,31 @@ grep -Fxq "$tmp/single.ccx:1:53: heap operations require ccx build with a manife
 test ! -e "$tmp/single"
 "$ccx" --target="$target" --emit=obj "$tmp/single.ccx" -o "$tmp/single.o"
 
+cat > "$tmp/parameter-cleanup.ccx" <<'SOURCE'
+module tests.parameter_cleanup;
+export struct Node { int value; };
+export void finish(heap Node node)
+{
+}
+SOURCE
+"$ccx" --target="$target" --emit=ir --ir-meta=all "$tmp/parameter-cleanup.ccx" -o "$tmp/parameter-cleanup.ir"
+origin=$(sed -n 's/^  heap\.release .* !origin(\(![0-9][0-9]*\))$/\1/p' "$tmp/parameter-cleanup.ir")
+test -n "$origin"
+grep -F "$origin = distinct src.operation " "$tmp/parameter-cleanup.ir" | grep -Fq "loc: \"$tmp/parameter-cleanup.ccx\":5:1,"
+"$ccx" --target="$target" --emit=obj --meta-map="$tmp/parameter-cleanup.map" \
+    "$tmp/parameter-cleanup.ccx" -o "$tmp/parameter-cleanup.o"
+grep -Fxq 'ccx-meta-map 1' "$tmp/parameter-cleanup.map"
+grep -Eq '^[0-9].* 5 1$' "$tmp/parameter-cleanup.map"
+printf 'ccx-profile 1\ntarget %s\nsha256 x"%064d"\n' "$target" 0 > "$tmp/parameter-cleanup.profile"
+"$ccx" --target="$target" --emit=obj --profile="$tmp/parameter-cleanup.profile" \
+    "$tmp/parameter-cleanup.ccx" -o "$tmp/parameter-cleanup-profile.o"
+if "$ccx" --target="$target" --emit=exe "$tmp/parameter-cleanup.ccx" -o "$tmp/parameter-cleanup" 2>"$tmp/error"; then
+    printf 'expected a missing heap runtime diagnostic for the parameter cleanup\n' >&2
+    exit 1
+fi
+grep -Fxq "$tmp/parameter-cleanup.ccx:5:1: heap operations require ccx build with a manifest linking runtime.heap_abi and an allocator: __ccx_heap_release" "$tmp/error"
+test ! -e "$tmp/parameter-cleanup"
+
 cat > "$tmp/foreach-ir.ccx" <<'EOF'
 module tests.foreach_ir;
 export int sum_current(void)
@@ -301,3 +326,94 @@ if grep -Fq 'unreachable' "$tmp/foreach-span.ir"; then
     printf 'current foreach span element must reuse its loop check\n' >&2
     exit 1
 fi
+
+# Heap parameters have a reference shape and require a direct CCX ABI call.
+reject 2:7 'single heap parameter requires a struct or union; use T name for a value or span T name or heap T name[] for a group' \
+    'int f(heap int n);'
+reject 2:7 'single heap parameter requires a struct or union; use T name for a value or span T name or heap T name[] for a group' \
+    'int f(heap const int n);'
+reject 2:7 'single heap parameter requires a struct or union; use T name for a value or span T name or heap T name[] for a group' \
+    'int f(weak heap int n);'
+reject 2:28 'single heap parameter requires a struct or union; use T name for a value or span T name or heap T name[] for a group' \
+    'typedef int *IntPtr; int f(heap IntPtr n);'
+reject 2:24 'single heap parameter requires a struct or union; use T name for a value or span T name or heap T name[] for a group' \
+    'enum Kind { k }; int f(heap enum Kind n);'
+reject 2:7 'single heap parameter requires a struct or union; use T name for a value or span T name or heap T name[] for a group' \
+    'int f(heap bool n);'
+reject 2:18 'heap group parameter uses [] without a length' \
+    'int f(heap int n[2]);'
+reject 2:20 'write [] after a heap variable or field name' \
+    'void f(heap int[] m);'
+reject 2:1 'heap parameter is not part of the C ABI' \
+    'extern "C" int f(heap int n[]);'
+reject 2:35 'heap parameter requires a direct function' \
+    'typedef int (*Visit)(heap int n[]);'
+reject 2:1 'parameter name required in definition: ccx.module.tests.invalid.f' \
+    'int f(heap int[]) { return 0; }'
+
+# Read-only paths cannot write members, elements or reference slots.
+reject 2:65 'assignment requires a modifiable lvalue' \
+    'struct Node { int value; }; void f(heap const Node n) { n.value = 1; }'
+reject 2:91 'assignment requires a modifiable lvalue' \
+    'struct Node { heap Node next; int value; }; void f(heap const Node n) { n.next.next.value = 1; }'
+reject 2:69 'assignment requires a modifiable lvalue' \
+    'struct Node { heap Node next; }; void f(heap const Node n) { n.next = n.next.next; }'
+reject 2:73 'assignment requires a modifiable lvalue' \
+    'struct Node { heap int data[]; }; void f(heap const Node n) { n.data[0] = n.data[1]; }'
+reject 2:82 'assignment requires a modifiable lvalue' \
+    'struct Node { heap Node children[]; }; void f(heap const Node n) { n.children[0] = n.children[1]; }'
+reject 2:110 'assignment requires a modifiable lvalue' \
+    'struct Leaf { int value; }; struct Node { heap Leaf children[]; }; void f(heap const Node n) { n.children[0] = n.children[1]; }'
+reject 2:69 'assignment requires a modifiable lvalue' \
+    'struct Node { heap Node next; }; void f(heap const Node n) { n.next = nullptr; }'
+reject 2:79 'assignment requires a modifiable lvalue' \
+    'struct Node { heap Node children[]; }; void f(heap const Node n) { n.children = Node[2]; }'
+reject 2:65 'assignment requires a modifiable lvalue' \
+    'struct Node { int value; }; void f(heap const Node n) { n.value += 1; }'
+reject 2:57 'increment requires a modifiable integer or pointer object' \
+    'struct Node { int value; }; void f(heap const Node n) { ++n.value; }'
+
+# Copying, borrowing, promoting and calling preserve read-only access.
+reject 2:72 'heap assignment requires a compatible element type' \
+    'struct Node { heap Node next; }; void f(heap const Node n) { heap Node child = n.next; }'
+reject 2:82 'heap assignment requires a compatible element type' \
+    'struct Node { heap Node next; }; void f(heap Node a, heap const Node b) { a.next = b.next; }'
+reject 2:72 'heap assignment requires a compatible element type' \
+    'struct Node { int value; }; void f(weak heap const Node n) { heap Node original = n; }'
+reject 2:68 'span element types or qualifiers do not match' \
+    'struct Node { int data[2]; }; void f(heap const Node n) { span int view = n.data; }'
+reject 2:113 'assignment requires a modifiable lvalue' \
+    'struct Node { heap Node next; int value; }; void f(heap const Node nodes[]) { foreach (n in nodes) n.next.value = 1; }'
+reject 2:104 'assignment requires a modifiable lvalue' \
+    'struct Node { heap Node next; int value; }; void f(span const struct Node nodes) { nodes[0].next.value = 1; }'
+reject 2:99 'assignment requires a modifiable lvalue' \
+    'struct Node { heap Node next; int value; }; void f(void) { const struct Node n = {}; n.next.value = 1; }'
+reject 2:70 'heap return requires the declared heap type' \
+    'struct Node { heap Node next; }; heap Node leak(heap const Node n) { return n.next; }'
+reject 2:82 'heap assignment requires a compatible element type' \
+    'struct Node { int value; }; void clear(heap Node n); void f(heap const Node n) { clear(n); }'
+reject 2:45 'assignment requires a modifiable lvalue' \
+    'void f(heap const int values[]) { values[0] = 1; }'
+reject 2:115 'cannot remove const from a managed structure' \
+    'struct Node { int value; }; struct Box { heap Node node; }; struct Box f(heap Node n) { const struct Box b = {n}; return b; }'
+reject 2:115 'cannot remove const from a managed structure' \
+    'struct Node { int value; }; struct Box { heap Node node; }; const struct Box box(void); void f(void) { struct Box b = box(); }'
+reject 2:106 'heap assignment requires a compatible element type' \
+    'struct Node { int value; }; struct Box { heap Node node; }; void f(heap const Node n) { const struct Box b = {n}; }'
+
+cat > "$tmp/heap_call_const.ccx" <<'SOURCE'
+module tests.heap_call_const;
+import tests.heap_parameters_lib as lib;
+void reject_const(heap const lib::Node node)
+{
+    lib::forward(node);
+}
+SOURCE
+printf 'target targets/%s.target\nmodule tests.heap_parameters_lib tests/language/heap_parameters_lib.ccx\nmodule tests.heap_call_const %s/heap_call_const.ccx\nentry tests.heap_call_const\n' \
+    "$target" "$tmp" > "$tmp/heap_call_const.build"
+if "$ccx" build "$tmp/heap_call_const.build" --emit=host-c -o "$tmp/heap_call_const.c" 2>"$tmp/error"; then
+    printf '%s\n' 'expected rejection when passing a const heap reference across modules' >&2
+    exit 1
+fi
+grep -Fxq "$tmp/heap_call_const.ccx:5:5: heap assignment requires a compatible element type" "$tmp/error"
+test ! -e "$tmp/heap_call_const.c"

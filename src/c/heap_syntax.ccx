@@ -7,6 +7,46 @@ static CType heap_group_type(Frontend *c, CType type)
     return intern_extent(c, t.kind, t.ref, 1, t.qualified);
 }
 
+static CType heap_parameter_type(Frontend *c, CType type, char name[types::NAME_SIZE], source::Location loc)
+{
+    types::Parser *p = c->p;
+    types::Parser look = *p;
+    int leading_group = take_empty_heap_brackets(&look);
+    if (!abi::strcmp(look.text, "(") || (leading_group && identifier(look.text)))
+        return declarator(c, type, name, 0);
+    type = declarator_type(c, type);
+    if (identifier(p->text)) {
+        check_test_name(c, p->text, p->loc);
+        abi::module_identifier(p, name);
+    }
+    if (abi::take(p, "[")) {
+        if (!abi::take(p, "]"))
+            abi::fail(p->loc, "heap group parameter uses [] without a length", nullptr);
+        return heap_group_type(c, type);
+    }
+    if (kind(c, c->types[type].ref) != C_RECORD)
+        abi::fail(loc, "single heap parameter requires a struct or union; use T name for a value or span T name or heap T name[] for a group",
+                  nullptr);
+    return type;
+}
+
+/* A read-only path qualifies both the field slot and the object it reaches. */
+static CType heap_field_access_type(Frontend *c, CType type)
+{
+    CTypeInfo t = c->types[type];
+    if (heap_kind(t.kind)) {
+        CType element = qualification(c, t.ref, c->types[t.ref].qualified | QUAL_CONST);
+        return intern_extent(c, t.kind, element, t.extent, t.qualified);
+    }
+    return type;
+}
+
+static int compatible_heap_element(Frontend *c, CType source, CType dest)
+{
+    int qualified = c->types[dest].qualified;
+    return source == dest || ((qualified & QUAL_CONST) && source == qualification(c, dest, qualified & ~QUAL_CONST));
+}
+
 static void check_heap_element_shape(Frontend *c, CType type, source::Location loc)
 {
     CTypeInfo t = c->types[type];
@@ -192,9 +232,7 @@ static Expr heap_source(Frontend *c, CType type, int allow_comma)
     *c->p = look;
     CType element = form == HEAP_SOURCE_OBJECT ? heap_braced_element_type(c) : heap_element_type(c);
     CType target = c->types[type].ref;
-    int target_qualifiers = c->types[target].qualified;
-    if (element != target && (!(target_qualifiers & QUAL_CONST) ||
-                              element != qualification(c, target, target_qualifiers & ~QUAL_CONST)))
+    if (!compatible_heap_element(c, element, target))
         abi::fail(loc, "heap allocation must use the destination element type", nullptr);
     types::Value value;
     if (form == HEAP_SOURCE_OBJECT) {
