@@ -1,0 +1,80 @@
+module ccx.c;
+
+static types::Value named_value(source::Location loc, const char *name);
+static Expr object(Frontend *c, CType type, source::Location loc);
+
+static int temporary_objects_enabled(const Frontend *c)
+{
+    /* Both instruction-rewinding parsers set bounds.skip before lowering their
+       operands. Leave pool state untouched while evaluating them. */
+    return c->fn && c->function.temporaries.function == c->fn && !c->bounds.skip && !c->constant_depth;
+}
+
+static void temporary_boundary(Frontend *c)
+{
+    if (temporary_objects_enabled(c))
+        ++c->function.temporaries.expression;
+}
+
+/* Check only the front-end paths that form an observable address. A value
+   from a conditional merge is pinned before it becomes a block parameter. */
+static void pin_temporary_address(Frontend *c, const types::Value *value)
+{
+    TemporaryObjects *state = &c->function.temporaries;
+    if (!state->count || !temporary_objects_enabled(c))
+        return;
+    const types::Function *f = state->function;
+    while (value->name[0]) {
+        int id = abi::ir_value(f, value->name);
+        if (id < 0 || f->def[id].order < 0)
+            return;
+        const types::Operation *op = &f->op[f->def[id].order];
+        if (op->kind == types::PTRADD) {
+            value = &op->args[0];
+            continue;
+        }
+        if (op->kind == types::ALLOC)
+            for (unsigned i = 0; i < state->count; ++i)
+                if (state->slots[i].id == (unsigned)id) {
+                    state->slots[i] = state->slots[--state->count];
+                    return;
+                }
+        return;
+    }
+}
+
+static TemporarySlot *reusable_temporary(TemporaryObjects *state, unsigned size, unsigned align)
+{
+    TemporarySlot *best = nullptr;
+    for (unsigned i = 0; i < state->count; ++i) {
+        TemporarySlot *slot = &state->slots[i];
+        if (slot->expression == state->expression || slot->size < size || slot->alignment < align)
+            continue;
+        if (!best || slot->size < best->size)
+            best = slot;
+    }
+    return best;
+}
+
+static Expr temporary_aggregate(Frontend *c, CType type, source::Location loc)
+{
+    if (!temporary_objects_enabled(c) || c->block < 0 || kind(c, type) != C_RECORD || managed_record(c, type))
+        return object(c, type, loc);
+    TemporaryObjects *state = &c->function.temporaries;
+    unsigned align, size = layout(c, type, &align, loc);
+    if (size < 32)
+        return object(c, type, loc);
+    TemporarySlot *reuse = reusable_temporary(state, size, align);
+    if (reuse) {
+        /* ALLOC denotes frame storage across the whole function. Use the
+           current source location and type for the new logical object. */
+        reuse->expression = state->expression;
+        return (Expr){type, named_value(loc, c->fn->def[reuse->id].name), 1, 0, 0, 0};
+    }
+    Expr result = object(c, type, loc);
+    if (state->count < TEMPORARY_SLOTS) {
+        unsigned id = c->fn->op[c->fn->operations - 1].result;
+        state->slots[state->count++] = (TemporarySlot){id, size, align, state->expression};
+    }
+    return result;
+}

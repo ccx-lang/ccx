@@ -178,7 +178,7 @@ static void host_method_call(Frontend *c, const Record *r, unsigned id, const ch
 /* Copy a structure view before its members or methods can reach the viewed object. */
 static Expr aggregate_temporary(Frontend *c, Expr view, source::Location loc)
 {
-    Expr temporary = object(c, qualification(c, view.type, 0), loc);
+    Expr temporary = temporary_aggregate(c, qualification(c, view.type, 0), loc);
     copy_object(c, temporary, view, loc);
     temporary.lvalue = AGGREGATE_TEMPORARY;
     return temporary;
@@ -533,6 +533,7 @@ static Expr postfix_tail(Frontend *c, Expr base, const char *start, source::Loca
         if (m->method >= 0) {
             if (base.lvalue == HEAP_ELEMENT)
                 abi::fail(loc, "method cannot borrow a heap element yet", id);
+            pin_temporary_address(c, &base.value);
             Expr receiver = rvalue(pointer(c, base.type), base.value);
             if (!is(c, "("))
                 abi::fail(loc, "method must be called", id);
@@ -583,8 +584,16 @@ static Expr pointer_arithmetic(Frontend *c, Expr base, Expr offset, int subtract
         offset = saved;
         index_loc = base_loc;
     }
-    unsigned extent = kind(c, base.type) == C_ARRAY ? c->types[base.type].extent : 0;
-    base = decay(c, base);
+    int array = kind(c, base.type) == C_ARRAY;
+    unsigned extent = array ? c->types[base.type].extent : 0;
+    /* The subscript forms an lvalue, not an address passed out of its expression.
+       A later address-of, array decay or span binding will pin its storage. */
+    if (subscript && array && base.lvalue != HEAP_ELEMENT) {
+        base.type = pointer(c, array_element(c, base.type));
+        base.lvalue = 0;
+    } else {
+        base = decay(c, base);
+    }
     offset = decay(c, offset);
     if (kind(c, base.type) != C_POINTER || !integer_type(c, offset.type))
         abi::fail(loc, "pointer arithmetic requires a pointer and an integer", nullptr);
@@ -692,6 +701,7 @@ static Expr unary_expression(Frontend *c)
             abi::fail(loc, "cannot take the address of a managed object or element", nullptr);
         if (e.lvalue != LVALUE && kind(c, e.type) != C_FUNCTION)
             abi::fail(loc, "address-of requires an lvalue", nullptr);
+        pin_temporary_address(c, &e.value);
         Expr result = rvalue(pointer(c, e.type), e.value);
         if (e.flags & EXPR_ARRAY_END_LVALUE)
             result.flags = EXPR_ARRAY_END;
@@ -1015,8 +1025,12 @@ static void conditional_result(Frontend *c, Expr value, CType type, unsigned joi
 {
     if (kind(c, type) == C_VOID)
         c->jump(join, loc);
-    else
-        jump_value(c, join, call_argument(c, value, type, loc), loc);
+    else {
+        types::Value argument = call_argument(c, value, type, loc);
+        if (kind(c, type) == C_RECORD)
+            pin_temporary_address(c, &argument);
+        jump_value(c, join, argument, loc);
+    }
 }
 
 static Expr conditional(Frontend *c)
@@ -1177,7 +1191,7 @@ static void discard(Frontend *c, Expr value, source::Location loc)
         return;
     }
     if (k == C_RECORD) {
-        Expr temp = object(c, qualification(c, value.type, 0), loc);
+        Expr temp = temporary_aggregate(c, qualification(c, value.type, 0), loc);
         copy_object(c, temp, value, loc);
     } else {
         load(c, value, loc);

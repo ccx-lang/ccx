@@ -34,6 +34,7 @@ static Expr decay(Frontend *c, Expr e)
     else if (kind(c, e.type) == C_ARRAY) {
         if (e.lvalue == HEAP_ELEMENT)
             abi::fail(e.value.loc, "heap array element cannot decay to a pointer", nullptr);
+        pin_temporary_address(c, &e.value);
         e.type = pointer(c, array_element(c, e.type));
         e.lvalue = 0;
     }
@@ -631,7 +632,7 @@ static types::Value call_argument(Frontend *c, Expr actual, CType type, source::
     if (qualification(c, actual.type, 0) != qualification(c, type, 0) || !actual.value.name[0])
         abi::fail(loc, "by-value argument requires a compatible structure", nullptr);
     if (actual.lvalue == HEAP_ELEMENT || actual.lvalue == HEAP_VIEW || volatile_object(c, actual.type)) {
-        Expr temp = object(c, qualification(c, type, 0), loc);
+        Expr temp = temporary_aggregate(c, qualification(c, type, 0), loc);
         copy_object(c, temp, actual, loc);
         return temp.value;
     }
@@ -696,7 +697,7 @@ static Expr call(Frontend *c, const Prototype *sig, const char *symbol, const Ex
         abi::fail(loc, "too few function arguments", symbol);
     t = abi_type(c, sig->result, &layout, loc);
     if (layout.size)
-        dest = object(c, sig->result, loc);
+        dest = temporary_aggregate(c, sig->result, loc);
     op = c->append(loc, callee ? types::ICALL : types::CALL);
     c->mark_source(types::SOURCE_EXPLICIT);
     op->return_layout = layout;

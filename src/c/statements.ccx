@@ -121,6 +121,7 @@ static void for_statement(Frontend *c, source::Location loc)
     loop = (Loop){c->new_block(loc), -1, 0, 0};
     c->jump(head, loc);
     c->enter_block(head);
+    temporary_boundary(c);
     if (abi::take(p, ";")) {
         c->jump(body, loc);
     } else {
@@ -131,6 +132,7 @@ static void for_statement(Frontend *c, source::Location loc)
         conditional_loop(c, test, body, &loop, loc, condition_start, condition_end);
     }
     c->enter_block(loop.repeat);
+    temporary_boundary(c);
     if (!abi::take(p, ")")) {
         Expr value = expression(c);
         discard(c, value, loc);
@@ -643,6 +645,7 @@ static void statement_body(Frontend *c)
         c->enter_block(loop.repeat);
         abi::expect(p, "while");
         abi::expect(p, "(");
+        temporary_boundary(c);
         source::Location condition_start = p->loc;
         test = expression(c);
         source::Location condition_end = p->previous_end;
@@ -693,6 +696,7 @@ static void statement_body(Frontend *c)
 
 static void statement(Frontend *c)
 {
+    temporary_boundary(c);
     types::Parser *p = c->p;
     unsigned region = 0;
     enter_nesting(&c->statement_depth, "statement nesting limit reached", p->loc);
