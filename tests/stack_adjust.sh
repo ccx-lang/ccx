@@ -27,11 +27,35 @@ entry:
 SOURCE
 done
 
+# The loop redefines its short-lived values; %keep lives across every iteration.
+cat >> "$tmp/frames.ir" <<'SOURCE'
+func @frame_reuse(%input: i64) -> i64 {
+entry:
+  %keep = add.wrap.i64 %input, 17
+  br loop(%input, 2)
+loop(%state: i64, %left: i64):
+SOURCE
+previous=%state
+for index in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24; do
+    printf '  %%sum%s = add.wrap.i64 %s, 3\n' "$index" "$previous" >> "$tmp/frames.ir"
+    previous=%sum$index
+done
+cat >> "$tmp/frames.ir" <<'SOURCE'
+  %again = cmp lt.u i64 1, %left
+  %remaining = sub.wrap.i64 %left, 1
+  cbr i32 %again, loop(%sum24, %remaining), finish(%sum24)
+finish(%last: i64):
+  %result = add.wrap.i64 %last, %keep
+  ret %result
+}
+SOURCE
+
 cat > "$tmp/driver.c" <<'SOURCE'
 #include <assert.h>
 #include <stdint.h>
 
 extern uint64_t frame_zero(void);
+extern uint64_t frame_reuse(uint64_t);
 extern uint64_t frame_16(uint64_t);
 extern uint64_t frame_4080(uint64_t);
 extern uint64_t frame_4096(uint64_t);
@@ -41,6 +65,7 @@ int main(void)
 {
     const uint64_t input = UINT64_C(0xA5D423FA89D76102);
     assert(frame_zero() == 7);
+    assert(frame_reuse(input) == 2 * input + 161);
     assert(frame_16(input) == input);
     assert(frame_4080(input - 1) == input - 1);
     assert(frame_4096(input + 3) == input + 3);
@@ -82,6 +107,10 @@ for size in 16 4080 4096 4112; do
     stack_operations "frame_$size"
 done > "$tmp/actual"
 diff -u "$tmp/expected" "$tmp/actual"
+
+# 16 bytes for the edge copy, 40 for persistent values and 24 for live locals.
+otool -tvV "$tmp/O0.o" > "$tmp/out.s"
+stack_operations frame_reuse | grep -Fx 'add sp, sp, #0x50'
 
 cp targets/aarch64-linux-lp64.target targets/libsystem.imports "$tmp/"
 sed '/^abi\.leaf\.registers /,$d' "targets/$target.target" > "$tmp/plain.target"

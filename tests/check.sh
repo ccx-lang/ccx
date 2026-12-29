@@ -443,7 +443,7 @@ reject_nesting 'return ' '- ' 255 1 '' ';' expression
 accept_nesting 'return ' 'id(' 127 1 ')' ';'
 reject_nesting 'return ' 'id(' 128 1 ')' ';' expression
 reject_nesting 'return ' 'x = ' 255 1 '' ';' expression
-accept_nesting '' '{' 255 "x = $(repeat 'id(' 126)1$(repeat ')' 126);" '}' ' return x;'
+sh tests/max_nesting.sh "$ccx"
 reject_nesting '' '{' 256 'x = 1;' '}' ' return x;' statement
 reject_nesting '' '{' 5000 'x = 1;' '}' ' return x;' statement
 # Integer constant expressions count parentheses, unary operators, casts and ?: operands.
@@ -794,7 +794,10 @@ test -x "$tmp/main"
 test "$(od -An -tx1 -j 16 -N 4 "$tmp/main.o" | tr -d '[:space:]')" = 0100f300
 test "$(od -An -tx1 -j 16 -N 4 "$tmp/main" | tr -d '[:space:]')" = 0200f300
 
-"$ccx" --emit=exe tests/ir/ir_operations.ir -o "$tmp/ir_operations"
+ir_execution_fixtures='ir_operations stack_check_use stack_call_destination'
+for fixture in $ir_execution_fixtures; do
+    "$ccx" -O0 --emit=exe "tests/ir/$fixture.ir" -o "$tmp/$fixture"
+done
 
 reject_operation()
 {
@@ -2092,8 +2095,10 @@ for profile in aarch64-linux-lp64 x86-64-linux-lp64; do
     "$ccx" --emit=bin "$tmp/${arch}_constant.ir" -o "$tmp/${arch}_constant.bin"
     bytes=$(od -An -tx1 -v "$tmp/${arch}_constant.bin" | tr -d '[:space:]')
     test "$bytes" = "$expected"
-    sed "s/^target riscv64-linux-lp64$/target $profile/" tests/ir/ir_operations.ir > "$tmp/${arch}_ir_operations.ir"
-    "$ccx" --emit=exe "$tmp/${arch}_ir_operations.ir" -o "$tmp/${arch}_ir_operations"
+    for fixture in $ir_execution_fixtures; do
+        sed "s/^target riscv64-linux-lp64$/target $profile/" "tests/ir/$fixture.ir" > "$tmp/${arch}_$fixture.ir"
+        "$ccx" -O0 --emit=exe "$tmp/${arch}_$fixture.ir" -o "$tmp/${arch}_$fixture"
+    done
     bytes=$(od -An -tx1 -v "$tmp/trap-$profile.bin" | tr -d '[:space:]')
     case $bytes in
         *"$trap_bytes") ;;
@@ -2312,7 +2317,9 @@ if find_linux_runner riscv64; then
     python3 tools/coverage.py "$tmp/arguments-riscv64-linux-lp64.map" "$tmp/arguments.profile" > /dev/null
     run_target "$tmp/legacy_call_linked"
     run_target "$tmp/paired_call_linked"
-    run_target "$tmp/ir_operations"
+    for fixture in $ir_execution_fixtures; do
+        run_target "$tmp/$fixture"
+    done
     run_target "$tmp/linked"
     run_target "$tmp/reversed"
     run_target "$tmp/members"
@@ -2392,7 +2399,7 @@ for machine in aarch64 x86_64; do
         run_source_trap "$native_profile" "$trap_signal" ${runner:+"$runner"}
         run_managed_heap "$native_profile"
         run_union_initializers "$native_profile" ${runner:+"$runner"}
-        for fixture in ir_operations members members_from_ir bitwise boolean nullptr static_assertions integer_widths layout_c11 unions volatile memory_alignment modules modules_platform modules_abi modules_bytes impl_host layout aggregate_views runtime_bootstrap goto aggregate main_args manifest linked string_initializers empty_initializers constant_expressions; do
+        for fixture in $ir_execution_fixtures members members_from_ir bitwise boolean nullptr static_assertions integer_widths layout_c11 unions volatile memory_alignment modules modules_platform modules_abi modules_bytes impl_host layout aggregate_views runtime_bootstrap goto aggregate main_args manifest linked string_initializers empty_initializers constant_expressions; do
             run_target "$tmp/${arch}_$fixture"
         done
         if [ "$arch" = x86 ]; then

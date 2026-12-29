@@ -1,6 +1,7 @@
 """Inputs and checkout state that the bootstrap verification tools record, and their shared checks."""
 
 import shlex
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -57,6 +58,30 @@ def expect_status(command, status, log, diagnostic=None):
         raise RuntimeError(f"expected exit status {status}, got {result.returncode}: {shlex.join(map(str, command))}")
     if diagnostic is not None and diagnostic not in result.stderr:
         raise RuntimeError(f"expected {diagnostic!r} from {shlex.join(map(str, command))}")
+
+
+def check_nesting_stack(compiler, log):
+    """Require Stage 3 to compile the deepest fixture with a 6 MiB stack."""
+    limit_kib = 6 * 1024
+    command = [
+        # A Linux compiler launched via QEMU binfmt has a separate guest stack.
+        "env", f"QEMU_STACK_SIZE={limit_kib * 1024}",
+        "sh", "-c", 'ulimit -c 0; ulimit -S -s "$1" || exit 125; shift; exec "$@"',
+        "stack-limit", str(limit_kib), "sh", ROOT / "tests/max_nesting.sh", compiler,
+    ]
+    log.write(f"$ {shlex.join(map(str, command))}\n")
+    log.flush()
+    result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=False)
+    if result.returncode == 125:
+        raise RuntimeError(f"cannot set the {limit_kib} KiB stack limit; see {log.name}")
+    if result.returncode:
+        stack_faults = {status for fault in (signal.SIGSEGV, signal.SIGBUS)
+                        for status in (-fault, 128 + fault)}
+        reason = "insufficient stack headroom: " if result.returncode in stack_faults else ""
+        raise RuntimeError(f"{reason}maximum parser nesting failed with a "
+                           f"{limit_kib} KiB stack (exit {result.returncode}); see {log.name}")
+    log.write(f"maximum parser nesting passed with a {limit_kib} KiB stack\n")
+    print(f"maximum parser nesting passed with a {limit_kib} KiB stack", flush=True)
 
 
 def example_checks(compiler, work, profile, target_file, log):

@@ -15,7 +15,7 @@ import subprocess
 import sys
 import time
 
-from bootstrap_inputs import ROOT, example_checks, git_state, source_inputs
+from bootstrap_inputs import ROOT, check_nesting_stack, example_checks, git_state, source_inputs
 
 
 # Darwin's posix_spawn installs the image while keeping its first thread suspended.
@@ -140,6 +140,7 @@ def verify(seed, output, profile, optimization, examples_only):
             compiler = target
         subprocess.run(["cmp", output / "ccx-stage2", output / "ccx-stage3"], check=True)
         log.write("Stage 2 and Stage 3 are byte-identical\n")
+        check_nesting_stack(output / "ccx-stage3", log)
         for generation in (2, 3):
             candidate = output / f"ccx-stage{generation}"
             libraries = subprocess.check_output(["otool", "-L", candidate], text=True)

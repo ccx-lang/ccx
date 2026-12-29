@@ -832,8 +832,13 @@ static unsigned select_register_locations(Emitter *emitter, RegisterSelections *
     const types::Target *t = emitter->target;
     types::uint64_t leaf = t->registers.leaf & ~t->rules.implicit_registers;
     types::uint64_t preserved = t->registers.preserved & ~t->rules.implicit_registers;
-    if (f->check_count || emitter->optimization != types::OPT_BASIC || !can_allocate(f, t, leaf, preserved, 1))
+    if (emitter->optimization == types::OPT_NONE)
+        return select_stack_slots(f, emitter->stack_locations);
+    if (f->check_count || !can_allocate(f, t, leaf, preserved, 1)) {
+        for (unsigned id = 0; id < f->definitions; ++id)
+            emitter->stack_locations[id] = id;
         return f->definitions;
+    }
     emitter->locations = abi::host_resize(nullptr, f->definitions * sizeof *emitter->locations);
     if (t->optimization.compare_flags) {
         selections->branches = abi::host_resize(nullptr, f->blocks * sizeof *selections->branches);
