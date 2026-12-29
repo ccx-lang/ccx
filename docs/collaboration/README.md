@@ -32,7 +32,7 @@
   - 只为一次门禁、试验或修正建的工作树和分支，用完立即删除。需要边跑门禁边修改时，在为这次运行建的分离工作树中跑门禁，结束后删除，不另建命名分支。
   - PR 合并或关闭后，按[实现者的提交后步骤](implementer.md#提交之后)和[主管的结束步骤](lead.md#结束事项)清理。审核者在报告结论前删除自己的工作树和分支。
   - 每次提交、推送、审核结束或合并后，用 `git worktree list` 和 `git branch` 核对，只留下仍在进行的工作。
-- 同一台主机上同时只运行一个门禁。启动 `make performance` 或 `make quality` 前，用 `pgrep -fl 'performance_gate|quality_gate'` 确认其他角色没有正在运行的门禁，有就等它结束。其他程序造成的负载按 AGENTS.md 的「提交门禁」处理，不必等待。
+- 同一台主机上同时只运行一个门禁。启动 `make performance`、`make quality` 或 `local_quality.py` 前，用 `pgrep -fl 'performance_gate|quality_gate|local_quality'` 确认其他角色没有正在运行的门禁，有就等它结束。其他程序造成的负载按 AGENTS.md 的「提交门禁」处理，不必等待。
 
 ## 任务的流转
 

@@ -1,15 +1,46 @@
 #!/usr/bin/env python3
 """Run the Linux half of local_quality.py through an argv- and stdin-preserving runner."""
 
+from contextlib import contextmanager
+import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import select
 import shutil
 import signal
 import subprocess
 import sys
 import time
+
+
+PROBE_REPLY = b"ccx-local-quality-linux-v1\n"
+COMPLETE = ".ccx-local-quality-complete"
+RUN_LOCK = ".ccx-local-quality-active"
+HOST_RUN = re.compile(r"run-[0-9a-z_]{8}")
+LINUX_RUN = re.compile(r"ccx-quality-[0-9a-f]{32}")
+
+
+def finish_run(directory, pattern, keep):
+    """Mark this run finished and prune only marked, completed runs of the same kind."""
+    (directory / COMPLETE).touch()
+    completed = []
+    for candidate in directory.parent.iterdir():
+        if not pattern.fullmatch(candidate.name) or candidate.is_symlink() or not candidate.is_dir():
+            continue
+        try:
+            marker = candidate / COMPLETE
+            if marker.is_symlink() or not marker.is_file():
+                continue
+            completed.append((marker.stat().st_mtime_ns, candidate))
+        except FileNotFoundError:
+            continue
+    for _, candidate in sorted(completed, reverse=True)[keep:]:
+        try:
+            shutil.rmtree(candidate)
+        except FileNotFoundError:
+            pass
 
 
 def git(repo, *args, stdin=None, capture=True):
@@ -26,8 +57,17 @@ def verify(repo, head, tree):
         raise ValueError("Linux working tree differs from the requested Git tree")
 
 
+@contextmanager
+def working(directory):
+    with (directory / RUN_LOCK).open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise ValueError(f"Linux run is still active: {directory}") from error
+        yield
+
+
 def prepare(directory, head, tree, object_format):
-    directory.mkdir(mode=0o700)
     repo = directory / "source"
     repo.mkdir()
     git(repo, "init", "--quiet", f"--object-format={object_format}", capture=False)
@@ -39,20 +79,29 @@ def prepare(directory, head, tree, object_format):
     verify(repo, head, tree)
 
 
-def stop_group(process):
-    for signum, grace in ((signal.SIGTERM, 2), (signal.SIGKILL, 0)):
+def signal_group(process, signum):
+    for _ in range(2):
         try:
             os.killpg(process.pid, signum)
+            return True
         except ProcessLookupError:
-            break
-        deadline = time.monotonic() + grace
+            return False
+        except PermissionError:
+            # Darwin can report EPERM while the direct child is awaiting reaping.
+            process.poll()
+    return True
+
+
+def stop_group(process):
+    if signal_group(process, signal.SIGTERM):
+        deadline = time.monotonic() + 2
         while time.monotonic() < deadline:
             process.poll()
-            try:
-                os.killpg(process.pid, 0)
-            except ProcessLookupError:
-                return
+            if not signal_group(process, 0):
+                break
             time.sleep(0.05)
+        else:
+            signal_group(process, signal.SIGKILL)
     process.wait()
 
 
@@ -90,6 +139,12 @@ def run(directory, head, tree, measured, make_args):
     from performance_records import measured_tree
     if measured_tree(tree, repo=repo) != measured:
         raise ValueError("Linux measured Git tree differs from the host")
+    # Keep the report at its final location even if the host cannot clean the checkout.
+    reports = directory / "quality"
+    reports.mkdir()
+    build = repo / "build"
+    build.mkdir(exist_ok=True)
+    (build / "quality").symlink_to(reports, target_is_directory=True)
     status = run_make(repo, make_args)
     if status:
         print(json.dumps({"status": status}))
@@ -109,16 +164,22 @@ def run(directory, head, tree, measured, make_args):
                                             f"head {head}\nsystem Linux\n"}))
 
 
-def clean(directory):
-    repo = directory / "source"
-    reports = repo / "build" / "quality"
-    if reports.is_dir():
-        reports.rename(directory / "quality")
-        print(f"Linux reports retained at {directory / 'quality'}", file=sys.stderr)
-    if repo.is_dir():
-        shutil.rmtree(repo)
-    if directory.is_dir() and not any(directory.iterdir()):
-        directory.rmdir()
+def clean(directory, keep):
+    if not directory.is_dir():
+        return
+    with working(directory):
+        repo = directory / "source"
+        reports = directory / "quality"
+        if repo.is_dir():
+            shutil.rmtree(repo)
+        if reports.is_dir() and not any(reports.iterdir()):
+            reports.rmdir()
+        (directory / RUN_LOCK).unlink()
+        if any(directory.iterdir()):
+            finish_run(directory, LINUX_RUN, int(keep))
+            print(f"Linux reports retained at {reports}", file=sys.stderr)
+        else:
+            directory.rmdir()
 
 
 def main():
@@ -129,13 +190,17 @@ def main():
     if action == "probe":
         if not directory.is_dir() or not os.access(directory, os.W_OK | os.X_OK):
             raise ValueError(f"Linux gate directory is missing or unwritable: {directory}")
+        sys.stdout.buffer.write(PROBE_REPLY)
     elif action == "prepare":
-        prepare(directory, *args)
+        directory.mkdir(mode=0o700)
+        with working(directory):
+            prepare(directory, *args)
     elif action == "run":
         head, tree, measured, *make_args = args
-        run(directory, head, tree, measured, make_args)
+        with working(directory):
+            run(directory, head, tree, measured, make_args)
     elif action == "clean":
-        clean(directory)
+        clean(directory, *args)
     else:
         raise ValueError(f"unknown Linux gate action: {action}")
 

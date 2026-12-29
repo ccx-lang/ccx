@@ -14,8 +14,9 @@ import tempfile
 import time
 from uuid import uuid4
 
+from local_quality_linux import HOST_RUN, PROBE_REPLY, finish_run, stop_group
 from performance_records import content_tree, git, measured_tree
-from quality_gate import write_pass
+from quality_gate import GateError, keep_reports, write_pass
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -41,19 +42,6 @@ class Interrupt:
     def check(self):
         if self.signal:
             raise Failure(signal.Signals(self.signal).name, status=128 + self.signal, kind="interrupted")
-
-
-def stop_group(process):
-    for signum, timeout in ((signal.SIGTERM, 2), (signal.SIGKILL, None)):
-        try:
-            os.killpg(process.pid, signum)
-        except (ProcessLookupError, PermissionError):
-            break
-        try:
-            process.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            pass
-    process.wait()
 
 
 @contextmanager
@@ -160,7 +148,7 @@ def verify_main(root, head):
                       kind="input changed")
 
 
-def gate(root, logs, interrupt):
+def gate(root, logs, interrupt, keep):
     preflight = logs / "preflight.log"
     with stage("worktree and configuration", preflight):
         head = git("rev-parse", "HEAD", repo=root)
@@ -174,7 +162,15 @@ def gate(root, logs, interrupt):
             prefix, directory, make_args = linux_setup(root)
             worker = (root / "tools" / "local_quality_linux.py").read_text()
             remote = [*prefix, "python3", "-B", "-c", worker]
-            require_success(run([*remote, "probe", str(directory)], root, preflight, interrupt, timeout=30))
+            with tempfile.TemporaryFile() as response:
+                require_success(run([*remote, "probe", str(directory)], root, preflight, interrupt,
+                                    stdout=response, timeout=30))
+                response.seek(0)
+                output = response.read()
+            if output != PROBE_REPLY:
+                with preflight.open("ab") as log:
+                    log.write(output)
+                raise Failure("The Linux runner must return only the probe reply on stdout.")
             linux_run = str(directory / f"ccx-quality-{uuid4().hex}")
     macos_log = logs / "macos.log"
     with stage("macOS check", macos_log):
@@ -229,22 +225,22 @@ def gate(root, logs, interrupt):
                     or record.splitlines()[1:] != [f"head {head}", "system Linux"]):
                 raise Failure("Linux gate returned a mismatched pass record.")
             verify(root, head, tree)
+        with stage("register Linux pass", logs / "record.log"):
+            interrupt.check()
+            write_pass(records, measured, record)
+            print(f"Registered Linux passing tree {measured}. Linux run reports: {linux_run}/quality", flush=True)
     finally:
         cleanup_log = logs / "cleanup.log"
         active_error = sys.exc_info()[0] is not None
         try:
             with stage("remove Linux snapshot", cleanup_log):
-                require_success(run([*remote, "clean", linux_run], root, cleanup_log, interrupt,
-                                    cleanup=True, timeout=30))
+                status = run([*remote, "clean", linux_run, str(keep)], root, cleanup_log, interrupt,
+                             cleanup=True, timeout=30)
+                require_success(status)
         except Failure:
+            print(f"Linux cleanup failed. Inspect the remaining run directory: {linux_run}", flush=True)
             if not active_error:
                 raise
-
-    with stage("register Linux pass", logs / "record.log"):
-        interrupt.check()
-        verify(root, head, tree)
-        write_pass(records, measured, record)
-        print(f"Registered Linux passing tree {measured}. Linux run reports: {linux_run}/quality", flush=True)
 
 
 def main(root=ROOT):
@@ -252,6 +248,10 @@ def main(root=ROOT):
     parser.parse_args()
     if sys.platform != "darwin":
         parser.error("use make quality on Linux")
+    try:
+        keep = keep_reports()
+    except GateError as error:
+        parser.error(str(error))
     directory = root / "build" / "local-quality"
     directory.mkdir(parents=True, exist_ok=True)
     logs = Path(tempfile.mkdtemp(prefix="run-", dir=directory))
@@ -259,11 +259,15 @@ def main(root=ROOT):
     signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
     previous = {signum: signal.signal(signum, interrupt.receive) for signum in signals}
     try:
-        gate(root, logs, interrupt)
+        gate(root, logs, interrupt, keep)
         return 0
     except Failure as error:
         return error.status
     finally:
+        try:
+            finish_run(logs, HOST_RUN, keep)
+        except OSError as error:
+            print(f"Could not prune local gate reports in {directory}: {error}", file=sys.stderr)
         for signum, handler in previous.items():
             signal.signal(signum, handler)
 
