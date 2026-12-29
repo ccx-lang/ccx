@@ -67,6 +67,22 @@ Change record 通过后请求审核，`P` 是 PR 编号：新开的 PR 运行 `g
 按 AGENTS.md 测试，通过 macOS check 和门禁后推送，再在每个线程中回复修正所在的提交，或者说明不修改的理由。回复首行写 `角色：实现`，存入文件后运行 `gh api 'repos/{owner}/{repo}/pulls/N/comments/ID/replies' -F body=@FILE`，`ID` 是该线程第一条意见的编号。审核总结中改动范围外的问题，在 PR 评论中回复。不自行解决线程，线程由提出方确认后解决。PR 正文中的测试数量、覆盖率、验收结果或性能结论因修正而不再准确时，先用 `gh pr view N --json body --jq .body > FILE` 取出正文，改后用 `gh pr edit N --body-file FILE` 整份写回，保留首行的角色和对 Issue 的引用。全部回复后再请求复审。
 <!-- /steps -->
 
+## 等待后台任务
+
+Codex 会话把后台门禁放在 `implementer run --codex` 内，任务结束后会收到通知。需要排队时，把排队命令放在通知命令里面，排队失败也会通知。有后台任务完成通知的会话可以直接使用自己的通知。
+
+```sh
+python3 tools/collaboration_events.py implementer run --codex -- cpu run -- make quality
+```
+
+<!-- steps: background-success -->
+读取后台任务的日志，核对结果，按当前事项的验收要求继续下一步。
+<!-- /steps -->
+
+<!-- steps: background-failure -->
+读取后台任务的日志，定位失败原因，修正后按当前事项的验收要求继续。退出状态 75 表示排队命令未运行，稍后重新排队。
+<!-- /steps -->
+
 ## 提交之后
 
 <!-- steps: wait-next -->

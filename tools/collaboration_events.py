@@ -14,7 +14,7 @@ until it is stopped, and `watch --codex` queues events into an existing Codex se
 also gets rotating prompts from docs/collaboration/idle-prompts.md during a period without events.
 `pending` prints the issues and pull requests that wait on the role now. Run it
 when a session starts: an event that an earlier session received but did not handle is not reported
-again.
+again. `implementer run --codex -- COMMAND` runs a background command and queues its outcome.
 
 Each role keeps its position under the Git common directory, so a later run reports what happened
 in between and the worktrees of one repository share it. The first run only records the position,
@@ -148,7 +148,7 @@ def read_actions(role, root=ROOT):
     required.update(label.removeprefix("status:") for label in role.labels)
     required.update(label.removeprefix("status:") for label, _ in role.pending)
     if role.own_pulls_only:
-        required.add("pending-comment")
+        required.update({"pending-comment", "background-success", "background-failure"})
     else:
         required.update({"pull-opened", "review-changes", "review-passed", "external-comment", "idle"})
     recipes = {action: ACTION_STEPS[role.name].get(action, (action,)) for action in required}
@@ -524,6 +524,72 @@ def queue_message(codex, thread, message):
         raise DeliveryError(f"codex queue exited {result.returncode}: {result.stderr.strip()[:300]}")
 
 
+def stop_background_command(child, signum):
+    """Allow the group to clean up, then kill any members still running."""
+    try:
+        os.killpg(child.pid, signum)
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            child.poll()
+            os.killpg(child.pid, 0)
+            time.sleep(0.05)
+        os.killpg(child.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    return child.wait()
+
+
+def run_background(command):
+    # Take only the basename and limit its characters so argv cannot inject log or message lines.
+    name = re.sub(r"[^A-Za-z0-9._+-]", "?", os.path.basename(command[0]))[:80] or "command"
+    interrupted = None
+
+    def interrupt(signum, _frame):
+        nonlocal interrupted
+        if interrupted is None:
+            interrupted = signum
+
+    # Record interrupts during startup too, when the child's PID is not yet available.
+    signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+    previous = {signum: signal.signal(signum, interrupt) for signum in signals}
+    started = time.monotonic()
+    try:
+        try:
+            child = subprocess.Popen(command, start_new_session=True)
+        except OSError as error:
+            print(f"collaboration events: cannot start {name}: {error.strerror}", file=sys.stderr)
+            status = 127 if isinstance(error, FileNotFoundError) else 126
+        else:
+            while interrupted is None:
+                try:
+                    status = child.wait(timeout=0.2)
+                    break
+                except subprocess.TimeoutExpired:
+                    pass
+            if interrupted is not None:
+                status = stop_background_command(child, interrupted)
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+
+    elapsed = time.monotonic() - started
+    result = f"{128 - status} ({signal.Signals(-status).name})" if status < 0 else str(status)
+    try:
+        thread = os.environ.get("CODEX_THREAD_ID")
+        if not thread:
+            raise DeliveryError("CODEX_THREAD_ID is missing")
+        codex = shutil.which("codex")
+        if not codex:
+            raise DeliveryError("codex was not found on PATH")
+        steps = read_actions(ROLES["implementer"])
+        action = "background-success" if status == 0 else "background-failure"
+        message = f"后台命令 `{name}` 已结束，退出状态 {result}，耗时 {elapsed:.1f} 秒。\n\n{steps[action]}"
+        queue_message(codex, thread, message)
+    except (OSError, RuntimeError, ValueError) as error:
+        print(f"collaboration events: could not notify Codex: {error}", file=sys.stderr)
+    return 128 - status if status < 0 else status
+
+
 class CodexDelivery:
     """Keep the batch and its next cursor until Codex acknowledges the message."""
 
@@ -824,22 +890,31 @@ def default_state(role):
 
 
 def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    command = []
+    if argv[1:2] == ["run"] and "--" in argv:
+        delimiter = argv.index("--")
+        argv, command = argv[:delimiter], argv[delimiter + 1:]
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("role", choices=sorted(ROLES), help="the role whose events to report")
-    parser.add_argument("command", choices=("wait", "watch", "pending"))
+    parser.add_argument("command", choices=("wait", "watch", "pending", "run"))
     parser.add_argument("--repo", help="OWNER/NAME (default: the repository of this checkout)")
     parser.add_argument("--state", help="position file (default: ccx-collaboration/ROLE.json in the Git common directory)")
     parser.add_argument("--interval", type=int, default=60, help="seconds between polls (default: 60)")
     parser.add_argument("--idle", type=int, default=IDLE_SECONDS,
                         help=f"seconds without events before a lead prompt (default: {IDLE_SECONDS}, 0: disabled)")
     parser.add_argument("--timeout", type=int, help=f"wait: give up after this many seconds with status {TIMED_OUT}")
-    parser.add_argument("--codex", action="store_true", help="watch: deliver events to the current Codex session")
+    parser.add_argument("--codex", action="store_true", help="watch or implementer run: deliver to the current Codex session")
     parser.add_argument("--worker", nargs=3, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.idle < 0:
         parser.error("--idle must be nonnegative")
+    if args.command == "run":
+        if args.role != "implementer" or not args.codex or not command:
+            parser.error("use implementer run --codex -- COMMAND")
+        return run_background(command)
     if args.codex and args.command != "watch":
-        parser.error("--codex is only valid with watch")
+        parser.error("--codex is only valid with watch or implementer run")
     role = ROLES[args.role]
     thread = os.environ.get("CODEX_THREAD_ID")
     try:

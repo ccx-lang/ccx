@@ -46,6 +46,8 @@ EXPECTED_STEPS = {
         "changes": ("read-review", "check-comments", "reply-review", "request-review"),
         "approved": ("approved",),
         "pending-comment": ("pending-comment", "comment"),
+        "background-success": ("background-success",),
+        "background-failure": ("background-failure",),
         "issue-closed": ("issue-closed",),
         "pull-ended": ("pull-ended",),
     },
@@ -1191,6 +1193,113 @@ with Path("QUEUES").open("a") as f:
         file = self.bin / name
         file.write_text(f"#!{sys.executable}\nimport json, os, sys\nfrom pathlib import Path\n" + body)
         file.chmod(0o700)
+
+    def background_command(self, *command):
+        return [sys.executable, "-B", str(self.script), "implementer", "run", "--codex", "--", *command]
+
+    def assert_completion(self, record, name, result, action):
+        self.assertEqual(record["thread"], "background-thread")
+        message = record["message"]
+        self.assertRegex(message, re.escape(f"后台命令 `{name}` 已结束，退出状态 {result}，耗时 ")
+                         + r"[0-9]+\.[0-9] 秒。")
+        self.assertTrue(message.endswith(expected_steps("implementer")[action]))
+        for private in (str(self.directory), "argv-secret", "env-secret", "background-thread", "child output"):
+            self.assertNotIn(private, message)
+
+    def test_background_command_notifies_for_each_exit_path(self):
+        self.stub("gate", """
+import signal
+assert sys.argv[2:] == ["--", "argv-secret"]
+assert os.environ["CCX_SECRET"] == "env-secret"
+os.write(1, b"child output\\n")
+os.write(2, b"child error\\n")
+if sys.argv[1] == "signal":
+    os.kill(os.getpid(), signal.SIGTERM)
+sys.exit(int(sys.argv[1]))
+""")
+        denied = self.bin / "denied"
+        denied.write_text("not executable")
+        env = dict(self.env, CODEX_THREAD_ID="background-thread", CCX_SECRET="env-secret", CCX_TEST_GH_FAILURE="1")
+        cases = (
+            ("gate", ["0"], 0, "0", "background-success"),
+            ("gate", ["19"], 19, "19", "background-failure"),
+            ("gate", ["75"], 75, "75", "background-failure"),
+            ("missing", [], 127, "127", "background-failure"),
+            ("denied", [], 126, "126", "background-failure"),
+            ("gate", ["signal"], 143, "143 (SIGTERM)", "background-failure"),
+        )
+        for name, args, status, result_text, action in cases:
+            with self.subTest(name=name, args=args):
+                self.attempts.unlink(missing_ok=True)
+                self.queues.unlink(missing_ok=True)
+                result = subprocess.run(self.background_command(str(self.bin / name), *args, "--", "argv-secret"),
+                                        cwd=self.directory, env=env, capture_output=True, timeout=10)
+                self.assertEqual(result.returncode, status, result.stderr)
+                if name == "gate":
+                    self.assertEqual(result.stdout, b"child output\n")
+                    self.assertEqual(result.stderr, b"child error\n")
+                else:
+                    self.assertEqual(result.stdout, b"")
+                    self.assertIn(f"cannot start {name}".encode(), result.stderr)
+                attempts = self.records(self.attempts)
+                self.assertEqual(len(attempts), 1)
+                self.assertEqual(self.records(self.queues), attempts)
+                self.assert_completion(attempts[0], name, result_text, action)
+
+    def test_background_command_keeps_status_when_delivery_fails(self):
+        self.reject.touch()
+        command = self.background_command(sys.executable, "-c", "raise SystemExit(19)")
+        for thread, error in (("background-thread", "queue rejected the message"),
+                              ("", "CODEX_THREAD_ID is missing")):
+            with self.subTest(thread=thread):
+                self.attempts.unlink(missing_ok=True)
+                result = subprocess.run(command, env=dict(self.env, CODEX_THREAD_ID=thread),
+                                        capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 19, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("could not notify Codex", result.stderr)
+                self.assertIn(error, result.stderr)
+                self.assertEqual(self.records(self.queues), [])
+                attempts = self.records(self.attempts)
+                self.assertEqual(len(attempts), int(bool(thread)))
+                if thread:
+                    self.assert_completion(attempts[0], Path(sys.executable).name, "19", "background-failure")
+
+    def test_background_command_interrupt_stops_the_process_group(self):
+        self.stub("gate", """
+import signal, subprocess
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(20)"])
+def terminate(signum, _frame):
+    child.wait()
+    raise SystemExit(128 + signum)
+signal.signal(signal.SIGTERM, terminate)
+with Path("starting").open("w") as output:
+    json.dump([os.getpid(), child.pid], output)
+Path("starting").replace("ready")
+import time
+time.sleep(20)
+""")
+        env = dict(self.env, CODEX_THREAD_ID="background-thread")
+        ready = self.directory / "ready"
+        with subprocess.Popen(self.background_command(str(self.bin / "gate")), cwd=self.directory,
+                              env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+            try:
+                self.until(ready.exists, "background command did not start")
+                pids = json.loads(ready.read_text())
+                for pid in pids:
+                    self.addCleanup(self.stop_listener, pid, signal.SIGKILL)
+                process.terminate()
+                stdout, stderr = process.communicate(timeout=10)
+                self.assertEqual((stdout, stderr), (b"", b""))
+                self.assertEqual(process.returncode, 143)
+                self.assertFalse(any(self.pid_alive(pid) for pid in pids))
+            finally:
+                if process.poll() is None:
+                    process.kill()
+        attempts = self.records(self.attempts)
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(self.records(self.queues), attempts)
+        self.assert_completion(attempts[0], "gate", "143", "background-failure")
 
     def publish(self, issues=(), comments=()):
         temporary = self.fixture.with_suffix(".tmp")
