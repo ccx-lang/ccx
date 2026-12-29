@@ -1,0 +1,455 @@
+module ccx.c;
+
+/* Parameter bits are local to the function that owns a source node. A separate
+   bit represents a read-only argument known at the call site. */
+static const types::uint64_t HEAP_READONLY = 1ULL << types::MAX_ARGS;
+
+typedef struct {
+    unsigned needs_mutable, returned;
+    source::Location writes[types::MAX_ARGS];
+} HeapEffects;
+
+typedef struct {
+    unsigned destination, source;
+} HeapSourceEdge;
+
+typedef struct {
+    unsigned source, function;
+    int effect;
+    source::Location loc;
+} HeapUse;
+
+typedef struct {
+    unsigned function, caller, result;
+    unsigned args[types::MAX_ARGS];
+    source::Location positions[types::MAX_ARGS];
+} HeapCall;
+
+typedef struct {
+    types::Function *function;
+    unsigned *positions;
+} HeapValueSources;
+
+struct HeapInference {
+    HeapEffects **functions;
+    unsigned function_capacity;
+    HeapValueSources values;
+    types::uint64_t *sources;
+    unsigned source_count, source_capacity;
+    HeapSourceEdge *edges;
+    unsigned edge_count, edge_capacity;
+    HeapUse *uses;
+    unsigned use_count, use_capacity;
+    HeapCall *calls;
+    unsigned call_count, call_capacity;
+};
+
+static int heap_readonly(Frontend *c, CType type)
+{
+    return heap_kind(kind(c, type)) && (c->types[c->types[type].ref].qualified & QUAL_CONST);
+}
+
+static int heap_inferred_parameter(Frontend *c, CType type)
+{
+    return heap_kind(kind(c, type)) && !heap_readonly(c, type);
+}
+
+static unsigned heap_parameter_mask(Frontend *c, const Prototype *signature)
+{
+    unsigned mask = 0;
+    for (unsigned i = 0; i < signature->argc; ++i)
+        if (heap_inferred_parameter(c, signature->args[i]))
+            mask |= 1U << i;
+    return mask;
+}
+
+static HeapInference *heap_inference(Frontend *c)
+{
+    if (!c->function.heap) {
+        c->function.heap = abi::host_resize(nullptr, sizeof *c->function.heap);
+        abi::memset(c->function.heap, 0, sizeof *c->function.heap);
+    }
+    return c->function.heap;
+}
+
+static HeapEffects *heap_effects(Frontend *c, unsigned function)
+{
+    HeapInference *state = c->function.heap;
+    return state && function < state->function_capacity ? state->functions[function] : nullptr;
+}
+
+static HeapEffects *heap_add_effects(Frontend *c, unsigned function)
+{
+    HeapInference *state = heap_inference(c);
+    if (function >= state->function_capacity) {
+        unsigned old = state->function_capacity, capacity = 2 * (function + 1);
+        state->functions = abi::host_resize(state->functions, capacity * sizeof *state->functions);
+        abi::memset(state->functions + old, 0, (capacity - old) * sizeof *state->functions);
+        state->function_capacity = capacity;
+    }
+    if (!state->functions[function]) {
+        HeapEffects *effects = abi::host_resize(nullptr, sizeof *effects);
+        abi::memset(effects, 0, sizeof *effects);
+        state->functions[function] = effects;
+    }
+    return state->functions[function];
+}
+
+static HeapInference *heap_activate(Frontend *c)
+{
+    HeapInference *state = heap_inference(c);
+    HeapValueSources *values = &state->values;
+    if (values->function != c->fn) {
+        types::size_t size = (types::MAX_VALUES + 1) * sizeof *values->positions;
+        if (!values->positions)
+            values->positions = abi::host_resize(nullptr, size);
+        abi::memset(values->positions, 0, size);
+        values->function = c->fn;
+    }
+    return state;
+}
+
+static int heap_tracking(Frontend *c)
+{
+    return c->function.heap && c->fn && c->function.heap->values.function == c->fn &&
+           c->bounds.skip != BOUNDS_PROBE;
+}
+
+static unsigned heap_new_source(HeapInference *state, types::uint64_t mask)
+{
+    if (state->source_count == state->source_capacity) {
+        state->source_capacity = state->source_capacity ? 2 * state->source_capacity : 16;
+        state->sources = abi::host_resize(state->sources, state->source_capacity * sizeof *state->sources);
+    }
+    state->sources[state->source_count++] = mask;
+    return state->source_count;
+}
+
+/* An unevaluated expression checks calls and their result types, then
+   discards its IR. Keep the constraints but retire the ephemeral IR names. */
+static HeapValueSources heap_suspend_values(Frontend *c)
+{
+    HeapValueSources saved = {0};
+    if (c->function.heap) {
+        saved = c->function.heap->values;
+        c->function.heap->values = (HeapValueSources){0};
+    }
+    return saved;
+}
+
+static void heap_restore_values(Frontend *c, HeapValueSources saved)
+{
+    if (c->function.heap) {
+        abi::host_resize(c->function.heap->values.positions, 0);
+        c->function.heap->values = saved;
+    }
+}
+
+static void heap_rewind_values(Frontend *c, unsigned definitions)
+{
+    if (c->function.heap && c->function.heap->values.function == c->fn)
+        abi::memset(c->function.heap->values.positions + definitions + 1, 0,
+                    (c->fn->definitions - definitions) * sizeof *c->function.heap->values.positions);
+}
+
+static unsigned heap_origin(Frontend *c, types::Value value)
+{
+    if (!heap_tracking(c) || !value.name[0])
+        return 0;
+    return c->function.heap->values.positions[borrow_value(c, value)];
+}
+
+static void heap_project(Frontend *c, types::Value dest, types::Value source)
+{
+    unsigned origin = heap_origin(c, source);
+    if (origin && dest.name[0])
+        c->function.heap->values.positions[borrow_value(c, dest)] = origin;
+}
+
+static unsigned heap_slot_source(Frontend *c, Expr owner, types::uint64_t mask)
+{
+    HeapInference *state = c->function.heap;
+    unsigned id = borrow_value(c, owner.value);
+    if (!state->values.positions[id])
+        state->values.positions[id] = heap_new_source(state, mask);
+    return state->values.positions[id];
+}
+
+static void heap_infer_parameter(Frontend *c, Expr owner, unsigned index)
+{
+    heap_activate(c);
+    heap_add_effects(c, c->function.id);
+    heap_slot_source(c, owner, 1ULL << index);
+}
+
+static void heap_use(Frontend *c, Expr source, int effect, source::Location loc)
+{
+    unsigned origin = heap_origin(c, source.value);
+    if (!origin)
+        return;
+    HeapInference *state = c->function.heap;
+    if (state->use_count == state->use_capacity) {
+        state->use_capacity = state->use_capacity ? 2 * state->use_capacity : 16;
+        state->uses = abi::host_resize(state->uses, state->use_capacity * sizeof *state->uses);
+    }
+    state->uses[state->use_count++] = (HeapUse){origin, c->function.id, effect, loc};
+}
+
+static void heap_infer_binding(Frontend *c, Expr dest, Expr source, int field, source::Location loc)
+{
+    if (!heap_tracking(c) || heap_readonly(c, dest.type))
+        return;
+    heap_use(c, source, field ? HEAP_REQUIRE_MUTABLE : HEAP_MUTABLE_BINDING, loc);
+    if (field)
+        return;
+    unsigned destination = heap_slot_source(c, dest, 0), origin = heap_origin(c, source.value);
+    if (!origin || origin == destination)
+        return;
+    HeapInference *state = c->function.heap;
+    if (state->edge_count == state->edge_capacity) {
+        state->edge_capacity = state->edge_capacity ? 2 * state->edge_capacity : 16;
+        state->edges = abi::host_resize(state->edges, state->edge_capacity * sizeof *state->edges);
+    }
+    state->edges[state->edge_count++] = (HeapSourceEdge){destination, origin};
+}
+
+static void heap_infer_span(Frontend *c, CType type, Expr source, source::Location loc)
+{
+    if (!(c->types[c->types[type].ref].qualified & QUAL_CONST))
+        heap_use(c, source, HEAP_REQUIRE_MUTABLE, loc);
+}
+
+static unsigned heap_call_argument(Frontend *c, unsigned call, unsigned callee, unsigned index, Expr source,
+                                   source::Location loc)
+{
+    if (c->bounds.skip == BOUNDS_PROBE)
+        return 0;
+    HeapInference *state = heap_activate(c);
+    if (!call) {
+        if (state->call_count == state->call_capacity) {
+            state->call_capacity = state->call_capacity ? 2 * state->call_capacity : 8;
+            state->calls = abi::host_resize(state->calls, state->call_capacity * sizeof *state->calls);
+        }
+        call = ++state->call_count;
+        state->calls[call - 1] = (HeapCall){0};
+        state->calls[call - 1].function = callee;
+        state->calls[call - 1].caller = c->function.id;
+    }
+    unsigned origin = heap_readonly(c, source.type) ? heap_new_source(state, HEAP_READONLY)
+                                                  : heap_origin(c, source.value);
+    state->calls[call - 1].args[index] = origin;
+    state->calls[call - 1].positions[index] = loc;
+    return call;
+}
+
+static void heap_call_result(Frontend *c, unsigned call, Expr result)
+{
+    if (heap_inferred_parameter(c, result.type)) {
+        HeapInference *state = c->function.heap;
+        unsigned origin = heap_new_source(state, 0);
+        state->calls[call - 1].result = origin;
+        state->values.positions[borrow_value(c, result.value)] = origin;
+    }
+}
+
+static types::uint64_t heap_source_mask(const HeapInference *state, unsigned source)
+{
+    return source ? state->sources[source - 1] : 0;
+}
+
+static int heap_merge_source(HeapInference *state, unsigned dest, types::uint64_t mask)
+{
+    types::uint64_t old = state->sources[dest - 1];
+    state->sources[dest - 1] = old | mask;
+    return old != (old | mask);
+}
+
+/* Cache positions refer to a source in the current module, independent of
+   the absolute path used to build it. Parts follow their manifest order. */
+static unsigned heap_source_file(const types::SourceModule *unit, const char *path)
+{
+    if (!path)
+        return 0;
+    unsigned file = 1;
+    for (const types::SourceModule *part = unit; part; part = part->next_part, ++file)
+        if (!abi::strcmp(path, part->path))
+            return file;
+    return unit->test_source && !abi::strcmp(path, unit->test_source->path) ? file : 0;
+}
+
+static const char *heap_source_path(const types::SourceModule *unit, unsigned file)
+{
+    for (const types::SourceModule *part = unit; part && file; part = part->next_part)
+        if (!--file)
+            return part->path;
+    return file == 1 && unit->test_source ? unit->test_source->path : nullptr;
+}
+
+static int heap_earlier(Frontend *c, source::Location loc, source::Location previous)
+{
+    if (!previous.path)
+        return 1;
+    if (abi::strcmp(loc.path, previous.path))
+        return heap_source_file(c->unit, loc.path) < heap_source_file(c->unit, previous.path);
+    return loc.line < previous.line || (loc.line == previous.line && loc.column < previous.column);
+}
+
+static void heap_record_write(Frontend *c, unsigned function, unsigned mask, source::Location loc)
+{
+    if (!mask)
+        return;
+    HeapEffects *effects = heap_effects(c, function);
+    for (unsigned i = 0; mask; ++i)
+        if (mask & (1U << i)) {
+            if (heap_earlier(c, loc, effects->writes[i]))
+                effects->writes[i] = loc;
+            mask &= ~(1U << i);
+        }
+}
+
+static const char *heap_diagnostic_name(Frontend *c, unsigned function)
+{
+    const char *symbol = c->module->functions[function]->name;
+    if (abi::strncmp(symbol, "__ccx_m_", sizeof "__ccx_m_" - 1))
+        return symbol;
+    for (unsigned i = 0; i < c->records.count; ++i) {
+        const Record *record = c->records.items[i];
+        for (unsigned j = 0; j < record->count; ++j)
+            if (record->members[j].method == (int)function)
+                return record->members[j].name;
+    }
+    return symbol;
+}
+
+static void heap_report_readonly(Frontend *c, const HeapCall *call, unsigned index)
+{
+    const types::Function *function = c->module->functions[call->function];
+    HeapEffects *effects = heap_effects(c, call->function);
+    source::Location write = effects ? effects->writes[index] : function->loc;
+    if (!write.path)
+        write = function->loc;
+    const char *path = write.path ? write.path : c->unit->path;
+    const char *reason = " requires a mutable heap argument at ";
+    const char *name = heap_diagnostic_name(c, call->function);
+    types::size_t capacity = abi::strlen(name) + abi::strlen(reason) + abi::strlen(path) + 24;
+    char *detail = abi::host_resize(nullptr, capacity);
+    abi::strcpy(detail, name);
+    abi::strcpy(detail + abi::strlen(detail), reason);
+    abi::strcpy(detail + abi::strlen(detail), path);
+    char *end = detail + abi::strlen(detail);
+    *end++ = ':';
+    decimal(end, write.line);
+    end += abi::strlen(end);
+    *end++ = ':';
+    decimal(end, write.column);
+    abi::fail(call->positions[index], "read-only heap argument cannot satisfy mutable parameter", detail);
+}
+
+static unsigned heap_required_arguments(Frontend *c, unsigned function)
+{
+    HeapEffects *effects = heap_effects(c, function);
+    return effects ? effects->needs_mutable : heap_parameter_mask(c, &c->functions[function].prototype);
+}
+
+static int heap_propagate_call(Frontend *c, const HeapCall *call)
+{
+    HeapInference *state = c->function.heap;
+    const Prototype *signature = &c->functions[call->function].prototype;
+    HeapEffects *effects = heap_effects(c, call->function);
+    unsigned mutable = heap_required_arguments(c, call->function);
+    unsigned returned = effects ? effects->returned : 0;
+    int changed = 0;
+    for (unsigned i = 0; i < signature->argc; ++i) {
+        unsigned bit = 1U << i;
+        types::uint64_t mask = heap_source_mask(state, call->args[i]);
+        if ((mutable & bit) && (unsigned)mask) {
+            HeapEffects *caller = heap_effects(c, call->caller);
+            changed |= ((unsigned)mask & ~caller->needs_mutable) != 0;
+            caller->needs_mutable |= (unsigned)mask;
+        }
+        if ((returned & bit) && call->result)
+            changed |= heap_merge_source(state, call->result, mask);
+    }
+    return changed;
+}
+
+static void heap_finish_inference(Frontend *c)
+{
+    HeapInference *state = c->function.heap;
+    if (!state)
+        return;
+
+    int changed;
+    do {
+        changed = 0;
+        for (unsigned i = 0; i < state->edge_count; ++i) {
+            const HeapSourceEdge *edge = &state->edges[i];
+            changed |= heap_merge_source(state, edge->destination, heap_source_mask(state, edge->source));
+        }
+        for (unsigned i = 0; i < state->use_count; ++i) {
+            const HeapUse *use = &state->uses[i];
+            unsigned mask = (unsigned)heap_source_mask(state, use->source);
+            if (!mask || use->effect == HEAP_MUTABLE_BINDING)
+                continue;
+            HeapEffects *effects = heap_effects(c, use->function);
+            unsigned *recorded = use->effect == HEAP_RETURN_SOURCE ? &effects->returned : &effects->needs_mutable;
+            changed |= (mask & ~*recorded) != 0;
+            *recorded |= mask;
+        }
+        for (unsigned i = 0; i < state->call_count; ++i)
+            changed |= heap_propagate_call(c, &state->calls[i]);
+    } while (changed);
+
+    source::Location error = {0};
+    const HeapCall *failed_call = nullptr;
+    unsigned failed_argument = 0;
+    for (unsigned i = 0; i < state->use_count; ++i) {
+        const HeapUse *use = &state->uses[i];
+        types::uint64_t mask = heap_source_mask(state, use->source);
+        if (use->effect == HEAP_REQUIRE_MUTABLE)
+            heap_record_write(c, use->function, (unsigned)mask, use->loc);
+        if ((mask & HEAP_READONLY) && heap_earlier(c, use->loc, error))
+            error = use->loc;
+    }
+    for (unsigned i = 0; i < state->call_count; ++i) {
+        const HeapCall *call = &state->calls[i];
+        unsigned mutable = heap_required_arguments(c, call->function);
+        for (unsigned j = 0; mutable; ++j)
+            if (mutable & (1U << j)) {
+                types::uint64_t mask = heap_source_mask(state, call->args[j]);
+                source::Location loc = call->positions[j];
+                heap_record_write(c, call->caller, (unsigned)mask, loc);
+                if ((mask & HEAP_READONLY) && heap_earlier(c, loc, error)) {
+                    error = loc;
+                    failed_call = call;
+                    failed_argument = j;
+                }
+                mutable &= ~(1U << j);
+            }
+    }
+    if (failed_call)
+        heap_report_readonly(c, failed_call, failed_argument);
+    if (error.path)
+        abi::fail(error, "cannot use a read-only heap result as mutable", nullptr);
+    state->values.function = nullptr;
+    state->source_count = 0;
+    state->edge_count = 0;
+    state->use_count = 0;
+    state->call_count = 0;
+}
+
+static void heap_free_inference(Frontend *c)
+{
+    HeapInference *state = c->function.heap;
+    if (!state)
+        return;
+    for (unsigned i = 0; i < state->function_capacity; ++i)
+        abi::host_resize(state->functions[i], 0);
+    abi::host_resize(state->functions, 0);
+    abi::host_resize(state->values.positions, 0);
+    abi::host_resize(state->sources, 0);
+    abi::host_resize(state->edges, 0);
+    abi::host_resize(state->uses, 0);
+    abi::host_resize(state->calls, 0);
+    abi::host_resize(state, 0);
+}

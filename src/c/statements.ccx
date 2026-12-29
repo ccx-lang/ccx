@@ -190,6 +190,8 @@ static void foreach_statement(Frontend *c, source::Location loc)
 
     c->enter_block(body);
     Expr element = view_element(c, element_type, base, index.value, view.borrow_root, item_loc);
+    if (c->function.heap)
+        heap_project(c, element.value, view.value);
     Foreach iteration = {c->control.iteration, source, index, element};
     if (indexed) {
         local(c, first, index, 0, scope, first_loc);
@@ -450,7 +452,7 @@ static Expr probe_assignment_target(Frontend *c)
     Expr target;
     c->coverage = nullptr;
     int skip_bounds = c->bounds.skip;
-    c->bounds.skip = 1;
+    c->bounds.skip = BOUNDS_PROBE;
     enter_expression(c);
     target = conditional(c);
     --c->expression_depth;
@@ -502,8 +504,14 @@ static int managed_assignment(Frontend *c)
     managed_fields(c, target, 1, loc);
     if (managed_record(c, target.type))
         receive_record(c, target, source, loc);
-    else
+    else {
+        if (c->function.heap) {
+            unsigned root = target.lvalue == LVALUE ? local_object(c, target) : 0;
+            int field = !root || !heap_kind(kind(c, c->locals[root - 1].object.type));
+            heap_infer_binding(c, target, source, field, loc);
+        }
         store(c, target, acquired, loc);
+    }
     release_borrow(c, target.flags, loc);
     return 1;
 }
@@ -540,7 +548,7 @@ static void statement_body(Frontend *c)
     } else if (abi::take(p, "return")) {
         types::Value v = integer(loc, 0);
         types::Operation *op;
-        CType type = c->function_result;
+        CType type = c->function.result;
         if (kind(c, type) != C_VOID) {
             Expr result = heap_kind(kind(c, type)) ? heap_source(c, type, 1) : expression(c);
             if (heap_kind(kind(c, type)))
