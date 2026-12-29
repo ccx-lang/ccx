@@ -236,6 +236,33 @@ parameter          = type-specifiers [ declarator ] ;
 
 初始化支持标量表达式、按字段或元素顺序书写的花括号列表，以及字符数组的字符串字面量。给嵌套聚合的各级分别写花括号。列表省略的字段和元素零初始化。非空列表初始化联合体时，先初始化第一个字段，再清零联合体中该字段所占存储之外的字节。字段内部的填充遵循该字段自身的初始化规则。这也适用于数组元素、嵌套字段、堆对象和复合字面量。空花括号 `= {}` 将对象整体清零，包括填充字节，适用于标量、指针、定长数组、结构体和联合体，也适用于静态对象和嵌套聚合的成员。长度未知的数组不能用 `{}` 推断长度。`{0}` 将聚合的各成员初始化为零，局部对象的填充字节不保证为零。宿主 C11 输出将顶层和静态对象的空初始化写成 `{0}`。自动对象的嵌套成员用 `{}` 清零或联合体的首字段之外需要清零时，模块由 IR 生成宿主 C 输出。静态存储对象的初始化在编译期完成，例如整型常量表达式、空指针、函数地址和静态对象地址。静态对象地址后可依次加减整型常量。对于 `int table[4]`，`&table[4] - 1` 合法。编译器对数组地址完成所有常量加减后，检查结果是否落在所选数组内或恰在末尾之后。局部自动对象的初始化随声明执行。
 
+函数按值返回等产生的无名聚合临时对象在包含它的完整表达式结束时失效。完整表达式包括表达式语句、每个初始化器、`if`、`switch`、`while` 和 `do` 的条件、`for` 的各子句以及 `return` 的值。之后通过临时对象的地址访问它或它的成员是未定义行为。需要在后续语句使用时，先存入具名对象。需要让存储跨函数长期存在时，可使用 `heap`。函数体内的复合字面量有效到所在代码块结束。
+
+```c
+struct Packet { int data[8]; };
+
+static struct Packet make_packet(int value)
+{
+    struct Packet packet = {{value}};
+    return packet;
+}
+
+impl Packet {
+    int total(void) { return self->data[0] + self->data[1]; }
+}
+
+int main(void)
+{
+    int first = make_packet(1).data[0];  // 读取临时对象中的值
+    int total = make_packet(2).total();  // 在临时对象上调用方法
+    struct Packet packet = make_packet(3);
+    const int *kept = packet.data;      // 指向具名对象
+    // const int *expired = make_packet(4).data;
+    // first += expired[0];             // 完整表达式结束后访问，行为未定义
+    return first + total + kept[0];
+}
+```
+
 `char`、`signed char` 和 `unsigned char` 数组可用字符串字面量初始化，字面量外可再加一层花括号。字面量的字节依次填入数组，其后的元素为零。字面量恰好填满数组时省略末尾零字节，超出数组长度时报错。未写长度的数组取字面量长度加一。结构体字段和多维数组的元素也可这样初始化。局部数组的字符串初始化用有界的字节循环复制长字面量并清零尾部，生成的 IR 操作数不随数组长度和字面量长度增长。
 
 布局计算使用输出目标的数据布局。仓库内的 Linux 和 macOS 目标使用 LP64，`long` 为 64 位。目标描述可用 `layout.long 4;` 将 `long` 设为 32 位，以表达 LLP64。两种布局下 `short` 为 16 位，`int` 为 32 位，`long long` 与指针为 64 位，`bool` 占一个字节并保存 0 或 1。整数字面量的类型和混合整数运算的转换也按目标宽度确定。普通 `char` 的符号性由目标定义。可用 `sizeof(type)`、`sizeof expression`、`alignof(type)`、`offsetof(type, member)` 检查布局。`offsetof` 返回完整结构体或联合体中数据成员的字节偏移，结果类型与 `sizeof` 相同。成员路径可包含嵌套字段和常量数组下标。`sizeof` 的表达式操作数只用于查询类型。`alignof` 要求完整对象类型名，返回目标布局规定的对齐字节数，结果类型与 `sizeof` 相同。它是保留关键字，旧拼写 `_Alignof` 会报错。`offsetof` 也是保留关键字，无需头文件。旧拼写 `__builtin_offsetof` 会报错，请改用 `offsetof`。已有同名标识符需要改名。宿主 C11 输出使用 `__builtin_offsetof`。上述查询可参与整型常量表达式。用 `static_assert(条件);` 或 `static_assert(条件, "消息");` 在文件作用域、代码块或聚合定义中检查编译期约束。条件为零时，诊断使用断言的源码位置，并显示提供的消息。`static_assert` 是保留关键字。旧拼写 `_Static_assert` 会报错，迁移时改用 `static_assert`。

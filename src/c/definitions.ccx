@@ -22,6 +22,11 @@ static void definition(Frontend *c, unsigned id, const Declarator *decl, unsigne
         c->trace.function = f;
         c->trace.parent = abi::ir_meta_source_construct(pool, "function", 0, loc);
     }
+    /* The host projection keeps its separate temporaries. Native lowering
+       keeps the original source anchor when storage is reused. */
+    c->function.temporaries.function = c->host_c ? nullptr : f;
+    c->function.temporaries.count = 0;
+    c->function.temporaries.expression = 0;
     c->enter_block(c->new_block(loc));
     for (i = 0; i < decl->type.argc; ++i) {
         CType t = decl->params[i].type;
@@ -84,6 +89,8 @@ static void definition(Frontend *c, unsigned id, const Declarator *decl, unsigne
                 (c->trace.cold_traps[term / 64] & (1ULL << (term % 64))))
                 abi::ir_meta_mark_cold_block(c->module, block);
         }
+    c->function.temporaries.function = nullptr;
+    c->function.temporaries.count = 0;
     c->trace.cold_function = nullptr;
     c->trace.has_cold_trap = 0;
     c->reference_origin = previous_origin;

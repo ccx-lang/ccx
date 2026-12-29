@@ -238,10 +238,21 @@ typedef struct {
 } BoundChecks;
 
 typedef struct HeapInference HeapInference;
+enum { TEMPORARY_SLOTS = 24 };
+typedef struct {
+    unsigned id, size, alignment, expression;
+} TemporarySlot;
+typedef struct {
+    types::Function *function;
+    unsigned count, expression;
+    TemporarySlot slots[TEMPORARY_SLOTS];
+} TemporaryObjects;
+
 typedef struct {
     CType result;
     unsigned id;
     HeapInference *heap;
+    TemporaryObjects temporaries;
 } FunctionState;
 
 enum { HEAP_REQUIRE_MUTABLE, HEAP_RETURN_SOURCE, HEAP_MUTABLE_BINDING };

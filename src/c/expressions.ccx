@@ -178,7 +178,7 @@ static void host_method_call(Frontend *c, const Record *r, unsigned id, const ch
 /* Copy a structure view before its members or methods can reach the viewed object. */
 static Expr aggregate_temporary(Frontend *c, Expr view, source::Location loc)
 {
-    Expr temporary = object(c, qualification(c, view.type, 0), loc);
+    Expr temporary = temporary_aggregate(c, qualification(c, view.type, 0), loc);
     copy_object(c, temporary, view, loc);
     temporary.lvalue = AGGREGATE_TEMPORARY;
     return temporary;
@@ -1177,7 +1177,7 @@ static void discard(Frontend *c, Expr value, source::Location loc)
         return;
     }
     if (k == C_RECORD) {
-        Expr temp = object(c, qualification(c, value.type, 0), loc);
+        Expr temp = temporary_aggregate(c, qualification(c, value.type, 0), loc);
         copy_object(c, temp, value, loc);
     } else {
         load(c, value, loc);
