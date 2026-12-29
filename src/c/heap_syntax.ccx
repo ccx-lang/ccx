@@ -11,8 +11,8 @@ static CType heap_parameter_type(Frontend *c, CType type, char name[types::NAME_
 {
     types::Parser *p = c->p;
     types::Parser look = *p;
-    take_empty_heap_brackets(&look);
-    if (!abi::strcmp(look.text, "("))
+    int leading_group = take_empty_heap_brackets(&look);
+    if (!abi::strcmp(look.text, "(") || (leading_group && identifier(look.text)))
         return declarator(c, type, name, 0);
     type = declarator_type(c, type);
     if (identifier(p->text)) {

@@ -120,6 +120,27 @@ repeat:
     assert(previous);
 }
 
+static void store_then_fall_through(heap int values[])
+{
+    heap int copy[] = values;
+    copy[0] = 42;
+}
+
+#test
+#mutate[store_then_fall_through, delete]
+void releases_heap_parameter_on_fallthrough(void)
+{
+    weak heap int observer[];
+    {
+        heap int values[1];
+        assert(values);
+        observer = values;
+        store_then_fall_through(values);
+        assert(observer && values[0] == 42);
+    }
+    assert(!observer);
+}
+
 static int sum(span const int values)
 {
     int total = 0;

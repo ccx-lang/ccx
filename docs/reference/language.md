@@ -348,7 +348,7 @@ heap int owner[] = observer;
 
 ### 堆引用形参与只读路径
 
-`heap T name` 和 `heap T name[]` 作形参时分别拥有一个对象和一组对象的引用。调用时取得一份拥有型引用，退出函数时释放。对象与调用方共享，形参变量可改为引用另一个对象。实参可以是局部引用、字段、拥有型返回值、`T{}`、`T[n]` 或 `nullptr`。从弱引用取得拥有型实参时，过期的引用得到空值。`weak heap` 形参接收观察引用。参数按现有的调用求值顺序各求值一次。组形参写 `[]`，单个基础值用普通形参，一组基础值用 `span T name` 或 `heap T name[]`。
+`heap T name` 和 `heap T name[]` 作形参时分别拥有一个对象和一组对象的引用。调用时取得一份拥有型引用，退出函数时释放。对象与调用方共享，形参变量可改为引用另一个对象。实参可以是局部引用、字段、拥有型返回值、`T{}`、`T[n]` 或 `nullptr`。从弱引用取得拥有型实参时，过期的引用得到空值。`weak heap` 形参接收观察引用。参数按现有的调用求值顺序各求值一次。组形参写 `[]`。`heap T name[n]` 和 `heap int n` 作形参会报错。单个基础值用普通形参，一组基础值用 `span T name` 或 `heap T name[]`。
 
 `heap const T` 形参接受可修改引用或只读引用。函数体只读地访问这条引用路径，返回形参或其下层引用时用 `heap const T`。例如，`heap const struct Node next(heap const struct Node node) { return node.next; }` 返回一个只读引用。省略 `const` 的 `heap` 形参要求实参可以修改。带堆形参的函数使用 CCX 直接调用，也可作为跨模块函数或方法。
 

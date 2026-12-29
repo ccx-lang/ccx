@@ -255,6 +255,31 @@ grep -Fxq "$tmp/single.ccx:1:53: heap operations require ccx build with a manife
 test ! -e "$tmp/single"
 "$ccx" --target="$target" --emit=obj "$tmp/single.ccx" -o "$tmp/single.o"
 
+cat > "$tmp/parameter-cleanup.ccx" <<'SOURCE'
+module tests.parameter_cleanup;
+export struct Node { int value; };
+export void finish(heap Node node)
+{
+}
+SOURCE
+"$ccx" --target="$target" --emit=ir --ir-meta=all "$tmp/parameter-cleanup.ccx" -o "$tmp/parameter-cleanup.ir"
+origin=$(sed -n 's/^  heap\.release .* !origin(\(![0-9][0-9]*\))$/\1/p' "$tmp/parameter-cleanup.ir")
+test -n "$origin"
+grep -F "$origin = distinct src.operation " "$tmp/parameter-cleanup.ir" | grep -Fq "loc: \"$tmp/parameter-cleanup.ccx\":5:1,"
+"$ccx" --target="$target" --emit=obj --meta-map="$tmp/parameter-cleanup.map" \
+    "$tmp/parameter-cleanup.ccx" -o "$tmp/parameter-cleanup.o"
+grep -Fxq 'ccx-meta-map 1' "$tmp/parameter-cleanup.map"
+grep -Eq '^[0-9].* 5 1$' "$tmp/parameter-cleanup.map"
+printf 'ccx-profile 1\ntarget %s\nsha256 x"%064d"\n' "$target" 0 > "$tmp/parameter-cleanup.profile"
+"$ccx" --target="$target" --emit=obj --profile="$tmp/parameter-cleanup.profile" \
+    "$tmp/parameter-cleanup.ccx" -o "$tmp/parameter-cleanup-profile.o"
+if "$ccx" --target="$target" --emit=exe "$tmp/parameter-cleanup.ccx" -o "$tmp/parameter-cleanup" 2>"$tmp/error"; then
+    printf 'expected a missing heap runtime diagnostic for the parameter cleanup\n' >&2
+    exit 1
+fi
+grep -Fxq "$tmp/parameter-cleanup.ccx:5:1: heap operations require ccx build with a manifest linking runtime.heap_abi and an allocator: __ccx_heap_release" "$tmp/error"
+test ! -e "$tmp/parameter-cleanup"
+
 cat > "$tmp/foreach-ir.ccx" <<'EOF'
 module tests.foreach_ir;
 export int sum_current(void)
@@ -317,6 +342,8 @@ reject 2:7 'single heap parameter requires a struct or union; use T name for a v
     'int f(heap bool n);'
 reject 2:18 'heap group parameter uses [] without a length' \
     'int f(heap int n[2]);'
+reject 2:20 'write [] after a heap variable or field name' \
+    'void f(heap int[] m);'
 reject 2:1 'heap parameter is not part of the C ABI' \
     'extern "C" int f(heap int n[]);'
 reject 2:35 'heap parameter requires a direct function' \
