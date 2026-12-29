@@ -49,6 +49,8 @@
 
 经只读结构体路径读取的裸指针字段（包括数组中的指针字段）只能用来读取其目标。只读指针不能传给 `T *` 形参。
 
+从未写 `const` 的堆形参经裸指针字段取得的指针，也计入该形参的两项推断结论。以 `node.item` 为例，写入 `node.item->value`、把 `node.item` 传给 `T *` 形参、把它存入局部指针变量以外的非 `const T *` 位置，或对来自 `node` 的局部指针变量取地址，都要求 `node` 可修改。返回 `node.item` 时结果跟随实参。这些用法随 [#218](https://github.com/ccx-lang/ccx/issues/218) 一起实现。
+
 ```c
 struct Item { struct Item *next; int value; };
 void update(struct Item *item);

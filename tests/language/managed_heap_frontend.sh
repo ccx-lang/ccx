@@ -481,6 +481,31 @@ requires_mutable \
 requires_mutable \
     'struct Node { int value; }; void second(heap Node n, int d); void first(heap Node n, int d) { if (d) second(n, d - 1); } void second(heap Node n, int d) { if (d) first(n, d - 1); else n.value = 0; }' \
     'void call(heap const Node node) { first(node, 2); }'
+requires_mutable \
+    'struct Big { int a[40]; }; struct Node { struct Big data; }; void change(heap Node node) { struct Big value = {}; node.data = value; }' \
+    'export void call(heap const Node node) { change(node); }'
+requires_mutable \
+    'union Data { int integer; char bytes[4]; }; struct Node { union Data data; }; void change(heap Node node) { union Data value = {}; node.data = value; }' \
+    'export void call(heap const Node node) { change(node); }'
+requires_mutable \
+    'struct Node { int value; }; struct Box { heap Node child; }; struct Outer { struct Box box; }; struct Box make(void) { struct Box b = {}; return b; } void change(heap Outer outer) { outer.box = make(); }' \
+    'export void call(heap const Outer outer) { change(outer); }'
+requires_mutable \
+    'struct Node { int items[4]; }; void change(heap Node node) { node.items[1] = 1; }' \
+    'export void call(heap const Node node) { change(node); }'
+requires_mutable \
+    'struct Node { int value; }; void change(heap Node nodes[]) { span_sub(nodes, 0, 1)[0].value = 1; }' \
+    'export void call(heap const Node nodes[]) { change(nodes); }'
+requires_mutable \
+    'struct Node { int value; }; void change(heap Node nodes[]) { foreach (item in span_sub(nodes, 0, 1)) item.value = 1; }' \
+    'export void call(heap const Node nodes[]) { change(nodes); }'
+requires_mutable \
+    'struct Node { int items[4]; }; void change(heap Node node) { span_sub(node.items, 0, 2)[0] = 1; }' \
+    'export void call(heap const Node node) { change(node); }'
+reject_inferred \
+    'struct Node { int value; }; struct Editor { int value; }; impl Editor { void clear_value(heap Node node) { node.value = 0; } }' \
+    'export void call(heap const Node node) { struct Editor editor = {}; editor.clear_value(node); }' \
+    'read-only heap argument cannot satisfy mutable parameter: clear_value requires a mutable heap argument'
 reject_inferred \
     'struct Node { heap Node next; }; heap Node find(heap Node node) { heap Node local = node; return local.next; } heap Node forward(heap Node n) { return find(n); }' \
     'void call(heap const Node node) { heap Node result = forward(node); }' \

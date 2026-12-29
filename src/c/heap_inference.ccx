@@ -307,6 +307,20 @@ static void heap_record_write(Frontend *c, unsigned function, unsigned mask, sou
         }
 }
 
+static const char *heap_diagnostic_name(Frontend *c, unsigned function)
+{
+    const char *symbol = c->module->functions[function]->name;
+    if (abi::strncmp(symbol, "__ccx_m_", sizeof "__ccx_m_" - 1))
+        return symbol;
+    for (unsigned i = 0; i < c->records.count; ++i) {
+        const Record *record = c->records.items[i];
+        for (unsigned j = 0; j < record->count; ++j)
+            if (record->members[j].method == (int)function)
+                return record->members[j].name;
+    }
+    return symbol;
+}
+
 static void heap_report_readonly(Frontend *c, const HeapCall *call, unsigned index)
 {
     const types::Function *function = c->module->functions[call->function];
@@ -316,9 +330,10 @@ static void heap_report_readonly(Frontend *c, const HeapCall *call, unsigned ind
         write = function->loc;
     const char *path = write.path ? write.path : c->unit->path;
     const char *reason = " requires a mutable heap argument at ";
-    types::size_t capacity = abi::strlen(function->name) + abi::strlen(reason) + abi::strlen(path) + 24;
+    const char *name = heap_diagnostic_name(c, call->function);
+    types::size_t capacity = abi::strlen(name) + abi::strlen(reason) + abi::strlen(path) + 24;
     char *detail = abi::host_resize(nullptr, capacity);
-    abi::strcpy(detail, function->name);
+    abi::strcpy(detail, name);
     abi::strcpy(detail + abi::strlen(detail), reason);
     abi::strcpy(detail + abi::strlen(detail), path);
     char *end = detail + abi::strlen(detail);
