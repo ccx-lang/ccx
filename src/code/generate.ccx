@@ -531,7 +531,7 @@ impl Emitter {
             if (find_vector_sum(&sum, f, t))
                 self->vector_sum(sum, m->attributes);
         }
-        self->objects = abi::host_resize(nullptr, f->definitions * sizeof *self->objects);
+        self->stack_locations = abi::host_resize(nullptr, f->definitions * sizeof *self->stack_locations);
         self->frame_slots.split_enter = self->frame_slots.split_leave = nullptr;
         self->frame_slots.split_count = 0;
         unsigned slots = select_register_locations(self, &selections, &frequencies, m->attributes);
@@ -586,7 +586,7 @@ impl Emitter {
             if (op->alignment > t->alignment)
                 abi::fail(op->loc, "stack object alignment exceeds target frame alignment", nullptr);
             self->frame = align_up(self->frame, op->alignment);
-            self->objects[op->result] = self->frame;
+            self->stack_locations[op->result] = self->frame;
             self->frame += op->size;
         }
         self->frame = align_up(self->frame + t->stack_return, t->alignment) - t->stack_return;
@@ -761,7 +761,7 @@ impl Emitter {
         self->preserved = 0;
         abi::host_resize(self->locations, 0);
         self->locations = nullptr;
-        abi::host_resize(self->objects, 0);
+        abi::host_resize(self->stack_locations, 0);
         abi::host_resize(branches, 0);
         abi::host_resize(fusions, 0);
         abi::host_resize(addresses, 0);

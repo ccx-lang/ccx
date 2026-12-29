@@ -195,6 +195,76 @@ static int stack_object(const types::Function *f, unsigned id)
     return order >= 0 && f->op[order].kind == types::ALLOC;
 }
 
+typedef struct {
+    unsigned start, release;
+} StackSlotEvent;
+
+static void mark_stack_use(const types::Function *f, unsigned *last, const types::Value *value,
+                           unsigned block, unsigned point)
+{
+    if (!value->name[0])
+        return;
+    unsigned id = (unsigned)value->data.definition - 1;
+    if (f->def[id].block != (int)block)
+        last[id] = ~0U;
+    else if (last[id] != ~0U)
+        last[id] = point;
+}
+
+static unsigned select_stack_slots(const types::Function *f, unsigned *locations)
+{
+    unsigned values = f->definitions, operations = f->operations;
+    StackSlotEvent *events = abi::host_resize(nullptr, operations * sizeof *events + 2 * values * sizeof(unsigned));
+    unsigned *last = (unsigned *)(events + operations);
+    unsigned *free_slots = last + values;
+    abi::memset(events, 0, operations * sizeof *events + values * sizeof *last);
+
+    unsigned check = 0;
+    for (unsigned b = 0; b < f->blocks; ++b) {
+        const types::Block *block = &f->block[b];
+        for (unsigned i = block->first; i < block->end; ++i) {
+            while (check < f->check_count && f->checks[check].before == i)
+                mark_stack_use(f, last, &f->checks[check++].value, b, i + 1);
+            types::OperationInputs inputs;
+            abi::ir_operation_inputs(&inputs, f, &f->op[i]);
+            for (unsigned a = 0; a < inputs.count; ++a)
+                mark_stack_use(f, last, inputs.values[a], b, i + 1);
+        }
+    }
+
+    unsigned slots = 0;
+    for (unsigned id = 0; id < values; ++id) {
+        int order = f->def[id].order;
+        /* ALLOC uses the address of its separate stack object directly. */
+        if (stack_object(f, id))
+            continue;
+        /* Incoming values, block parameters and cross-block values keep unique slots.
+           Reuse inside a block then needs no assumptions about control-flow order. */
+        if (order < 0 || last[id] == ~0U) {
+            locations[id] = slots++;
+            continue;
+        }
+        events[order].start = id + 1;
+        unsigned end = last[id] ? last[id] - 1 : (unsigned)order;
+        last[id] = events[end].release;
+        events[end].release = id + 1;
+    }
+
+    unsigned free_count = 0;
+    for (unsigned i = 0; i < operations; ++i) {
+        StackSlotEvent event = events[i];
+        if (event.start)
+            locations[event.start - 1] = free_count ? free_slots[--free_count] : slots++;
+        /* Keep input cells for the entire instruction, including ABI copies and checks.
+           A dead result still needs a cell for the instruction that writes it. */
+        for (unsigned id = event.release; id; id = last[id - 1])
+            free_slots[free_count++] = locations[id - 1];
+    }
+
+    abi::host_resize(events, 0);
+    return slots;
+}
+
 static void extend_interval(LiveInterval *interval, unsigned point)
 {
     if (point < interval->first)

@@ -15,7 +15,7 @@ import shutil
 import subprocess
 import sys
 
-from bootstrap_inputs import ROOT, example_checks, expect_status, git_state, source_inputs
+from bootstrap_inputs import ROOT, check_nesting_stack, example_checks, expect_status, git_state, source_inputs
 
 
 MANIFEST = Path("bootstrap.ccx")
@@ -140,6 +140,7 @@ def verify(seed, output, profile, optimization, trace_tool, reference):
             compiler = target
         subprocess.run(["cmp", output / "ccx-stage2", output / "ccx-stage3"], check=True)
         log.write("Stage 2 and Stage 3 are byte-identical\n")
+        check_nesting_stack(output / "ccx-stage3", log)
         if reference:
             subprocess.run(["cmp", reference, output / "ccx-stage2"], check=True)
             log.write(f"Stage 2 matches {reference}\n")

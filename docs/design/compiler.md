@@ -214,6 +214,8 @@ SSA 值传播也可在基本块内复用先前计算的纯表达式。查找使�
 
 ### 原生标量寄存器分配
 
+原生后端在 `-O0` 下为块内的匿名 SSA 值分配栈槽，并在最后一条使用指令结束后回收。函数参数、块参数和跨块使用的值使用独立槽。传给分支边的值、运行时检查及调用的 ABI 隐式操作数都参与最后一次使用的判定。`alloc` 指令对应的栈对象各有独立地址，前端为具名局部和聚合临时生成的对象均保留这条规则。[栈帧与循环回归](../../tests/stack_adjust.sh)
+
 如果首轮分配已经使用调用保留寄存器且仍有值需要溢出，发射器用本函数尚未分配的调用保留寄存器容纳一部分溢出区间。首轮已分配的区间位置保持固定。叶函数也可以把在真实控制流回路内定义或读取的溢出值放入空闲的调用保留寄存器。仅在布局上后跳的块不视为循环。新增使用的调用保留寄存器与首轮使用的寄存器一同保存和恢复。[调用寄存器回归](../../tests/call_registers.sh) · [叶函数寄存器回归](../../tests/leaf_registers.sh)
 
 当一个溢出值要在嵌套自然循环中写入或读取栈槽时，分配器可用溢出代价再做一次线性扫描。定义和操作数使用按所在块的估计执行频率计价，边实参计入发出分支的块。只提供被调用者保存寄存器的分配池在提示改变静态边权或有多处可用采样时采用块频率，默认沿用循环深度估价，等待单独校准。活跃值只穿过循环时没有额外的写入或读取代价。有更高代价的值与已分配的区间争用同一个合法寄存器时，可驱逐整段较低代价的区间。只有估计总溢出代价下降才采用重扫结果。两轮分配使用相同的跨调用和隐式寄存器约束。[受管矩阵乘回归](../../tests/heap_loop_stack.py) · [冷分支循环回归](../../tests/rare_inner_spills.py)
@@ -877,7 +879,9 @@ LDFLAGS=-Wl,-ld_classic make quality \
 
 Linux 任务在 AArch64 Ubuntu 上运行完整的 `make quality`。AArch64 ELF 本机运行，RV64 和 x86-64 ELF 由 QEMU 用户态运行器执行。macOS 任务在每周运行中以完整的原生单测范围执行 `make check`，要求两个 Mach-O 架构都实际运行，x86-64 经 Rosetta 执行。两个任务均要求 Clang 对象互操作检查，日志可从 Actions 的运行详情下载。[CI 测试矩阵](../ci.md)
 
-Bootstrap 调用可复用的自举工作流。三个 Linux 目标、macOS 的 aarch64 目标，以及在 Apple 芯片上经 Rosetta 运行的 x86-64 macOS 目标各自从种子三代重建，RV64 与 x86-64 macOS 的原生单测各在另一个任务中并行运行。Linux 任务由宿主版交叉生成种子，运行 Linux 自举验证工具，并要求 Stage 2 与种子一致。Linux 任务用 GCC 构建宿主版，macOS 任务和本地 macOS 开发环境用 Clang，两者对函数实参的求值顺序可能不同。生成 IR 的调用不能同时出现在同一次调用的多个实参中，否则宿主版的输出取决于构建它的 C 编译器。[聚合复制顺序回归](../../tests/copy_order.sh)每个自举任务用 [输出语料工具](../../tools/output_corpus.py) 让宿主版和 Stage 3 为全部八个目标编译同一组单文件模块、文本 IR 和模块清单，生成 Wasm 可执行模块与 RV64 `virt` 镜像，并构建五个自举目标的编译器，两者的产物和诊断须逐字节一致。**Compare outputs** 汇总各任务的语料，要求它们完全相同，且各任务的 Stage 3 等于语料中该目标的编译器。因此每种宿主版和每个 Stage 3 都证明自己为全部目标生成的字节相同，产物是否正确只需由 Linux quality 和 macOS check 的回归核对。x86-64 Linux 由 Stage 3 执行完整原生单测。AArch64 Linux 的 Stage 3 只运行基线范围，完整范围由 Linux quality 运行。RV64 在 AArch64 Ubuntu 上经 binfmt_misc 注册的 QEMU 运行各代编译器。模拟运行的编译器执行全部原生单测耗时过长，因此由宿主版生成 RV64 测试程序并经 QEMU 执行。macOS 任务为各自架构生成种子，运行 macOS 自举验证工具。x86-64 的 Rosetta 自举任务运行基线范围，完整原生单测由宿主版在并行任务中经 Rosetta 执行，见 [CI 测试矩阵](../ci.md#检查分类与放置)。各代摘要写入运行概要，`bootstrap.log`、进程追踪和语料清单作为产物上传。
+Bootstrap 调用可复用的自举工作流。三个 Linux 目标、macOS 的 aarch64 目标，以及在 Apple 芯片上经 Rosetta 运行的 x86-64 macOS 目标各自从种子三代重建，RV64 与 x86-64 macOS 的原生单测各在另一个任务中并行运行。Linux 任务由宿主版交叉生成种子，运行 Linux 自举验证工具，并要求 Stage 2 与种子一致。Linux 任务用 GCC 构建宿主版，macOS 任务和本地 macOS 开发环境用 Clang，两者对函数实参的求值顺序可能不同。生成 IR 的调用不能同时出现在同一次调用的多个实参中，否则宿主版的输出取决于构建它的 C 编译器。[聚合复制顺序回归](../../tests/copy_order.sh)每个自举任务用 [输出语料工具](../../tools/output_corpus.py) 让宿主版和 Stage 3 为全部八个目标编译同一组单文件模块、文本 IR 和模块清单，生成 Wasm 可执行模块与 RV64 `virt` 镜像，并构建五个自举目标的编译器，两者的产物和诊断须逐字节一致。**Compare outputs** 汇总各任务的语料，要求它们完全相同，且各任务的 Stage 3 等于语料中该目标的编译器。因此每种宿主版和每个 Stage 3 都证明自己为全部目标生成的字节相同，产物是否正确只需由 Linux quality 和 macOS check 的回归核对。x86-64 Linux 由 Stage 3 执行完整原生单测。AArch64 Linux 的 Stage 3 只运行基线范围，完整范围由 Linux quality 运行。RV64 在 AArch64 Ubuntu 上经 binfmt_misc 注册的 QEMU 运行各代编译器。模拟运行的编译器执行全部原生单测耗时过长，因此由宿主版生成 RV64 测试程序并经 QEMU 执行。macOS 任务为各自架构生成种子，运行 macOS 自举验证工具。x86-64 的 Rosetta 自举任务运行基线范围，完整原生单测由宿主版在并行任务中经 Rosetta 执行，见 [CI 测试矩阵](../ci.md#检查分类与放置)。三个 Linux 和两个 macOS 目标的自举工具还用 Stage 3 在 6 MiB 栈下编译同一个最大混合嵌套用例，覆盖 255 层代码块内的 126 层调用。此限制只用于该用例。经 QEMU 用户态运行时用 `QEMU_STACK_SIZE` 同时限制客体栈。失败时自举日志记录命令和退出状态。[混合嵌套用例](../../tests/max_nesting.sh)
+
+各代摘要写入运行概要，`bootstrap.log`、进程追踪和语料清单作为产物上传。
 
 CI 只重建 PR 的最新提交。手动运行 **Bootstrap each commit** 可逐个重建分支相对基准分支新增的提交，单次最多 20 个，每个提交运行完整的 Bootstrap 工作流。[自举工作流](../../.github/workflows/bootstrap.yml) · [逐提交自举](../../.github/workflows/bootstrap-commits.yml)
 

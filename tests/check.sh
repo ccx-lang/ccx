@@ -443,7 +443,7 @@ reject_nesting 'return ' '- ' 255 1 '' ';' expression
 accept_nesting 'return ' 'id(' 127 1 ')' ';'
 reject_nesting 'return ' 'id(' 128 1 ')' ';' expression
 reject_nesting 'return ' 'x = ' 255 1 '' ';' expression
-accept_nesting '' '{' 255 "x = $(repeat 'id(' 126)1$(repeat ')' 126);" '}' ' return x;'
+sh tests/max_nesting.sh "$ccx"
 reject_nesting '' '{' 256 'x = 1;' '}' ' return x;' statement
 reject_nesting '' '{' 5000 'x = 1;' '}' ' return x;' statement
 # Integer constant expressions count parentheses, unary operators, casts and ?: operands.

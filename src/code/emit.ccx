@@ -148,7 +148,7 @@ impl Emitter {
 
     unsigned slot(unsigned index) const
     {
-        return self->reserve + 8 * (self->locations ? self->locations[index].slot : index);
+        return self->reserve + 8 * (self->locations ? self->locations[index].slot : self->stack_locations[index]);
     }
 
     int encodes(const char *name, source::Location loc, types::int64_t a, types::int64_t b, types::int64_t c)
@@ -260,7 +260,7 @@ impl Emitter {
         if (v->name[0]) {
             unsigned index = (unsigned)v->data.definition - 1;
             if (stack_object(self->function, index))
-                self->stack_address(v->loc, reg, self->objects[index]);
+                self->stack_address(v->loc, reg, self->stack_locations[index]);
             else if (mode != OPERAND_SCRATCH && self->locations[index].reg_index)
                 return self->locations[index].reg_index - 1;
             else
