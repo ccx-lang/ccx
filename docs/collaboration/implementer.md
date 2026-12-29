@@ -24,11 +24,11 @@ Issue 带子任务列表时，从第一个未勾选且没有开放 PR 的子任�
 ## 实现与提交
 
 <!-- steps: implement -->
-还没有分支时，从最新的 `main` 建自己的工作树和分支，分支名用 `<type>/<主题>`，例如 `perf/target-rule-index`。Codex 会话随后在新的工作树中运行一次 `python3 tools/collaboration_events.py implementer watch --codex`，让监听使用最新的工具和规则。按 AGENTS.md 实现和测试。门禁在 Linux 虚拟机或容器中运行时，先在 macOS 上运行 macOS check，命令见 `docs/design/compiler.md` 的「在本机验证 macOS」，通过后再运行门禁。除只改 Markdown 的提交外，每个提交都这样做，修正审核意见时也一样。带上性能记录、变更片段和文档。途中发现与本任务无关的问题时，按 `docs/collaboration/implementer.md` 的「反馈发现的问题」写进当前 Issue 的评论。
+还没有分支时，从最新的 `main` 建自己的工作树和分支，分支名用 `<type>/<主题>`，例如 `perf/target-rule-index`。Codex 会话随后在新的工作树中运行一次 `python3 tools/collaboration_events.py implementer watch --codex`，让监听使用最新的工具和规则。按 AGENTS.md 实现和测试。在 macOS 上开发、用 Linux 虚拟机或容器运行完整门禁时，用 `python3 tools/local_quality.py` 验证同一份暂存内容。配置与运行方法见[在 macOS 上使用 Linux 环境](../design/compiler.md#在-macos-上使用-linux-环境)。除只改 Markdown 的提交外，每个提交都这样做，修正审核意见时也一样。带上性能记录、变更片段和文档。途中发现与本任务无关的问题时，按 `docs/collaboration/implementer.md` 的「反馈发现的问题」写进当前 Issue 的评论。
 <!-- /steps -->
 
 <!-- steps: check-comments -->
-每次启动门禁之前，以及门禁通过后、推送和回复之前，各运行一次 `python3 tools/collaboration_events.py implementer pending`，先读完并处理列出的新评论。出现回退 Issue 时先做回退。启动门禁之前还要 `git fetch`，`main` 有新提交时先变基。`main` 只合入 Markdown 时，已有的门禁和性能记录继续有效。PR 已经审核过时，变基照 `docs/collaboration/README.md` 的「与 main 同步」第 2、3 条做。门禁因主机繁忙等原因要等很久时，在 Issue 中评论一次在等什么、怎样继续，免得被当成停住了。
+启动门禁前、门禁通过后、推送前和回复前，分别运行一次 `python3 tools/collaboration_events.py implementer pending`，先读完并处理列出的新评论。出现回退 Issue 时先做回退。启动门禁之前还要 `git fetch`，`main` 有新提交时先变基。`main` 只合入 Markdown 时，已有的门禁和性能记录继续有效。用 `local_quality.py` 连续运行两个阶段时，启动命令前检查一次待办。工具在 Linux 门禁前再次获取 `main`，遇到新的非 Markdown 改动就停止。运行期间的新评论由监听送达，需要时中断门禁并处理。PR 已经审核过时，变基照 `docs/collaboration/README.md` 的「与 main 同步」第 2、3 条做。门禁因主机繁忙等原因要等很久时，在 Issue 中评论一次在等什么、怎样继续，免得被当成停住了。
 <!-- /steps -->
 
 <!-- steps: open-pr -->
