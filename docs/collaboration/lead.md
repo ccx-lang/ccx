@@ -21,16 +21,12 @@
 <!-- steps: wait-next -->
 有带 `status:` 标签的 Issue 或开放的 PR 时保持监听，下面的命令同时只运行其中一个：
 - 能接收后台通知的会话运行 `python3 tools/collaboration_events.py lead watch`，例如用 Claude Code 的 Monitor，到期后重新启动，已经在运行时继续接收它的输出。监听随会话结束而停止。
-- Codex 会话运行 `python3 tools/collaboration_events.py lead watch --codex`，然后可以结束回合，新的事件会作为消息送进会话。
+- Codex 会话在[主检出中启动监听](README.md#在-codex-启动监听)，使用 `lead watch`，然后可以结束回合。
 - 其他会话循环运行 `python3 tools/collaboration_events.py lead wait`。
 <!-- /steps -->
 
 <!-- steps: watch-next -->
 处理完后继续接收 `lead watch` 的输出，它到期或停止后重新启动。
-<!-- /steps -->
-
-<!-- steps: codex-next -->
-已经处理过的事件不用重复处理。处理完后可以结束回合，之后的事件会作为新消息送来。
 <!-- /steps -->
 
 <!-- steps: in-progress -->

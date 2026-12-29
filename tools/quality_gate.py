@@ -1052,6 +1052,7 @@ def view_flags(views):
 def run(args, report):
     check_source_lengths()
     command([sys.executable, "tools/check_markdown.py"], report / "markdown.log")
+    command([sys.executable, "tests/tools/codex_monitor_test.py"], report / "codex-monitor.log")
     clang = executable("clang", args.llvm_bin)
     cov = executable("llvm-cov", args.llvm_bin)
     profdata = executable("llvm-profdata", args.llvm_bin)
