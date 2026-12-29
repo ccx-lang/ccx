@@ -1098,6 +1098,7 @@ def run(args, report):
     command([unit], report / "unit.log", env)
     for test in ("tests/tools/bootstrap_linux_test.py", "tests/tools/output_corpus_test.py", "tests/tools/native_scope_test.py",
                  "tests/tools/doc_links_test.py", "tests/tools/pre_commit_test.py", "tests/tools/pre_push_test.py",
+                 "tests/tools/local_quality_test.py",
                  "tests/tools/changelog_test.py",
                  "tests/tools/c_view_test.py", "tests/tools/host_view_parts_test.py", "tests/tools/quality_gate_test.py",
                  "tests/tools/benchmark_pair_test.py",

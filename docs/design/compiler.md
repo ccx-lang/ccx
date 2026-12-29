@@ -912,42 +912,28 @@ make quality
 
 执行其他 Linux 目标的回归时，把 `qemu-aarch64` 和 `qemu-x86_64` 放进 `PATH`，或用 `QEMU_AARCH64`、`QEMU_X86_64` 指定运行器。完整门禁对应使用 `--aarch64-runner` 和 `--x86-64-runner`。`tests/native_test.sh` 默认测试宿主对应的目标，设置 `CCX_NATIVE_TARGET` 为某个 Linux 目标后改测该目标，并按同一策略选择运行器。设为 macOS 目标时，由 `/usr/bin/arch` 直接运行，Apple Silicon 上的 x86-64 经 Rosetta 执行。脚本默认运行完整范围，`make check` 默认改用基线范围。`CCX_NATIVE_SCOPE=baseline` 跳过 [tests/native_mutation.sh](../../tests/native_mutation.sh) 中各套件的变异得分检查，保留 `-O0` 与 `-O1` 的基线结果、测试运行器的进程、超时和信号行为，以及变异冒烟测试。它供日常检查，以及同一目标已在别处运行完整范围的其他编译器二进制使用，分工见 [CI 测试矩阵](../ci.md#检查分类与放置)。完整门禁和 `make coverage-native` 总是运行完整范围。门禁的 `compile.log` 记录 RV64 产物的执行命令和退出码，`native-test.log` 记录原生单测和变异结果。LLVM 的行和分支覆盖率由运行在 Linux 宿主上的插桩二进制采集。[回归脚本](../../tests/check.sh) · [原生测试脚本](../../tests/native_test.sh) · [变异得分套件](../../tests/native_mutation.sh)
 
-#### 在 macOS 上通过 Docker 运行
+#### 在 macOS 上使用 Linux 环境
 
-从带有种子提交历史的普通 Git 克隆根目录启动 Alpine 容器。以下过程将当前工作区复制到容器内，保留源码改动和 Git 历史，并将容器的构建产物与 macOS 构建产物隔离。
+在 macOS 上开发、将完整门禁放进 Linux 虚拟机或容器时，用 [本机门禁工具](../../tools/local_quality.py) 验证暂存内容。先按[在本机验证 macOS](#在本机验证-macos)设置宿主工具，在已运行的 Linux 环境安装上文所列工具，并准备一个现有的可写目录。
 
-```sh
-docker run --name ccx-qemu -it \
-  --mount "type=bind,source=$PWD,target=/source,readonly" \
-  --workdir /work/ccx alpine:3.22 sh
-```
-
-在容器内安装工具并运行检查。Apple Silicon 上的容器为 Linux AArch64，AArch64 产物直接运行，RV64 和 x86-64 产物经 QEMU 运行。也可在同一环境运行上面的单项测试。
+在仓库本地配置中指定到 Linux 的命令前缀和目录。命令前缀须原样传递后续参数、标准输入和退出状态，且不分配终端。例如 Lima 用 `limactl shell VM`，Docker 用 `docker exec -i CONTAINER`，将占位符换成本机的名称。Linux 的环境变量可以通过命令前缀中的 `env` 设置。`ssh HOST` 会将参数拼接后交给远端 shell 解析，直接作为前缀会改变参数边界。需要给 `make quality` 传参时，设置 `ccx.localQualityLinuxMakeArgs`，把含空格的完整 Make 赋值作为同一个参数。
 
 ```sh
-apk add --no-cache build-base git clang20 compiler-rt llvm20 python3 qemu-riscv64 qemu-x86_64
-tar -C /source --exclude=./build --exclude=./ccx --exclude=./ccx.dSYM -cf - . | tar -xof -
-export PATH="/usr/lib/llvm20/bin:$PATH"
-export QEMU_RISCV64=/usr/bin/qemu-riscv64 QEMU_X86_64=/usr/bin/qemu-x86_64
-CCX_REQUIRE_RUNNERS='riscv64 aarch64 x86_64 clang' make check
-make quality QUALITY_ARGS='--x86-64-runner /usr/bin/qemu-x86_64'
+git config --local ccx.localQualityLinuxCommand 'limactl shell VM'
+git config --local ccx.localQualityLinuxDirectory /absolute/linux/directory
+git config --local ccx.localQualityLinuxMakeArgs "'QUALITY_ARGS=--llvm-bin /usr/lib/llvm-20/bin --x86-64-runner /usr/bin/qemu-x86_64'"
+python3 tools/local_quality.py
 ```
 
-如果 `fuzz.log` 在完成 20,000 次运行后报告 libFuzzer 的 `StartRssThread` 泄漏，可只屏蔽该工具函数的泄漏报告并重跑门禁。ASan、UBSan 和其余泄漏检查继续运行。
+运行前暂存全部源码改动、删除和新增文件。工具依次核对工作树、运行 `make check-macos`、导出并核对暂存 Git tree、检查最新的 `main`、运行 Linux `make quality`，并在清理源码快照前登记 Linux 通过记录。已有同一被测 tree 的通过记录时跳过相应检查。Linux 启动前若 `main` 有非 Markdown 改动，先变基再重新运行。Linux 宿主直接运行 `make quality`。排队和结束通知按[实现者规则](../collaboration/implementer.md#实现与提交)放在命令外面。
+
+各步骤的日志保存在 `build/local-quality/run-*/`，Linux 详细报告保存在工具输出的运行目录中。门禁结束或收到中断后，工具移除临时源码快照并保留详细报告。宿主和 Linux 端各保留最近 10 次已完成的报告目录，可用宿主的 `CCX_KEEP_REPORTS` 修改数量。Linux 连接故障阻止清理时，恢复连接后可用相同的命令前缀删除输出中 `Linux run directory` 指出的那一个目录。
+
+在 Linux 环境独立诊断时，如果 `fuzz.log` 在完成 20,000 次运行后报告 libFuzzer 的 `StartRssThread` 泄漏，可只屏蔽该工具函数的泄漏报告并重跑门禁。ASan、UBSan 和其余泄漏检查继续运行。
 
 ```sh
 printf 'leak:StartRssThread\n' > /tmp/ccx-lsan.supp
 LSAN_OPTIONS=suppressions=/tmp/ccx-lsan.supp make quality
-```
-
-容器中的门禁不检查 macOS 的部分，运行前先做[下一节](#在本机验证-macos)的 macOS check。容器中的 `.git` 是副本，通过记录也只写在容器内，提交钩子在 macOS 上找不到它。退出容器后，把门禁报告和通过记录一起复制回来，记录按被测内容的 Git tree 命名，内容变化后不会误用。Mach-O 的自举验收见 [macOS 验收流程](../history/macos.md#5-验收-macos-自举)。
-
-```sh
-mkdir -p build/quality
-docker cp ccx-qemu:/work/ccx/build/quality/. build/quality/
-records="$(git rev-parse --git-common-dir)/ccx-quality"
-mkdir -p "$records"
-docker cp ccx-qemu:/work/ccx/.git/ccx-quality/. "$records/"
 ```
 
 ### 在本机验证 macOS
@@ -960,7 +946,7 @@ export CCX_TEST_CLANG="$llvm/clang" CCX_MACHO_CLANG="$llvm/clang" CCX_LLVM_OBJDU
 export CCX_REQUIRE_RUNNERS='macos-arm64 macos-x86_64 clang'
 ```
 
-**macOS check。** 容器或 Linux 虚拟机中的门禁交叉生成 Mach-O 产物并检查 macOS 自举清单的容量余量。Mach-O 产物的执行、宿主版和 `install.sh` 在 macOS 上的行为由本机检查覆盖。运行这样的门禁之前，实现者先对同一份内容运行：
+**macOS check。** 容器或 Linux 虚拟机中的门禁交叉生成 Mach-O 产物并检查 macOS 自举清单的容量余量。Mach-O 产物的执行、宿主版和 `install.sh` 在 macOS 上的行为由本机检查覆盖。需要单独调试 macOS 检查时，在同一份内容上运行：
 
 ```sh
 make check-macos
