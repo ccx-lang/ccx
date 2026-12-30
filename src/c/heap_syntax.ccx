@@ -16,8 +16,7 @@ static CType heap_parameter_type(Frontend *c, CType type, char name[types::NAME_
         return declarator(c, type, name, 0);
     type = declarator_type(c, type);
     if (identifier(p->text)) {
-        check_test_name(c, p->text, p->loc);
-        abi::module_identifier(p, name);
+        binding_identifier(c, p, name);
     }
     if (abi::take(p, "[")) {
         if (!abi::take(p, "]"))
@@ -79,9 +78,7 @@ static int visible_heap_tag(Frontend *c, const types::SourceModule *imported, co
 
 static int heap_tag_token(const char *text)
 {
-    return identifier(text) && abi::boolean_keyword(text) == types::BOOL_KEYWORD_NONE &&
-           !abi::nullptr_keyword(text) && !abi::alignof_keyword(text) && !abi::offsetof_keyword(text) &&
-           !abi::unreachable_keyword(text) && abi::strcmp(text, "foreach");
+    return identifier(text) && !abi::module_keyword(text);
 }
 
 static int shorthand_heap_tag(Frontend *c, const types::Parser *p, int declaration)

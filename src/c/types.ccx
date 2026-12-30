@@ -51,9 +51,7 @@ static int type_token(Frontend *c, const types::Parser *p)
     if (boolean == types::BOOL_KEYWORD_TYPE || integer_specifier(token) || !abi::strcmp(token, "void") ||
         qualifier(token) || !abi::strcmp(token, "struct") || !abi::strcmp(token, "union") || !abi::strcmp(token, "enum"))
         return 1;
-    if (boolean == types::BOOL_KEYWORD_NONE && !abi::nullptr_keyword(token) &&
-        !abi::alignof_keyword(token) && !abi::offsetof_keyword(token) &&
-        !abi::unreachable_keyword(token) && abi::strcmp(token, "foreach") && identifier(token)) {
+    if (identifier(token) && !abi::module_keyword(token)) {
         types::Parser look = *p;
         char id[types::NAME_SIZE];
         const types::SourceModule *module = read_name(c, &look, id);
@@ -666,6 +664,12 @@ static void check_test_name(Frontend *c, const char *id, source::Location loc)
         abi::fail(loc, "assert is reserved in a native test root module", id);
 }
 
+static void binding_identifier(Frontend *c, types::Parser *p, char id[types::NAME_SIZE])
+{
+    check_test_name(c, p->text, p->loc);
+    abi::module_identifier(p, id);
+}
+
 static CType named_declarator(Frontend *c, CType base, char id[types::NAME_SIZE], int required,
                               const char **name_start)
 {
@@ -681,8 +685,7 @@ static CType named_declarator(Frontend *c, CType base, char id[types::NAME_SIZE]
         if (required || identifier(p->text)) {
             if (name_start)
                 *name_start = p->token_start;
-            check_test_name(c, p->text, p->loc);
-            abi::module_identifier(p, id);
+            binding_identifier(c, p, id);
         }
         abi::expect(p, ")");
         if (is(c, "["))
@@ -693,8 +696,7 @@ static CType named_declarator(Frontend *c, CType base, char id[types::NAME_SIZE]
     if (required || identifier(p->text)) {
         if (name_start)
             *name_start = p->token_start;
-        check_test_name(c, p->text, p->loc);
-        abi::module_identifier(p, id);
+        binding_identifier(c, p, id);
         if (heap_kind(kind(c, t)) && take_empty_heap_brackets(p)) {
             if (is(c, "(") || is(c, "::"))
                 abi::fail(p->loc, "write [] before the function name for a heap return", nullptr);
@@ -873,6 +875,7 @@ static CType enum_type(Frontend *c, int file_scope)
     unsigned i = c->enum_count;
     source::Location loc = p->loc;
     if (!is(c, "{")) {
+        check_test_name(c, p->text, p->loc);
         imported = read_name(c, p, id);
         scoped_symbol(tag, imported ? imported : c->unit, id, loc);
         for (i = 0; i < c->enum_count && abi::strcmp(tag, c->enums[i].name); ++i)
@@ -893,8 +896,7 @@ static CType enum_type(Frontend *c, int file_scope)
             char id[types::NAME_SIZE], symbol[types::NAME_SIZE];
             Local *enumerator;
             loc = p->loc;
-            check_test_name(c, p->text, loc);
-            abi::module_identifier(p, id);
+            binding_identifier(c, p, id);
             check_test_declaration(c, id, loc);
             scoped_symbol(symbol, c->unit, id, loc);
             if (find_global(c, symbol) >= 0 || find_function(c, symbol) >= 0)
@@ -996,6 +998,7 @@ static CType base_type(Frontend *c, int file_scope)
         if (!is_union)
             abi::expect(p, "struct");
         if (!is(c, "{")) {
+            check_test_name(c, p->text, p->loc);
             imported = read_name(c, p, id);
             scoped_symbol(tag, imported ? imported : c->unit, id, loc);
         }

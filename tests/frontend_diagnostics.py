@@ -78,6 +78,60 @@ CASES = (
      "int main(void) { return invalid; }\n", "2:23: unsupported comparison operand types: <"),
 )
 
+USED_KEYWORDS = """
+    void bool char short int long signed unsigned struct union enum typedef const volatile static extern
+    if else switch case default for foreach while do break continue return goto sizeof alignof offsetof
+    true false nullptr static_assert unreachable
+""".split()
+RESERVED_KEYWORDS = """
+    alignas auto constexpr double float inline register restrict thread_local typeof typeof_unqual
+    _Alignas _Atomic _BitInt _Complex _Decimal32 _Decimal64 _Decimal128 _Generic _Imaginary _Thread_local
+""".split()
+
+
+def identifier_case(label, template, word, message="keyword cannot be used as an identifier"):
+    before, after = template.split("@")
+    lines = before.split("\n")
+    location = f"{len(lines)}:{len(lines[-1]) + 1}"
+    return label, before + word + after, f"{location}: {message}: {word}"
+
+
+KEYWORD_CASES = tuple(identifier_case(f"used_{word}", MODULE + "enum { @ = 1 };\n", word) for word in USED_KEYWORDS)
+KEYWORD_CASES += tuple(
+    identifier_case(f"reserved_{word}", MODULE + "enum { @ = 1 };\n", word, "reserved keyword is not supported")
+    for word in RESERVED_KEYWORDS
+)
+KEYWORD_CASES += tuple(
+    identifier_case(label, source, keyword)
+    for label, source, keyword in (
+        ("local_keyword", MODULE + "int main(void) { int @ = 1; return 1; }\n", "if"),
+        ("parameter_keyword", MODULE + "int identity(int @) { return 1; }\n", "else"),
+        ("function_keyword", MODULE + "int @(void) { return 1; }\n", "return"),
+        ("function_pointer_keyword", MODULE + "int (*@)(void);\n", "while"),
+        ("field_keyword", MODULE + "struct S { int @; };\n", "return"),
+        ("struct_tag_keyword", MODULE + "struct @ { int value; };\n", "struct"),
+        ("union_tag_keyword", MODULE + "union @ { int value; };\n", "union"),
+        ("enum_tag_keyword", MODULE + "enum @ { VALUE };\n", "enum"),
+        ("enumerator_keyword", MODULE + "enum { @ = 3 };\n", "switch"),
+        ("typedef_keyword", MODULE + "typedef int @;\n", "if"),
+        ("method_keyword", MODULE + "struct S { int @(void); };\n", "break"),
+        ("label_keyword", MODULE + "int main(void) { @: return 0; }\n", "goto"),
+        ("goto_target_keyword", MODULE + "int main(void) { goto @; }\n", "return"),
+        ("foreach_keyword", MODULE + "void run(span int view) { foreach (@ in view) {} }\n", "else"),
+        ("foreach_value_keyword", MODULE + "void run(span int view) { foreach (i, @ in view) {} }\n", "else"),
+        ("heap_keyword", MODULE + "void run(void) { heap int @[1]; }\n", "if"),
+        ("span_keyword", MODULE + "void run(void) { int xs[1]; span int @ = xs; }\n", "else"),
+        ("first_module_keyword", "module @.example;\n", "if"),
+        ("later_module_keyword", "module example.@;\n", "while"),
+        ("import_module_keyword", MODULE + "import target.@ as imported;\n", "struct"),
+        ("import_alias_keyword", MODULE + "import target.type as @;\n", "else"),
+    )
+)
+KEYWORD_CASES += (
+    ("second_reserved_method_prefix", MODULE + "export int valid, __ccx_m_hidden;\n",
+     "2:1: reserved method symbol prefix: __ccx_m_hidden"),
+)
+
 VALID = r"""module diagnostics;
 /* “注释”；  */
 int main(void)
@@ -98,7 +152,7 @@ def main(compiler):
     failed = False
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary).resolve()
-        for label, source, diagnostic in CASES:
+        for label, source, diagnostic in (*CASES, *KEYWORD_CASES):
             path = root / f"{label}.ccx"
             output = path.with_suffix(".ir")
             path.write_bytes(source.encode("utf-8") if isinstance(source, str) else source)
@@ -116,6 +170,21 @@ def main(compiler):
         if result.returncode or not output.is_file() or not output.stat().st_size:
             print(f"comments_and_literals: expected IR, got exit {result.returncode} and {result.stderr!r}",
                   file=sys.stderr)
+            failed = True
+        contextual = root / "contextual_names.ccx"
+        contextual.write_text("""module diagnostics.module;
+int assert = sizeof(int);
+int *pointer = sizeof(char) == 1 ? (int *)nullptr : (int *)nullptr;
+int main(void)
+{
+    int module = 1, test = 2, mutate = 3, as = 4, in = 5, self = 6;
+    sizeof module;
+    return module + test + mutate + as + in + self + (sizeof assert) + (pointer != nullptr);
+}
+""")
+        result = compile_module(compiler, contextual, contextual.with_suffix(".ir"))
+        if result.returncode:
+            print(f"contextual_names: expected IR, got {result.stderr!r}", file=sys.stderr)
             failed = True
     return int(failed)
 

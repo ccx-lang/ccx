@@ -19,7 +19,7 @@
 
 其中 `foreach` 是 CCX 增加的，`offsetof` 和 `unreachable` 在 C23 中是 `<stddef.h>` 的宏，其余沿用 C23 的关键字。
 
-编译器目前只对 `bool`、`true`、`false`、`nullptr`、`alignof`、`offsetof`、`static_assert`、`unreachable` 和 `foreach` 在所有位置报 `keyword cannot be used as an identifier`。其余关键字在某些位置用作名称时没有诊断，或在后面使用时才报语法错误，由 [#231](https://github.com/ccx-lang/ccx/issues/231) 统一。
+将这些词用作名称时，编译器在该名称处报 `keyword cannot be used as an identifier`。
 
 ## 尚未使用的关键字
 
@@ -28,7 +28,7 @@
 - `alignas`、`auto`、`constexpr`、`double`、`float`、`inline`、`register`、`restrict`、`thread_local`、`typeof`、`typeof_unqual`
 - `_Alignas`、`_Atomic`、`_BitInt`、`_Complex`、`_Decimal32`、`_Decimal64`、`_Decimal128`、`_Generic`、`_Imaginary`、`_Thread_local`
 
-编译器目前还把它们当作普通标识符，由 [#231](https://github.com/ccx-lang/ccx/issues/231) 改为报错。在那之前也不要用作名称，含有这些名称的模块输出宿主 C 后可能无法编译。
+将这些词用作名称时，编译器在该名称处报 `reserved keyword is not supported`。
 
 ## 已退役的拼写
 
@@ -55,7 +55,7 @@
 | `in` | `foreach` 循环头 |
 | `self` | 方法的第一个形参 |
 | `span_size`、`span_sub` | 内置操作的调用，同名的可见声明优先 |
-| `assert` | 原生测试根模块中的断言语句。这类模块的变量、形参、字段、函数、方法、枚举常量和 `typedef` 不能以它命名 |
+| `assert` | 原生测试根模块中的断言语句。这类模块的变量、形参、字段、函数、方法、枚举常量、`typedef`、结构体、联合体和枚举标签、跳转标签、导入别名和测试函数不能以它命名 |
 | `config`、`attr`、`test`、`mutate` | 紧跟在 `#` 之后，方括号中的选项同样只在那里有含义 |
 
 `nullptr_t` 是普通标识符。文件作用域的函数和对象名不能以 `__ccx_m_` 开头，这个前缀留给方法的链接名。含有方法语法的模块输出宿主 C 时限制更严，任何位置的标识符都不能以它开头。
