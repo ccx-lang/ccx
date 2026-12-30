@@ -1,20 +1,38 @@
 module ccx.c;
 
-static void clear_bytes(Frontend *c, Expr dest, types::uint64_t size, source::Location loc)
+/* Choose one width for the whole range so the loop reaches its limit without a partial access. */
+static CType aggregate_loop_type(Frontend *c, types::uint64_t size, unsigned alignment, unsigned *stride)
 {
-    CType byte = qualification(c, scalar(c, C_UCHAR), volatile_object(c, dest.type) ? QUAL_VOLATILE : 0);
-    CType address = pointer(c, byte);
-    types::Value limit = pointer_add(c, dest.value, integer(loc, signed_bits(size)), loc), next_byte;
+    if (alignment >= 8 && size % 8 == 0) {
+        *stride = 8;
+        return scalar(c, C_ULLONG);
+    }
+    if (alignment >= 4 && size % 4 == 0) {
+        *stride = 4;
+        return scalar(c, C_UINT);
+    }
+    *stride = 1;
+    return scalar(c, C_UCHAR);
+}
+
+static void clear_bytes(Frontend *c, Expr dest, types::uint64_t size, unsigned alignment, source::Location loc)
+{
+    int is_volatile = volatile_object(c, dest.type);
+    unsigned stride;
+    CType word = aggregate_loop_type(c, size, is_volatile ? 1 : alignment, &stride);
+    word = qualification(c, word, is_volatile ? QUAL_VOLATILE : 0);
+    CType address = pointer(c, word);
+    types::Value limit = pointer_add(c, dest.value, integer(loc, signed_bits(size)), loc), next;
     unsigned loop = c->new_block(loc), step = c->new_block(loc), end = c->new_block(loc);
     Expr cursor, test;
     jump_value(c, loop, dest.value, loc);
     cursor = merge(c, loop, address, loc, 0);
-    store(c, (Expr){byte, cursor.value, 1, 0, 0, 0}, integer(loc, 0), loc);
-    next_byte = pointer_add(c, cursor.value, integer(loc, 1), loc);
-    test = compute(c, types::COMPARE, "eq", address, next_byte, limit, loc);
+    store(c, (Expr){word, cursor.value, LVALUE, 0, 0, 0}, integer(loc, 0), loc);
+    next = pointer_add(c, cursor.value, integer(loc, stride), loc);
+    test = compute(c, types::COMPARE, "eq", address, next, limit, loc);
     c->branch(test, end, step, loc, 0, (source::Location){0}, (source::Location){0});
     c->enter_block(step);
-    jump_value(c, loop, next_byte, loc);
+    jump_value(c, loop, next, loc);
     c->enter_block(end);
 }
 
@@ -24,7 +42,7 @@ static void initialize_zero(Frontend *c, Expr dest, source::Location loc)
     if (k == C_ARRAY || k == C_RECORD) {
         unsigned alignment, size = layout(c, dest.type, &alignment, loc);
         if (size >= 64 || (k == C_RECORD && c->records.items[c->types[dest.type].ref]->is_union)) {
-            clear_bytes(c, dest, size, loc);
+            clear_bytes(c, dest, size, alignment, loc);
             return;
         }
     }
@@ -58,7 +76,7 @@ static void clear_object(Frontend *c, Expr dest, types::uint64_t size, unsigned 
     int qualifiers = volatile_object(c, dest.type) ? QUAL_VOLATILE : 0;
     types::uint64_t offset = 0;
     if (size >= 64) {
-        clear_bytes(c, dest, size, loc);
+        clear_bytes(c, dest, size, alignment, loc);
         return;
     }
     while (offset < size) {
@@ -178,7 +196,7 @@ static void initialize_array(Frontend *c, Expr first, types::uint64_t count, int
         unsigned stored = size < count ? size : (unsigned)count;
         if (stored >= 64) {
             Expr source = global_expr(c, string_global(c, data, stored, loc), loc);
-            copy_bytes(c, first, source, stored, loc);
+            copy_bytes(c, first, source, stored, 1, loc);
             i = stored;
         } else {
             for (; i < stored; ++i)
@@ -208,7 +226,7 @@ static void initialize_array(Frontend *c, Expr first, types::uint64_t count, int
         unsigned alignment, stride = layout(c, first.type, &alignment, loc);
         types::uint64_t remaining = (count - i) * stride;
         if (remaining >= 64)
-            clear_bytes(c, indexed_object(c, first, i, loc), remaining, loc);
+            clear_bytes(c, indexed_object(c, first, i, loc), remaining, alignment, loc);
         else
             while (i < count)
                 initialize_zero(c, indexed_object(c, first, i++, loc), loc);

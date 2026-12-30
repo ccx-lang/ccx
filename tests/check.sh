@@ -12,6 +12,7 @@ sh tests/language/managed_heap_interface.sh "$ccx"
 python3 tests/file_diagnostics.py "$ccx"
 sh tests/copy_order.sh "$ccx"
 sh tests/aggregate_temporaries.sh "$ccx"
+sh tests/aggregate_words.sh "$ccx"
 sh tests/leaf_registers.sh "$ccx" aarch64-linux-lp64
 sh tests/call_registers.sh "$ccx" aarch64-linux-lp64
 sh tests/riscv64_registers.sh "$ccx"

@@ -444,6 +444,7 @@ for name in core optimized roundtrip boolean nullptr empty_initializers static_a
     esac
 done
 "$runner" tests/wasm/run.js "$output"
+CCX_WASM_NODE="$runner" sh tests/aggregate_words.sh "$ccx" wasm
 "$runner" -e '
     const bytes = require("fs").readFileSync(process.argv[1]);
     const instance = new WebAssembly.Instance(new WebAssembly.Module(bytes));
