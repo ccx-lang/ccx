@@ -66,6 +66,9 @@ thin2 2 5851651304020307968
 thin4 2 11439896611965001728
 preheader_foreach 3 779962368
 preheader_pre 3 779962368
+copy_small 37 1258
+copy_large 37 614
+copy_by_value 37 1317
 CASES
     "$@" "$tmp/bench" fib 25 --thread-cpu > "$tmp/timed"
     awk 'NR == 1 { valid = ($0 == "75025") }

@@ -1,0 +1,87 @@
+module benchmarks.struct_copy;
+
+typedef unsigned long long U64;
+
+struct Small {
+    U64 words[6];
+};
+
+struct Large {
+    U64 words[13];
+};
+
+/* Change and observe a different word each iteration. The array index keeps the complete
+   copy live while adding little work to the loop. */
+static U64 copy_small(U64 n)
+{
+    struct Small source = {{1, 2, 3, 4, 5, 6}};
+    struct Small dest;
+    unsigned index = 0;
+    U64 sum = 0;
+    for (U64 i = 0; i < n; ++i) {
+        dest = source;
+        source.words[index] += i + 1;
+        sum += dest.words[index];
+        if (++index == 6)
+            index = 0;
+    }
+    return sum;
+}
+
+static U64 copy_large(U64 n)
+{
+    struct Large source = {{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13}};
+    struct Large dest;
+    unsigned index = 0;
+    U64 sum = 0;
+    for (U64 i = 0; i < n; ++i) {
+        dest = source;
+        source.words[index] += i + 1;
+        sum += dest.words[index];
+        if (++index == 13)
+            index = 0;
+    }
+    return sum;
+}
+
+static struct Large update(struct Large value, unsigned index, U64 delta)
+{
+    value.words[index] += delta;
+    return value;
+}
+
+static U64 copy_by_value(U64 n)
+{
+    struct Large value = {{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13}};
+    unsigned index = 0;
+    U64 sum = 0;
+    for (U64 i = 0; i < n; ++i) {
+        value = update(value, index, i + 1);
+        sum += value.words[index];
+        if (++index == 13)
+            index = 0;
+    }
+    return sum;
+}
+
+static bool same(const char *left, const char *right)
+{
+    while (*left && *left == *right) {
+        ++left;
+        ++right;
+    }
+    return *left == *right;
+}
+
+export int run(const char *name, U64 n, U64 *result)
+{
+    if (same(name, "copy_small"))
+        *result = copy_small(n);
+    else if (same(name, "copy_large"))
+        *result = copy_large(n);
+    else if (same(name, "copy_by_value"))
+        *result = copy_by_value(n);
+    else
+        return 0;
+    return 1;
+}

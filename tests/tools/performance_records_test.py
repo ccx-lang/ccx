@@ -191,6 +191,26 @@ class HistoryTest(Repository):
         self.assertEqual(check_range(start, head, branch, repo=self.repo), [])
         self.assertEqual(history_best("main", ["vm", "sort"], repo=self.repo), {"vm": first, "sort": head})
 
+    def test_legacy_records_without_aggregate_cases(self):
+        from performance_gate import AGGREGATE_CASES
+
+        base = self.commit({"src/a.ccx": "before"})
+        (self.repo / "src/a.ccx").write_text("after")
+        self.git("add", "src/a.ccx")
+        record = sample_record(base={"commit": base, "tree": measured_tree(base, repo=self.repo)},
+                               candidate={"tree": measured_tree(self.git("write-tree"), repo=self.repo)})
+        path = write_record(record, self.repo)
+        self.git("add", str(path))
+        branch = "perf/legacy-record"
+        self.assertEqual(check_change(base, self.git("write-tree"), branch, staged=True,
+                                      require_history=False, repo=self.repo), [])
+        self.git("commit", "-q", "-m", "perf(opt): Improve vm")
+        head = self.git("rev-parse", "HEAD")
+        self.assertEqual(check_range(base, head, branch, repo=self.repo), [])
+        aggregate_names = [name for name, _ in AGGREGATE_CASES]
+        best = history_best("main", ["vm", *aggregate_names], repo=self.repo)
+        self.assertEqual(best, {"vm": head, **dict.fromkeys(aggregate_names, FROZEN_REVISION)})
+
     def test_history_skips_unreadable_records(self):
         # One bad record that reached main must not stop every later gate run.
         self.commit({"src/a.ccx": "a"})
