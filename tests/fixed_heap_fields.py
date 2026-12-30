@@ -96,61 +96,82 @@ def check_diagnostics(ccx, target, directory):
     run(command)
 
 
-def check_cache(ccx, target, directory, runner):
+def check_cache(ccx, target, directory, runner, with_alias):
+    directory.mkdir()
     owner = directory / "provider.ccx"
     worker = directory / "worker.ccx"
     use = directory / "importer.ccx"
     manifest = directory / "cache.build"
-    worker.write_text(
-        "module tests.fixed_heap_worker;\n"
-        "import tests.fixed_heap_provider as provider;\n"
-        "export int child_size(void) {\n"
-        "    struct provider::Owner peer;\n"
-        "    return span_size(peer.children[0].data);\n"
-        "}\n"
-    )
-    use.write_text(
-        "module tests.fixed_heap_fields;\n"
-        "import tests.fixed_heap_provider as provider;\n"
-        "import tests.fixed_heap_worker as worker;\n"
-        "export int main(void) {\n"
-        "    int count;\n"
-        "    {\n"
-        "        struct provider::Owner object;\n"
-        "        object.children[0].data[0] = 19;\n"
-        "        if (object.children[0].data[0] != 19) return 1;\n"
-        "        count = span_size(object.children);\n"
-        "    }\n"
-        "    return count * 10 + worker::child_size();\n"
-        "}\n"
-    )
-    write_manifest(manifest, target, use, [
-        ("tests.fixed_heap_provider", owner),
-        ("tests.fixed_heap_worker", worker),
-    ])
-    for count, child_count in ((2, 2), (3, 2), (3, 3)):
-        owner.write_text(
-            "module tests.fixed_heap_provider;\n"
-            f"struct Child {{ heap int data[{child_count}]; }};\n"
-            f"export struct Owner {{ heap Child children[{count}]; }};\n"
+    provider = "tests.fixed_heap_provider"
+    worker_module = "tests.fixed_heap_worker"
+    importer = "tests.fixed_heap_fields"
+    modules = [(provider, owner)]
+    worker_count = "0"
+    if with_alias:
+        modules.append((worker_module, worker))
+        worker_count = "worker::child_size()"
+        worker.write_text(
+            f"module {worker_module};\n"
+            f"import {provider} as provider;\n"
+            "export int child_size(void) {\n"
+            "    struct provider::Owner peer;\n"
+            "    return span_size(peer.children[0].data);\n"
+            "}\n"
         )
-        images = []
-        for warm in (False, True):
-            image = directory / "cached"
-            stats = directory / "cache.stats"
-            run([ccx, "build", manifest, "-O1", f"--cache-dir={directory / 'cache'}",
-                 f"--stats={stats}", "-o", image])
-            run([*runner, image], count * 10 + child_count)
-            stats_rows = stats.read_text().splitlines()
-            for module in ("tests.fixed_heap_fields", "tests.fixed_heap_worker"):
-                reused = f"module {module} reused" in stats_rows
-                if reused != warm:
-                    raise SystemExit(
-                        f"Unexpected reuse of {module} for lengths {count}, {child_count}, warm={warm}"
-                    )
-            images.append(image.read_bytes())
-        if images[0] != images[1]:
-            raise SystemExit(f"Cold and warm images differ for lengths {count}, {child_count}")
+    cache_option = f"--cache-dir={directory / 'cache'}"
+    incremental = directory / "incremental"
+    fresh = directory / "fresh"
+    stats = directory / "cache.stats"
+    command = [ccx, "build", manifest, "-O1"]
+    cases = [
+        ("seed", 2, 2, 0, False, False),
+        ("importer only", 2, 2, 1, True, False),
+        ("provider only", 3, 2, 1, False, False),
+        ("provider and importer", 3, 3, 2, False, False),
+        ("warm, reversed manifest entries", 3, 3, 2, True, True),
+    ]
+    for label, count, child_count, bias, provider_reused, importer_reused in cases:
+        child = f"struct Child {{ int q; heap int data[{child_count}]; }};"
+        alias = ""
+        if with_alias:
+            child = f"typedef struct {{ int q; heap int data[{child_count}]; }} Child;"
+            alias = "export typedef struct Owner OwnerAlias;\n"
+        owner.write_text(
+            f"module {provider};\n{child}\n"
+            f"export struct Owner {{ heap Child children[{count}]; }};\n"
+            + alias
+        )
+        worker_import = f"import {worker_module} as worker;\n" if with_alias else ""
+        owner_type = "provider::OwnerAlias" if with_alias else "struct provider::Owner"
+        use.write_text(
+            f"module {importer};\n"
+            f"import {provider} as provider;\n"
+            f"{worker_import}"
+            "export int main(void) {\n"
+            f"    {owner_type} object;\n"
+            "    object.children[0].data[0] = 19;\n"
+            "    if (object.children[0].data[0] != 19) return 1;\n"
+            "    return span_size(object.children) * 10 + span_size(object.children[0].data)\n"
+            f"        + {worker_count} + {bias};\n"
+            "}\n"
+        )
+        ordered_modules = modules if label == "seed" else reversed(modules)
+        write_manifest(manifest, target, use, ordered_modules)
+        run([*command, cache_option, f"--stats={stats}", "-o", incremental])
+        stats_rows = stats.read_text().splitlines()
+        expected = [(provider, "declarations reused" if provider_reused else "declarations"),
+                    (importer, "reused" if importer_reused else "generated")]
+        if with_alias:
+            expected.append((worker_module, "reused" if provider_reused else "generated"))
+        for module, state in expected:
+            if f"module {module} {state}" not in stats_rows:
+                raise SystemExit(f"{label}: expected {module} to be {state}\n{stats.read_text()}")
+        result = count * 10 + child_count * (2 if with_alias else 1) + bias
+        run([*runner, incremental], result)
+        write_manifest(manifest, target, use, modules)
+        run([*command, "-o", fresh])
+        if incremental.read_bytes() != fresh.read_bytes():
+            raise SystemExit(f"{label}: incremental and fresh images differ, typedef={with_alias}")
 
 
 def check_size(ccx, target, directory):
@@ -163,7 +184,7 @@ def check_size(ccx, target, directory):
         records.append(f"export int main(void) {{ struct N{depth-1} root; return span_size(root.left); }}")
         source.write_text("\n".join(records) + "\n")
         run([ccx, f"--target={target}", "--emit=ir", source, "-o", output])
-        helpers = re.findall(r"func @ccx\.heap\.init\.\d+\.\d+[^\n]*\{\n([^}]*)\}", output.read_text())
+        helpers = re.findall(r"func @ccx\.heap\.init\.[0-9a-f]+\.\d+[^\n]*\{\n([^}]*)\}", output.read_text())
         allocations = sum(body.count("heap.allocate") for body in helpers)
         if len(helpers) != depth or allocations != 2 * depth - 1:
             raise SystemExit(f"{depth} layers produced {len(helpers)} helpers and {allocations} allocations")
@@ -198,7 +219,8 @@ def main():
             run([args.clang, *architecture, "-std=c11", "-O2", "-Wall", "-Wextra", "-Wpedantic",
                  "-Werror", source, "-o", binary])
             run([*runner, binary])
-        check_cache(args.ccx, args.target, directory, runner)
+        check_cache(args.ccx, args.target, directory / "named-cache", runner, with_alias=False)
+        check_cache(args.ccx, args.target, directory / "typedef-cache", runner, with_alias=True)
 
 
 if __name__ == "__main__":
