@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
-from benchmark_pair import measure_pairs, run_workload, sample_order
+from benchmark_pair import measure_pairs, measurement, run_workload, sample_order
 
 
 class BenchmarkPairTest(unittest.TestCase):
@@ -97,6 +97,14 @@ class BenchmarkPairTest(unittest.TestCase):
         self.assertEqual(case["name"], "faster")
         self.assertEqual(case["pairs"][0]["failure"]["variant"], "after")
         self.assertIn("timed out", case["pairs"][0]["failure"]["message"])
+
+    @unittest.skipUnless(hasattr(os, "wait4"), "requires POSIX child CPU timing")
+    def test_measurement_passes_the_environment_to_the_child(self):
+        machine = SimpleNamespace(cpu=lambda: [0, 0, 90, 10])
+        args = SimpleNamespace(min_sample_ms=0, repetitions=1, thread_cpu=False, timeout=2,
+                               env={"CCX_BENCH_STACK_PAD": "x" * 80})
+        command = [sys.executable, "-c", "import os; print(len(os.environ['CCX_BENCH_STACK_PAD']))"]
+        self.assertEqual(measurement(command, machine, args, ("cpu_ns",))["checksum"], 80)
 
     @unittest.skipUnless(hasattr(os, "wait4"), "requires POSIX child CPU timing")
     def test_hung_workload_hits_the_deadline(self):

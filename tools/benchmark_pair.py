@@ -142,11 +142,12 @@ def wait_workload(process, machine, timeout):
     return round((usage.ru_utime + usage.ru_stime) * 1e9), usage.ru_maxrss
 
 
-def run_workload(command, machine, thread_cpu, timeout=None):
+def run_workload(command, machine, thread_cpu, timeout=None, *, env=None):
     start = perf_counter_ns()
     # With a deadline, collect stdout without blocking before the child is reaped.
     with (TemporaryFile() if timeout is not None else nullcontext()) as capture:
-        with subprocess.Popen(command, stdout=capture if capture is not None else subprocess.PIPE) as process:
+        with subprocess.Popen(command, stdout=capture if capture is not None else subprocess.PIPE,
+                              env=env) as process:
             if capture is None:
                 raw_checksum = process.stdout.read()
             try:
@@ -186,7 +187,8 @@ def measurement(command, machine, args, metrics):
     until = perf_counter_ns() + args.min_sample_ms * 1_000_000
     runs = []
     while len(runs) < args.repetitions or perf_counter_ns() < until:
-        runs.append(run_workload(command, machine, args.thread_cpu, getattr(args, "timeout", None)))
+        runs.append(run_workload(command, machine, args.thread_cpu, getattr(args, "timeout", None),
+                                 env=getattr(args, "env", None)))
     cpu_after = machine.cpu()
     return {
         "checksum": runs[0]["checksum"],
