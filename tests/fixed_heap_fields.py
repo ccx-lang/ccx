@@ -69,6 +69,8 @@ def check_diagnostics(ccx, target, directory):
          "write [] before the function name for a heap return"),
         ("struct Value { heap int data[2][3]; };",
          "heap field cannot have more than one array dimension: data"),
+        ("struct Value { heap int data[][2]; };",
+         "heap field cannot have more than one array dimension: data"),
         ("struct Value { heap int data[2]; };"
          " export int main(void) { struct Value value = {{}}; return !value.data; }",
          "omit the fixed heap field to allocate it or use nullptr to leave it empty: data"),

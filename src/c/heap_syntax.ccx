@@ -66,6 +66,8 @@ static types::uint64_t heap_allocation_limit(Frontend *c)
 
 static types::uint64_t heap_field_count(Frontend *c, CType type, const char *name, source::Location loc)
 {
+    if (c->types[type].extent)
+        abi::fail(c->p->loc, "heap field cannot have more than one array dimension", name);
     if (kind(c, type) == C_WEAK_HEAP)
         abi::fail(loc, "weak heap field cannot allocate storage", name);
     CType element = c->types[type].ref;
