@@ -1072,19 +1072,24 @@ static Expr conditional(Frontend *c)
     return test;
 }
 
-static void copy_bytes(Frontend *c, Expr dest, Expr source, unsigned size, source::Location loc)
+static CType aggregate_loop_type(Frontend *c, types::uint64_t size, unsigned alignment, unsigned *stride);
+
+static void copy_bytes(Frontend *c, Expr dest, Expr source, unsigned size, unsigned alignment, source::Location loc)
 {
-    CType byte = scalar(c, C_UCHAR), wide = pointer_integer(c, 1);
+    int from_volatile = volatile_object(c, source.type), to_volatile = volatile_object(c, dest.type);
+    unsigned stride;
+    CType word = aggregate_loop_type(c, size, from_volatile || to_volatile ? 1 : alignment, &stride);
+    CType wide = pointer_integer(c, 1);
     unsigned loop = c->new_block(loc), step = c->new_block(loc), end = c->new_block(loc);
     Expr offset, next_offset, test, from, to;
     jump_value(c, loop, integer(loc, 0), loc);
     offset = merge(c, loop, wide, loc, 0);
-    from = (Expr){qualification(c, byte, volatile_object(c, source.type) ? QUAL_VOLATILE : 0),
+    from = (Expr){qualification(c, word, from_volatile ? QUAL_VOLATILE : 0),
                   pointer_add(c, source.value, offset.value, loc), LVALUE, 0, 0, 0};
-    to = (Expr){qualification(c, byte, volatile_object(c, dest.type) ? QUAL_VOLATILE : 0),
+    to = (Expr){qualification(c, word, to_volatile ? QUAL_VOLATILE : 0),
                 pointer_add(c, dest.value, offset.value, loc), LVALUE, 0, 0, 0};
     store(c, to, load(c, from, loc), loc);
-    next_offset = compute(c, types::BINARY, "add.wrap.i64", wide, offset.value, integer(loc, 1), loc);
+    next_offset = compute(c, types::BINARY, "add.wrap.i64", wide, offset.value, integer(loc, stride), loc);
     test = compute(c, types::COMPARE, "eq", wide, next_offset.value, integer(loc, size), loc);
     c->branch(test, end, step, loc, 0, (source::Location){0}, (source::Location){0});
     c->enter_block(step);
@@ -1102,7 +1107,8 @@ static void receive_record(Frontend *c, Expr dest, Expr source, source::Location
         abi::fail(loc, "managed structure requires a matching owning return value", nullptr);
     if ((c->types[source.type].qualified & QUAL_CONST) && !(c->types[dest.type].qualified & QUAL_CONST))
         abi::fail(loc, "cannot remove const from a managed structure", nullptr);
-    copy_bytes(c, dest, source, layout(c, dest.type, &alignment, loc), loc);
+    unsigned size = layout(c, dest.type, &alignment, loc);
+    copy_bytes(c, dest, source, size, alignment, loc);
 }
 
 static types::Value managed_record_return(Frontend *c, Expr source, CType type, source::Location loc)
@@ -1117,7 +1123,8 @@ static types::Value managed_record_return(Frontend *c, Expr source, CType type, 
         return source.value;
     check_heap_borrow(c, source, loc);
     Expr result = object(c, type, loc);
-    copy_bytes(c, result, source, layout(c, type, &alignment, loc), loc);
+    unsigned size = layout(c, type, &alignment, loc);
+    copy_bytes(c, result, source, size, alignment, loc);
     managed_fields(c, source, 0, loc);
     return result.value;
 }
@@ -1140,7 +1147,7 @@ static void copy_object(Frontend *c, Expr dest, Expr source, source::Location lo
         /* Each element address appends IR. Compute the destination first so the output
            does not depend on the order in which the host compiler evaluates arguments. */
         if (size >= 64 || (k == C_RECORD && c->records.items[c->types[dest.type].ref]->is_union)) {
-            copy_bytes(c, dest, source, size, loc);
+            copy_bytes(c, dest, source, size, alignment, loc);
         } else if (k == C_ARRAY) {
             for (i = 0; i < c->types[dest.type].extent; ++i) {
                 Expr to = array_object(c, dest, i, loc);
