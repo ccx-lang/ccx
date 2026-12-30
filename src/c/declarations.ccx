@@ -429,16 +429,44 @@ static void heap_field_offsets(Frontend *c, CType type, unsigned base, unsigned 
     }
 }
 
+/* Number records by first use in this module, independent of interface restoration. */
+static void heap_helper_name(Frontend *c, unsigned id, const char *prefix, char name[types::NAME_SIZE])
+{
+    RecordTable *table = &c->records;
+    Record *record = table->items[id];
+    if (table->heap_helper_unit != c->unit_index) {
+        const char *hex = "0123456789abcdef";
+        types::Digest digest;
+        unsigned char bytes[types::DIGEST_SIZE];
+        abi::digest_init(&digest);
+        abi::digest_update(&digest, c->unit->name, abi::strlen(c->unit->name));
+        abi::digest_finish(&digest, bytes);
+        /* Use 128 bits to leave room for the prefix and ordinal. */
+        for (unsigned i = 0; i < types::DIGEST_SIZE / 2; ++i) {
+            table->heap_helper_module[2 * i] = hex[bytes[i] >> 4];
+            table->heap_helper_module[2 * i + 1] = hex[bytes[i] & 15];
+        }
+        table->heap_helper_unit = c->unit_index;
+        table->heap_helper_count = 0;
+    }
+    if (record->heap_helper_unit != c->unit_index) {
+        record->heap_helper_unit = c->unit_index;
+        record->heap_helper_ordinal = ++table->heap_helper_count;
+    }
+    abi::strcpy(name, prefix);
+    char *suffix = name + abi::strlen(name);
+    abi::strcpy(suffix, table->heap_helper_module);
+    suffix += types::DIGEST_SIZE;
+    *suffix++ = '.';
+    decimal(suffix, record->heap_helper_ordinal);
+}
+
 /* Each module owns the descriptors it uses, including those for imported layouts. */
 static Expr heap_field_descriptor(Frontend *c, CType element, unsigned stride, source::Location loc)
 {
-    char name[types::NAME_SIZE] = "ccx.heap.fields.";
-    char *suffix = name + sizeof "ccx.heap.fields." - 1;
+    char name[types::NAME_SIZE];
     CType descriptor = pointer(c, qualification(c, scalar(c, C_UINT), QUAL_CONST));
-    decimal(suffix, c->unit_index);
-    suffix += abi::strlen(suffix);
-    *suffix++ = '.';
-    decimal(suffix, c->types[element].ref);
+    heap_helper_name(c, c->types[element].ref, "ccx.heap.fields.", name);
 
     if (find_global(c, name) < 0) {
         unsigned size = 4;
@@ -523,12 +551,8 @@ static void initialize_fixed_heap_fields(Frontend *c, Expr dest, source::Locatio
         return;
 
     unsigned record = c->types[dest.type].ref;
-    char symbol[types::NAME_SIZE] = "ccx.heap.init.";
-    char *suffix = symbol + sizeof "ccx.heap.init." - 1;
-    decimal(suffix, c->unit_index);
-    suffix += abi::strlen(suffix);
-    *suffix++ = '.';
-    decimal(suffix, record);
+    char symbol[types::NAME_SIZE];
+    heap_helper_name(c, record, "ccx.heap.init.", symbol);
 
     CType none = scalar(c, C_VOID);
     heap_unary_call(c, symbol, none, rvalue(pointer(c, none), dest.value), loc);
