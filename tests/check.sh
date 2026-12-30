@@ -5,6 +5,7 @@ ccx=$1
 . tests/runner.sh
 sh tests/test_source.sh "$ccx"
 sh tests/module_parts.sh "$ccx"
+sh tests/typedef_labels.sh "$ccx"
 sh tests/source_usage.sh "$ccx"
 python3 tests/frontend_diagnostics.py "$ccx"
 python3 tests/type_diagnostic_cache.py "$ccx"
