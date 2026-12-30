@@ -403,7 +403,8 @@ reject_view '(a = b).v += 1;' 'assignment requires a modifiable lvalue'
 reject_view '(k, a) = b;' 'assignment requires a modifiable lvalue'
 reject_view '(k ? a : b) = a;' 'assignment requires a modifiable lvalue'
 reject_view 'struct S *p = &(a = b);' 'address-of requires an lvalue'
-reject_view 'int *p = &(k ? a : b).v;' 'address-of requires an lvalue'
+reject_view 'int *p = &(k ? a : b).v;' \
+    'cannot obtain a pointer into an unnamed temporary (store it in a named variable first)'
 reject_view '(k, a).v++;' 'increment requires a modifiable integer or pointer object'
 
 # Deep nesting stops with a diagnostic before the recursive parser exhausts the stack.

@@ -27,15 +27,22 @@ static Expr expression_flags(Expr e, unsigned flags)
     return e;
 }
 
+static void array_to_pointer(Frontend *c, Expr *e)
+{
+    if (e->lvalue == HEAP_ELEMENT)
+        abi::fail(e->value.loc, "heap array element cannot decay to a pointer", nullptr);
+    e->type = pointer(c, array_element(c, e->type));
+    e->lvalue = 0;
+}
+
 static Expr decay(Frontend *c, Expr e)
 {
-    if (kind(c, e.type) == C_FUNCTION)
+    CKind type = kind(c, e.type);
+    if (type == C_FUNCTION)
         e.type = pointer(c, e.type);
-    else if (kind(c, e.type) == C_ARRAY) {
-        if (e.lvalue == HEAP_ELEMENT)
-            abi::fail(e.value.loc, "heap array element cannot decay to a pointer", nullptr);
-        e.type = pointer(c, array_element(c, e.type));
-        e.lvalue = 0;
+    else if (type == C_ARRAY) {
+        check_temporary_address(&e, e.value.loc);
+        array_to_pointer(c, &e);
     }
     return e;
 }

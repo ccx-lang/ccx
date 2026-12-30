@@ -3,6 +3,17 @@ module ccx.c;
 static types::Value named_value(source::Location loc, const char *name);
 static Expr object(Frontend *c, CType type, source::Location loc);
 
+static int temporary_storage(const Expr *e)
+{
+    return e->lvalue == AGGREGATE_TEMPORARY || (e->flags & EXPR_TEMPORARY_STORAGE);
+}
+
+static void check_temporary_address(const Expr *e, source::Location loc)
+{
+    if (temporary_storage(e))
+        abi::fail(loc, "cannot obtain a pointer into an unnamed temporary (store it in a named variable first)", nullptr);
+}
+
 static int temporary_objects_enabled(const Frontend *c)
 {
     /* Both instruction-rewinding parsers set bounds.skip before lowering their
