@@ -95,19 +95,21 @@ static long long address_path(void)
     return sum2(&first.data[0], second.data);
 }
 
-struct PointerBox { long long *pointer; };
+struct PointerBox { long long *pointer; struct Packet *lp; };
 
-static struct PointerBox box(long long *pointer)
+static struct PointerBox box(struct Packet *packet)
 {
-    struct PointerBox result = {pointer};
+    struct PointerBox result = {packet->data, packet};
     return result;
 }
 
 static long long pointer_member_path(void)
 {
-    long long named = 42;
+    struct Packet named = {{42}};
     long long *pointer = &box(&named).pointer[0];
-    return *pointer;
+    long long *array = box(&named).lp->data;
+    struct Packet *object = &*box(&named).lp;
+    return pointer == array && object == &named ? *pointer : 0;
 }
 
 static long long stable_array_paths(void)
