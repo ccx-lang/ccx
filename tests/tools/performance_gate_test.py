@@ -156,6 +156,7 @@ class FakeWorkspace:
         self.load_window_ms = 2
         self.same = False
         self.same_history = {}
+        self.same_base_history = {}
         self.seeds = Counter()
         self.text = {"base": 1_000_000, "candidate": 1_000_000}
         self.compile = {"base": 100_000_000, "candidate": 100_000_000, "frozen": 100_000_000}
@@ -217,7 +218,11 @@ class FakeWorkspace:
         images = []
         for layout in range(LAYOUTS):
             image = directory / f"{side}-layout-{layout}"
-            image_side = "candidate" if layout in self.same_history.get(side, ()) else side
+            image_side = side
+            if layout in self.same_history.get(side, ()):
+                image_side = "candidate"
+            elif layout in self.same_base_history.get(side, ()):
+                image_side = "base"
             if self.same and image_side in ("base", "candidate"):
                 image_side = "same"
             content = f"{image_side} {seed} {layout}"
@@ -1099,6 +1104,8 @@ class GateTest(unittest.TestCase):
 
     def test_control_flag_that_a_rerun_does_not_find_again_is_voided(self):
         # The control runs 3% slow in the main measurement only; the rerun judges every case anew.
+        self.workspace.best = {"vm": "best"}
+        self.workspace.same_base_history = {"best": range(LAYOUTS)}
         timing = Timing(spikes={("control", "fib", layout): [.03] * ROUNDS for layout in range(LAYOUTS)})
         code, report = self.run_gate(timing, "--case", "vm", "--case", "sort")
         self.assertEqual((code, report["verdict"]), (3, "neutral"))
@@ -1106,6 +1113,10 @@ class GateTest(unittest.TestCase):
         self.assertEqual([run["status"] for run in report["control"]["voided_runs"]], ["slower"])
         self.assertEqual(len([pair for pair in report["samples"]["rerun"] if pair["unit"][1] == "vm"]),
                          ROUNDS * LAYOUTS)
+        self.assertEqual(timing.calls.count(("best", "vm")), 0)
+        [comparison] = report["history"]["comparisons"]
+        base = {key: value for key, value in report["cases"][0].items() if key != "size"}
+        self.assertEqual(comparison["cases"], [base | {"reason": "same images as base"}])
 
     def test_noisy_host_is_unreliable(self):
         # 4% noise hides a 2% slowdown of vm; the gate must not call that run neutral.
@@ -1484,6 +1495,8 @@ class GateTest(unittest.TestCase):
         self.assertEqual(self.records(), [])
 
     def test_full_run_writes_a_valid_record(self):
+        self.workspace.best = {"vm": "best"}
+        self.workspace.same_base_history = {"best": range(LAYOUTS)}
         code, report = self.run_gate(Timing())
         self.assertEqual((code, report["verdict"]), (3, "neutral"))
         [path] = self.records()
@@ -1494,6 +1507,11 @@ class GateTest(unittest.TestCase):
         self.assertEqual(record["candidate"]["tree"], self.workspace.measured("content"))
         self.assertEqual(record["branch"], "perf/test")
         self.assertFalse(record["history"]["skipped"])
+        [comparison] = record["history"]["comparisons"]
+        self.assertEqual(comparison["revision"], self.workspace.revision("best"))
+        vm = next(case for case in record["cases"] if case["name"] == "vm")
+        base = {key: value for key, value in vm.items() if key != "size"}
+        self.assertEqual(comparison["cases"], [base | {"reason": "same images as base"}])
         self.assertEqual(len(record["cases"][0]["layouts"]), LAYOUTS)
         self.assertEqual(len(record["cases"][0]["layouts"][0]["pairs"]), ROUNDS)
         self.assertEqual([level["level"] for level in record["compile"]], ["O0", "O1"])
@@ -1584,7 +1602,7 @@ class GateTest(unittest.TestCase):
     def test_identical_history_cannot_report_a_slowdown(self):
         self.workspace.same = True
         self.workspace.best = {"vm": "best"}
-        self.workspace.same_history = {"best": range(LAYOUTS)}
+        self.workspace.same_base_history = {"best": range(LAYOUTS)}
         timing = Timing(slower={("best", "vm"): -.02})
         code, report = self.run_gate(timing, "--case", "vm")
         self.assertEqual((code, report["verdict"]), (3, "neutral"))
@@ -1594,6 +1612,75 @@ class GateTest(unittest.TestCase):
         case, = comparison["cases"]
         self.assertEqual((case["status"], case["reason"]), ("neutral", "identical images"))
         self.assertEqual(case["valid_layouts"], 0)
+
+    def test_history_with_base_images_reuses_the_final_base_verdict(self):
+        self.workspace.best = {"vm": "best"}
+        self.workspace.same_base_history = {"best": range(LAYOUTS)}
+        # In the neutral case the first judgement is slower and the retest clears it.
+        first_run_only = {("candidate", "vm", layout): [.03] * (ROUNDS + (layout == 0))
+                          for layout in range(LAYOUTS)}
+        for status, exit_code, timing in (
+                ("neutral", 3, Timing(spikes=first_run_only, noise=0)),
+                ("faster", 0, Timing(slower={("candidate", "vm"): -.03}, noise=0)),
+                ("slower", 1, Timing(slower={("candidate", "vm"): .03}, noise=0)),
+                ("unreliable", 2, Timing(kernel={"vm": 900_000}, noise=0))):
+            with self.subTest(status=status):
+                code, report = self.run_gate(timing, "--case", "vm")
+                self.assertEqual((code, report["verdict"]), (exit_code, status))
+                [base] = report["cases"]
+                [comparison] = report["history"]["comparisons"]
+                self.assertEqual(comparison["revision"], self.workspace.revision("best"))
+                self.assertEqual(comparison["tree"], self.workspace.measured("best"))
+                self.assertEqual(timing.calls.count(("best", "vm")), 0)
+                self.assertEqual(base["status"], status)
+                passes = 1
+                if status != "unreliable":
+                    self.assertEqual(base["first"]["status"], "slower" if status == "neutral" else status)
+                    passes = 2
+                self.assertEqual(timing.calls.count(("candidate", "vm")), 1 + passes * ROUNDS * LAYOUTS)
+                expected = {key: value for key, value in base.items() if key != "size"}
+                self.assertEqual(comparison["cases"], [expected | {"reason": "same images as base"}])
+
+    def test_history_with_base_images_reuses_the_full_remeasure(self):
+        self.workspace.best = {"vm": "best"}
+        self.workspace.same_base_history = {"best": range(LAYOUTS)}
+        # Two noisy pairs in different layouts force a full remeasure. The later samples agree.
+        timing = Timing(spikes={("candidate", "vm", 3): [.15], ("candidate", "vm", 5): [.15]}, noise=0)
+        code, report = self.run_gate(timing, "--case", "vm")
+        [base] = report["cases"]
+        self.assertEqual((base["voided"][0]["status"], base["voided"][0]["reason"]), ("unreliable", "too noisy"))
+        self.assertEqual(len(report["samples"]["remeasure"]), 2 * ROUNDS * LAYOUTS)
+        [comparison] = report["history"]["comparisons"]
+        [history] = comparison["cases"]
+        self.assertEqual(history["status"], base["status"])
+        self.assertEqual((code, report["verdict"]), (3, "neutral"))
+        expected = {key: value for key, value in base.items() if key != "size"}
+        self.assertEqual(history, expected | {"reason": "same images as base"})
+        lines = [line for line in self.output.splitlines() if line.startswith("measured again in full: ")]
+        self.assertEqual(lines, ["measured again in full: vm 2"])
+
+    def test_partly_identical_base_images_still_measure_history(self):
+        self.workspace.best = {"vm": "best", "sort": "partly-matching"}
+        self.workspace.same_base_history = {"best": range(LAYOUTS), "partly-matching": range(LAYOUTS - 1)}
+        timing = Timing(slower={("partly-matching", "sort"): -.03}, noise=0)
+        code, report = self.run_gate(timing, "--case", "vm", "--case", "sort")
+        self.assertEqual((code, report["verdict"]), (1, "slower"))
+        self.assertEqual([case["status"] for case in report["cases"]], ["neutral", "neutral"])
+        histories = {case["name"]: case for group in report["history"]["comparisons"] for case in group["cases"]}
+        self.assertEqual((histories["vm"]["status"], histories["vm"]["reason"]), ("neutral", "same images as base"))
+        self.assertEqual(histories["sort"]["status"], "slower")
+        sides = Counter(side for side, _ in timing.calls)
+        self.assertEqual(sides["best"], 0)
+        self.assertEqual(sides["partly-matching"], 2 * ROUNDS * LAYOUTS)
+
+    def test_measure_identical_measures_history_with_base_images(self):
+        self.workspace.best = {"vm": "best"}
+        self.workspace.same_base_history = {"best": range(LAYOUTS)}
+        timing = Timing(slower={("best", "vm"): -.02}, noise=0)
+        code, report = self.run_gate(timing, "--case", "vm", "--measure-identical")
+        self.assertEqual((code, report["verdict"]), (1, "slower"))
+        self.assertEqual(report["cases"][0]["status"], "neutral")
+        self.assertEqual(Counter(side for side, _ in timing.calls)["best"], 2 * ROUNDS * LAYOUTS)
 
     def test_distinct_history_is_still_measured_when_another_image_matches(self):
         self.workspace.best = {"vm": "best", "sort": "partly-matching"}

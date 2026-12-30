@@ -52,6 +52,7 @@ VARIANT_CASES = (
 GATE_CASES = INTEGER_CASES + EXTENDED_CASES + VARIANT_CASES
 SIZES = dict(GATE_CASES)
 CONTROL_CASE = ("fib", "34")
+SAME_IMAGES_AS_BASE = "same images as base"
 MIN_KERNEL_NS = 1_000_000
 LEVELS = ("O0", "O1")
 METRICS = ("thread_cpu_ns", "cpu_ns", "wall_ns")
@@ -770,7 +771,7 @@ def summary(report):
                   for kind, items in (("case", report["cases"]),
                                       ("history", [case for comparison in report["history"]["comparisons"]
                                                    for case in comparison["cases"]]))
-                  for case in items]
+                  for case in items if case.get("reason") != SAME_IMAGES_AS_BASE]
     remeasured += [(f"compile -{level['level']}", level) for level in report["compile"]]
     remeasured.append(("control", report["control"]))
     again = [f"{label} {len(verdict['voided'])}" for label, verdict in remeasured if verdict.get("voided")]
@@ -874,11 +875,14 @@ def gate(args, workspace, measure, run, report, log):
         return not args.measure_identical and (
             [entry["sha256"] for entry in layouts[left]] == [entry["sha256"] for entry in layouts[right]])
 
-    # Identical bytes can only differ by noise. Keep those comparisons in the report with
-    # no timed samples, including when the matching images come from a historical revision.
+    # When both references have the same images, one comparison supplies both verdicts.
+    # A match with the candidate takes precedence and needs no measurement.
     identical = same_images(info, "base", "candidate")
     identical_history = {rev for rev in history_groups if same_images(info, "candidate", f"history {rev}")}
-    timed_history = {name for name, rev in history_of.items() if rev not in identical_history}
+    history_same_as_base = {rev for rev in history_groups.keys() - identical_history
+                            if same_images(info, "base", f"history {rev}")}
+    timed_history = {name for name, rev in history_of.items()
+                     if rev not in identical_history and rev not in history_same_as_base}
     report["settings"]["identical_images"] = identical
     main_labels = ("candidate",) if identical else ("base", "candidate")
     timed = [name for name in names if not identical or name in timed_history]
@@ -888,6 +892,8 @@ def gate(args, workspace, measure, run, report, log):
     for rev in history_groups:
         if rev in identical_history:
             log(f"candidate and history {rev[:12]} images are identical; skipping their runtime measurements")
+        elif rev in history_same_as_base:
+            log(f"history {rev[:12]}: {SAME_IMAGES_AS_BASE}; using the final base verdicts")
 
     checksums = {}
 
@@ -1072,8 +1078,10 @@ def gate(args, workspace, measure, run, report, log):
             reference = ratios(results.get(("main", name, 0), []), "candidate", "reference")
         verdict["reference_percent"] = percent(trimmed_mean(reference)) if reference else None
         case_verdicts[name] = verdict
-        if name in history_of:
-            history_verdicts[name] = found[("history", name)] if name in timed_history else identical_case()
+        if name in timed_history:
+            history_verdicts[name] = found[("history", name)]
+        elif history_of.get(name) in identical_history:
+            history_verdicts[name] = identical_case()
 
     retest = [key for key in found if flagged(found[key])] if control["status"] == "neutral" else []
     if retest:
@@ -1102,6 +1110,10 @@ def gate(args, workspace, measure, run, report, log):
             if kind == "main":
                 confirmed["reference_percent"] = first["reference_percent"]
             verdicts_of_kind[name] = confirmed
+
+    for name, rev in history_of.items():
+        if rev in history_same_as_base:
+            history_verdicts[name] = case_verdicts[name] | {"reason": SAME_IMAGES_AS_BASE}
 
     report["cases"] = [{"name": name, "size": size, **case_verdicts[name]} for name, size in cases]
     report["control"] = control
@@ -1151,7 +1163,7 @@ def main(argv=None, measure=measurement, workspace=None):
     parser.add_argument("--candidate", help="candidate revision (the working tree by default)")
     parser.add_argument("--case", action="append", choices=list(SIZES), help="measure only this case")
     parser.add_argument("--measure-identical", action="store_true",
-                        help="time comparisons even when the candidate and reference images are identical")
+                        help="time comparisons separately even when candidate, base or history images match")
     parser.add_argument("--jobs", type=positive_integer,
                         help="units measured at once (half the performance cores, at most 4, by default)")
     parser.add_argument("--skip-history", action="store_true",
