@@ -27,12 +27,13 @@ typedef struct {
     CType type;
     unsigned offset;
     int method;
+    types::uint64_t default_heap_count;
 } Member;
 
 typedef struct Record {
     char name[types::NAME_SIZE];
     unsigned count, size, alignment, interface_id;
-    int complete, is_union, exported, public_layout, managed;
+    int complete, is_union, exported, public_layout, managed, fixed_heap_fields;
     const types::SourceModule *owner;
     Member members[C_MEMBERS];
 } Record;
@@ -48,6 +49,7 @@ typedef struct {
     Record **items;
     RecordPage *page;
     unsigned count, capacity;
+    unsigned first_initializer;
 } RecordTable;
 
 typedef struct {
@@ -65,7 +67,7 @@ typedef struct {
 typedef struct {
     Prototype prototype;
     const types::SourceModule *exporter;
-    unsigned host_static_edit;
+    unsigned host_static_edit, fixed_heap_record;
     unsigned char cached_definition, cached_returns, previous_no_return;
 } FrontendFunction;
 

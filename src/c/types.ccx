@@ -43,6 +43,8 @@ static void heap_call_result(Frontend *c, unsigned call, Expr result);
 static CType heap_field_access_type(Frontend *c, CType type);
 static int compatible_heap_element(Frontend *c, CType source, CType dest);
 static void check_heap_element_shape(Frontend *c, CType type, source::Location loc);
+static types::uint64_t heap_field_count(Frontend *c, CType type, const char *name, source::Location loc);
+static int record_has_fixed_heap_fields(Frontend *c, CType type);
 
 static int type_token(Frontend *c, const types::Parser *p)
 {
@@ -671,7 +673,7 @@ static void binding_identifier(Frontend *c, types::Parser *p, char id[types::NAM
 }
 
 static CType named_declarator(Frontend *c, CType base, char id[types::NAME_SIZE], int required,
-                              const char **name_start)
+                              const char **name_start, types::uint64_t *default_heap_count)
 {
     types::Parser *p = c->p;
     source::Location loc = p->loc;
@@ -708,6 +710,10 @@ static CType named_declarator(Frontend *c, CType base, char id[types::NAME_SIZE]
             abi::fail(p->loc, "write [] after a heap variable or field name", nullptr);
         t = heap_group_type(c, t);
     }
+    if (default_heap_count && heap_kind(kind(c, t)) && !c->types[t].extent && is(c, "[")) {
+        *default_heap_count = heap_field_count(c, t, id, loc);
+        t = heap_group_type(c, t);
+    }
     t = array_suffix(c, t);
     if (heap_kind(kind(c, t)))
         check_heap_element_shape(c, t, loc);
@@ -716,7 +722,7 @@ static CType named_declarator(Frontend *c, CType base, char id[types::NAME_SIZE]
 
 static CType declarator(Frontend *c, CType base, char id[types::NAME_SIZE], int required)
 {
-    return named_declarator(c, base, id, required, nullptr);
+    return named_declarator(c, base, id, required, nullptr, nullptr);
 }
 
 static void method_receiver(Frontend *c, Declarator *decl, unsigned record, int implicit,
@@ -776,6 +782,8 @@ static void publish_layout(Frontend *c, Record *r)
             c->module->functions[m->method]->internal = 0;
             continue;
         }
+        if (m->default_heap_count)
+            field = c->types[field].ref;
         while (kind(c, field) == C_ARRAY)
             field = array_element(c, field);
         if (kind(c, field) == C_RECORD)
@@ -801,8 +809,10 @@ static void record_body(Frontend *c, Record *r, unsigned index)
             abi::fail(loc, "span cannot be a structure field", nullptr);
         do {
             char id[types::NAME_SIZE];
-            CType type = declarator(c, base, id, 1);
+            types::uint64_t default_heap_count = 0;
+            CType type = named_declarator(c, base, id, 1, nullptr, &default_heap_count);
             Member *m = r->add_member(id, type, loc);
+            m->default_heap_count = default_heap_count;
             if (is(c, "(")) {
                 Declarator decl;
                 if (!r->name[0] || r->is_union)
@@ -818,6 +828,8 @@ static void record_body(Frontend *c, Record *r, unsigned index)
                     if (r->is_union)
                         abi::fail(loc, "union cannot contain a managed field", id);
                     r->managed = 1;
+                    if (default_heap_count || record_has_fixed_heap_fields(c, type))
+                        r->fixed_heap_fields = 1;
                 }
                 if (r->is_union) {
                     m->offset = 0;

@@ -1,0 +1,217 @@
+module tests.fixed_heap_fields;
+
+import tests.fixed_heap_allocator as allocator;
+
+struct Pair {
+    heap int left[2];
+    heap int right[3];
+};
+
+static int verify_heap(int failure)
+{
+    allocator::reset(failure);
+    {
+        heap struct Pair p;
+        if (failure == 1) {
+            if (p || allocator::allocated() != 1 || allocator::released())
+                return 1;
+        } else {
+            if (!p || allocator::allocated() != 3 || allocator::released())
+                return 2;
+            if ((!!p.left) != (failure != 2) || (!!p.right) != (failure != 3))
+                return 3;
+            if ((p.left && (span_size(p.left) != 2 || p.left[1])) ||
+                (p.right && (span_size(p.right) != 3 || p.right[2])))
+                return 4;
+        }
+    }
+    if (allocator::released() != (failure == 1 ? 0 : failure ? 2 : 3))
+        return 5;
+    if (allocator::has_live_blocks())
+        return 6;
+    return 0;
+}
+
+struct Outer { struct Pair nested; };
+struct Optional { heap int data[]; heap Optional next; };
+
+struct Node;
+struct Link { heap Node to; };
+struct InlineLink { heap struct Node to; };
+struct Node {
+    heap int data[4];
+    heap Link links[4];
+    heap InlineLink inline_links[4];
+    heap Node children[];
+};
+
+static struct Pair create_pair(void)
+{
+    struct Pair value;
+    value.left[1] = 7;
+    return value;
+}
+
+static int clean_after(int expected)
+{
+    if (allocator::allocated() != expected || allocator::released() != expected)
+        return 0;
+    if (allocator::has_live_blocks())
+        return 0;
+    allocator::reset(0);
+    return 1;
+}
+
+static int check_stack(void)
+{
+    {
+        struct Pair direct;
+        struct Outer embedded;
+        if (span_size(direct.left) != 2 || direct.left[1] || embedded.nested.right[2])
+            return 0;
+    }
+    if (!clean_after(4))
+        return 0;
+    {
+        heap int supplied[1] = {19};
+        struct Pair partial = {supplied};
+        struct Pair empty = {nullptr, nullptr};
+        if (span_size(partial.left) != 1 || partial.left[0] != 19 || partial.right[2] ||
+            empty.left || empty.right)
+            return 0;
+    }
+    if (!clean_after(2))
+        return 0;
+    {
+        struct Pair received = create_pair();
+        if (received.left[1] != 7 || received.right[0])
+            return 0;
+    }
+    if (!clean_after(2))
+        return 0;
+    {
+        struct Pair empty_list = {};
+        struct Pair zero_list = {0};
+        struct Optional optional = {{}, {}};
+        if (span_size(empty_list.left) != 2 || empty_list.right[2] ||
+            span_size(zero_list.right) != 3 || zero_list.left[1] ||
+            optional.data || optional.next)
+            return 0;
+    }
+    if (!clean_after(4))
+        return 0;
+    {
+        heap int existing[1] = {27};
+        struct Outer embedded = {{existing}};
+        if (embedded.nested.left[0] != 27 || span_size(embedded.nested.left) != 1 ||
+            span_size(embedded.nested.right) != 3 || embedded.nested.right[2])
+            return 0;
+    }
+    return clean_after(2);
+}
+
+static int check_heap(void)
+{
+    {
+        heap Pair group[2];
+        group[0].left[1] = 8;
+        if (group[1].left[1] || group[0].right[2])
+            return 0;
+    }
+    if (!clean_after(5))
+        return 0;
+    {
+        heap Pair group[2] = {{nullptr, nullptr}};
+        if (group[0].left || group[0].right || !group[1].left || group[1].right[2])
+            return 0;
+    }
+    if (!clean_after(3))
+        return 0;
+    {
+        heap Pair array[] = Pair[2];
+        if (array[1].right[2])
+            return 0;
+    }
+    if (!clean_after(5))
+        return 0;
+    {
+        heap Pair item = Pair{};
+        item.left = int[4];
+        item.left[3] = 23;
+        item.right = nullptr;
+        if (item.left[3] != 23 || item.right)
+            return 0;
+    }
+    return clean_after(4);
+}
+
+static int check_link_fields(void)
+{
+    {
+        heap Node root;
+        heap Node leaf;
+        root.links[2].to = leaf;
+        root.inline_links[3].to = leaf;
+        leaf.data[3] = 17;
+        if (root.links[2].to.data[3] != 17 || root.inline_links[3].to.data[3] != 17 ||
+            root.links[0].to || root.children)
+            return 0;
+    }
+    return clean_after(8);
+}
+
+static int leave_loop(void)
+{
+    for (int i = 0; i < 2; ++i) {
+        struct Pair value;
+        if (i)
+            return span_size(value.right) == 3;
+    }
+    return 0;
+}
+
+static int read_right(heap const Pair box, int index)
+{
+    return box.right[index];
+}
+
+static int group_size(heap Pair group[])
+{
+    return span_size(group) + span_size(group[1].right);
+}
+
+export int main(int argc, char **argv)
+{
+    if (argc == 2) {
+        heap Pair box;
+        return read_right(box, argc + 1);
+    }
+    if (argc == 3) {
+        heap Pair box = {nullptr, nullptr};
+        return read_right(box, 0);
+    }
+    if (argc == 4) {
+        allocator::reset(3);
+        heap Pair box;
+        return read_right(box, 0);
+    }
+    for (int fail = 0; fail <= 3; ++fail) {
+        int result = verify_heap(fail);
+        if (result)
+            return result;
+    }
+    allocator::reset(0);
+    if (!check_stack())
+        return 7;
+    if (!check_heap())
+        return 8;
+    if (!check_link_fields())
+        return 9;
+    if (!leave_loop() || !clean_after(4))
+        return 10;
+    if (read_right(Pair{}, 2) || !clean_after(3))
+        return 11;
+    if (group_size(Pair[2]) != 5 || !clean_after(5))
+        return 12;
+    return 0;
+}
