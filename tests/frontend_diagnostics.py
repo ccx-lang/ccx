@@ -115,7 +115,15 @@ KEYWORD_CASES += tuple(
         ("enumerator_keyword", MODULE + "enum { @ = 3 };\n", "switch"),
         ("typedef_keyword", MODULE + "typedef int @;\n", "if"),
         ("method_keyword", MODULE + "struct S { int @(void); };\n", "break"),
+        ("external_method_keyword", MODULE + "struct S { int field; int call(void); };\n"
+         "int S::@(void) { return 0; }\n", "if"),
+        ("impl_tag_keyword", MODULE + "impl @ {}\n", "if"),
+        ("member_access_keyword", MODULE + "struct S { int field; };\n"
+         "int main(void) { struct S value = {1}; return value.@; }\n", "if"),
         ("label_keyword", MODULE + "int main(void) { @: return 0; }\n", "goto"),
+        ("label_type_keyword", MODULE + "int main(void) { @: return 0; }\n", "int"),
+        ("label_assertion_keyword", MODULE + "int main(void) { @: return 0; }\n", "static_assert"),
+        ("heap_element_foreach", MODULE + "export void run(void) { heap @ value[]; }\n", "foreach"),
         ("goto_target_keyword", MODULE + "int main(void) { goto @; }\n", "return"),
         ("foreach_keyword", MODULE + "void run(span int view) { foreach (@ in view) {} }\n", "else"),
         ("foreach_value_keyword", MODULE + "void run(span int view) { foreach (i, @ in view) {} }\n", "else"),
@@ -127,9 +135,21 @@ KEYWORD_CASES += tuple(
         ("import_alias_keyword", MODULE + "import target.type as @;\n", "else"),
     )
 )
+KEYWORD_CASES += tuple(
+    identifier_case(label, MODULE + source, keyword, "reserved keyword is not supported")
+    for label, source, keyword in (
+        ("heap_element_local", "export void run(void) { heap @ value[] = nullptr; }\n", "float"),
+        ("weak_heap_element_local", "export void run(void) { weak heap @ value[]; }\n", "_Atomic"),
+        ("heap_element_parameter", "export void run(heap @ value[]);\n", "float"),
+        ("heap_element_field", "struct S { heap @ field[]; };\n", "double"),
+        ("heap_element_return", "export heap @[] run(void);\n", "auto"),
+        ("span_element_float", "export void run(void) { span @ value; }\n", "float"),
+    )
+)
 KEYWORD_CASES += (
     ("second_reserved_method_prefix", MODULE + "export int valid, __ccx_m_hidden;\n",
      "2:1: reserved method symbol prefix: __ccx_m_hidden"),
+    ("type_specifier_before_missing_name", MODULE + "int long = 1;\n", "2:10: expected identifier: ="),
 )
 
 VALID = r"""module diagnostics;
@@ -178,8 +198,13 @@ int *pointer = sizeof(char) == 1 ? (int *)nullptr : (int *)nullptr;
 int main(void)
 {
     int module = 1, test = 2, mutate = 3, as = 4, in = 5, self = 6;
+    int export = 7, impl = 8, heap = 9, weak = 10, span = 11;
     sizeof module;
-    return module + test + mutate + as + in + self + (sizeof assert) + (pointer != nullptr);
+    heap += 1;
+    weak += 1;
+    span += 1;
+    return module + test + mutate + as + in + self + export + impl + heap + weak + span +
+           (sizeof assert) + (pointer != nullptr);
 }
 """)
         result = compile_module(compiler, contextual, contextual.with_suffix(".ir"))

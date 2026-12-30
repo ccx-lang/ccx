@@ -639,6 +639,12 @@ static void test_mutation(Frontend *c)
     suite->selections[suite->selection_count++] = selection;
 }
 
+static void check_method_symbol_prefix(const char *name, source::Location loc)
+{
+    if (!abi::strncmp(name, "__ccx_m_", 8))
+        abi::fail(loc, "reserved method symbol prefix", name);
+}
+
 static void test_definition(Frontend *c)
 {
     types::Parser *p = c->p;
@@ -695,7 +701,9 @@ static void test_definition(Frontend *c)
     while (is(c, "#"))
         test_mutation(c);
     abi::expect(p, "void");
+    source::Location name_loc = p->loc;
     binding_identifier(c, p, test_name);
+    check_method_symbol_prefix(test_name, name_loc);
     check_test_declaration(c, test_name, loc);
     abi::expect(p, "(");
     abi::expect(p, "void");
@@ -890,8 +898,7 @@ static void external(Frontend *c)
     } else {
         if (ordinary(c, id_text))
             abi::fail(loc, "declaration conflicts with a typedef name", id_text);
-        if (!abi::strncmp(id_text, "__ccx_m_", 8))
-            abi::fail(loc, "reserved method symbol prefix", id_text);
+        check_method_symbol_prefix(id_text, loc);
         if (!is(c, "(")) {
             if (heap_kind(kind(c, type)))
                 abi::fail(loc, "heap owner must be an automatic local", nullptr);
@@ -903,8 +910,7 @@ static void external(Frontend *c)
                 type = declarator(c, base, id_text, 1);
                 if (ordinary(c, id_text))
                     abi::fail(loc, "declaration conflicts with a typedef name", id_text);
-                if (!abi::strncmp(id_text, "__ccx_m_", 8))
-                    abi::fail(loc, "reserved method symbol prefix", id_text);
+                check_method_symbol_prefix(id_text, loc);
                 file_object(c, id_text, type, declared, internal, c_abi, first_reference, loc);
             }
             abi::expect(c->p, ";");

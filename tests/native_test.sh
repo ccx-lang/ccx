@@ -1322,8 +1322,15 @@ done <<'CASES'
 3:6|enum assert { VALUE };
 4:6|#test\nvoid assert(void) {}
 4:23|#test\nvoid shadowed(void) { assert: ; }
+4:64|#test\nvoid names(void) { int data[1]; span int view = data; foreach (assert in view) {} }
+4:67|#test\nvoid names(void) { int data[1]; span int view = data; foreach (i, assert in view) {} }
+4:29|#test\nvoid names(void) { heap int assert[1]; }
+4:42|#test\nvoid names(void) { int data[1]; span int assert = data; }
 3:30|import tests.reserved_dep as assert;
 CASES
+printf 'module tests.reserved;\n\n#test\nvoid __ccx_m_hidden(void) {}\n' > "$work/reserved.ccx"
+expect_run 2 "$work/reserved.build"
+expect_text "reserved.ccx:4:6: reserved method symbol prefix: __ccx_m_hidden"
 
 {
     printf '%s\n' 'static int many_sites(int value) {'

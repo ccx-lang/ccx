@@ -19,7 +19,7 @@
 
 其中 `foreach` 是 CCX 增加的，`offsetof` 和 `unreachable` 在 C23 中是 `<stddef.h>` 的宏，其余沿用 C23 的关键字。
 
-将这些词用作名称时，编译器在该名称处报 `keyword cannot be used as an identifier`。
+将这些词用作名称时，编译器在该名称处报 `keyword cannot be used as an identifier`。类型说明符和限定符出现在声明的类型部分时，先按类型解析。例如 `int long = 1;` 的 `int long` 是类型，编译器在 `=` 处报 `expected identifier`。
 
 ## 尚未使用的关键字
 
