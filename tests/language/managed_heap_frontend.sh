@@ -144,6 +144,8 @@ reject 2:42 'weak heap cannot allocate storage' \
     'int main(void) { weak heap int watch[] = int[1]; return 0; }'
 reject 2:25 'heap array allocation requires an owning heap destination' \
     'int main(void) { return int[1]; }'
+reject 2:87 'heap array element cannot decay to a pointer' \
+    'struct Item { int data[2]; }; export int *use(heap struct Item items[]) { return items[0].data; }'
 reject 2:29 'heap allocation is only allowed in a local declaration' \
     'struct Owner { heap int data[2]; };'
 reject 2:29 'write [] after a heap variable or field name' \

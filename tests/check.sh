@@ -5,6 +5,7 @@ ccx=$1
 . tests/runner.sh
 sh tests/test_source.sh "$ccx"
 sh tests/module_parts.sh "$ccx"
+sh tests/typedef_labels.sh "$ccx"
 sh tests/source_usage.sh "$ccx"
 python3 tests/frontend_diagnostics.py "$ccx"
 python3 tests/type_diagnostic_cache.py "$ccx"
@@ -403,7 +404,8 @@ reject_view '(a = b).v += 1;' 'assignment requires a modifiable lvalue'
 reject_view '(k, a) = b;' 'assignment requires a modifiable lvalue'
 reject_view '(k ? a : b) = a;' 'assignment requires a modifiable lvalue'
 reject_view 'struct S *p = &(a = b);' 'address-of requires an lvalue'
-reject_view 'int *p = &(k ? a : b).v;' 'address-of requires an lvalue'
+reject_view 'int *p = &(k ? a : b).v;' \
+    'cannot obtain a pointer into an unnamed temporary (store it in a named variable first)'
 reject_view '(k, a).v++;' 'increment requires a modifiable integer or pointer object'
 
 # Deep nesting stops with a diagnostic before the recursive parser exhausts the stack.

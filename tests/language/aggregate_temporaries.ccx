@@ -73,22 +73,43 @@ static long long sum2(const long long *first, const long long *second)
 
 static long long receiver_path(void)
 {
-    return make_packet(31).get()->add(make_packet(7).data);
+    struct Packet other = make_packet(7);
+    return make_packet(31).get()->add(other.data);
 }
 
 static long long decay_path(void)
 {
-    return sum2(make_packet(40).data, make_packet(6).data);
+    struct Packet first = make_packet(40), second = make_packet(6);
+    return sum2(first.data, second.data);
 }
 
 static long long conditional_path(int flag)
 {
-    return sum2((flag ? make_packet(50) : make_packet(60)).data, make_packet(5).data);
+    long long first = (flag ? make_packet(50) : make_packet(60)).data[0];
+    return first + 10 * make_packet(5).data[0];
 }
 
 static long long address_path(void)
 {
-    return sum2(&make_packet(22).data[0], make_packet(4).data);
+    struct Packet first = make_packet(22), second = make_packet(4);
+    return sum2(&first.data[0], second.data);
+}
+
+struct PointerBox { long long *pointer; struct Packet *lp; };
+
+static struct PointerBox box(struct Packet *packet)
+{
+    struct PointerBox result = {packet->data, packet};
+    return result;
+}
+
+static long long pointer_member_path(void)
+{
+    struct Packet named = {{42}};
+    long long *pointer = &box(&named).pointer[0];
+    long long *array = box(&named).lp->data;
+    struct Packet *object = &*box(&named).lp;
+    return pointer == array && object == &named ? *pointer : 0;
 }
 
 static long long stable_array_paths(void)
@@ -96,13 +117,14 @@ static long long stable_array_paths(void)
     struct Packet named = {{13, 14, 0, 0, 0, 0, 0, 0}};
     span long long view = named.data;
     const long long *literal = ((struct Packet){{8, 9, 0, 0, 0, 0, 0, 0}}).data;
+    const long long *element = &((struct Packet){{7, 9}}).data[1];
     long long sum = 0;
     foreach (i, item in view) {
         if (i == 2)
             break;
         sum += item + make_packet(6).data[0];
     }
-    return sum + literal[0];
+    return element[0] == 9 ? sum + literal[0] : 0;
 }
 
 int main(void)
@@ -121,7 +143,7 @@ int main(void)
         return 5;
     if (conditional_path(1) != 100 || conditional_path(0) != 110)
         return 6;
-    if (stable_array_paths() != 47)
+    if (stable_array_paths() != 47 || pointer_member_path() != 42)
         return 7;
     return 42;
 }
