@@ -184,12 +184,14 @@ impl InterfaceDigest {
         for (i = 0; i < record->count; ++i) {
             const Member *field = &record->members[i];
             self->name(field->name);
-            self->number(field->method >= 0);
+            self->number(field->method >= 0 ? 1 : field->default_heap_count ? 2 : 0);
             if (field->method >= 0) {
                 self->function((unsigned)field->method);
             } else {
                 self->number(field->offset);
                 self->type(field->type);
+                if (field->default_heap_count)
+                    self->number(field->default_heap_count);
             }
         }
     }
@@ -393,19 +395,21 @@ impl InterfaceWriter {
         self->name(record->name);
         self->number(record->interface_id);
         self->number(record->complete | (record->is_union << 1) |
-                                (record->exported << 2) | (record->public_layout << 3));
+                     (record->exported << 2) | (record->public_layout << 3) | (record->fixed_heap_fields << 4));
         self->number(record->size);
         self->number(record->alignment);
         self->number(record->count);
         for (i = 0; i < record->count; ++i) {
             const Member *member = &record->members[i];
             self->name(member->name);
-            self->number(member->method >= 0);
+            self->number(member->method >= 0 ? 1 : member->default_heap_count ? 2 : 0);
             if (member->method >= 0) {
                 self->function((unsigned)member->method);
             } else {
                 self->type(member->type);
                 self->number(member->offset);
+                if (member->default_heap_count)
+                    self->number(member->default_heap_count);
             }
         }
     }
@@ -707,18 +711,20 @@ impl InterfaceReader {
         self->records[self->record_count++] = id;
         record = c->records.items[id];
         record->interface_id = self->bounded(C_RECORDS);
-        flags = self->bounded(15);
+        flags = self->bounded(31);
         record->complete = (flags & 1) != 0;
         record->is_union = (flags & 2) != 0;
         record->exported = (flags & 4) != 0;
         record->public_layout = (flags & 8) != 0;
+        record->fixed_heap_fields = (flags & 16) != 0;
         record->size = self->bounded(types::MAX_GLOBAL_SIZE);
         record->alignment = self->bounded(types::MAX_GLOBAL_SIZE);
         record->count = self->bounded(C_MEMBERS);
         for (i = 0; i < record->count; ++i) {
             Member *field = &record->members[i];
             abi::strcpy(field->name, self->name());
-            if (self->bounded(1)) {
+            unsigned field_kind = self->bounded(2);
+            if (field_kind == 1) {
                 const char *symbol = self->name();
                 unsigned method_flags = self->bounded(SNAPSHOT_FUNCTION_FLAGS);
                 self->function(symbol, method_flags, 0, 0);
@@ -728,6 +734,12 @@ impl InterfaceReader {
                 field->method = -1;
                 field->type = self->type();
                 field->offset = self->bounded(record->size);
+                if (field_kind == 2) {
+                    field->default_heap_count = self->number();
+                    if (!field->default_heap_count || kind(c, field->type) != C_HEAP ||
+                        !c->types[field->type].extent || !record->fixed_heap_fields || record->is_union)
+                        abi::fail(self->loc, "invalid fixed heap field in module interface", field->name);
+                }
                 if (managed_object(c, field->type))
                     record->managed = 1;
             }
@@ -1062,6 +1074,7 @@ extern "C" void c_parse_modules(types::Module *m, const types::Target *t, types:
             parse_test_source(c, unit->test_source);
         if (c->function.heap)
             heap_finish_inference(c);
+        define_fixed_heap_initializers(c);
         usage_roots(c, unit);
         if (host_c)
             host_method_linkage(c, unit);

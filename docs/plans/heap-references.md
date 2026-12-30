@@ -4,7 +4,7 @@
 
 | 规则 | Issue |
 | --- | --- |
-| [声明与成员访问](#声明与成员访问) | [#211](https://github.com/ccx-lang/ccx/issues/211)，`[n]` 字段见 [#212](https://github.com/ccx-lang/ccx/issues/212) |
+| [声明与成员访问](#声明与成员访问) | [#211](https://github.com/ccx-lang/ccx/issues/211) |
 | [堆引用作形参](#堆引用作形参) | [#216](https://github.com/ccx-lang/ccx/issues/216) |
 | [`const` 向下传递](#const-向下传递) | `heap` 字段见 [#216](https://github.com/ccx-lang/ccx/issues/216)，裸指针字段见 [#218](https://github.com/ccx-lang/ccx/issues/218) |
 
@@ -13,10 +13,6 @@
 这里集中列出已确定的写法，细节和依据见后面各节。「来源」为「补充」的由主管提出，实现中发现更简单的做法时可以调整，其余由维护者确定。
 
 受管引用的现行规则见[受管堆与借用](../reference/language.md#受管堆与借用)。以下写法待实现。
-
-| 写法 | 含义 | 来源 | Issue |
-| --- | --- | --- | --- |
-| 字段 `heap Item items[100];` | 创建外层对象时分配 100 个，不能直接或间接包含自己 | 维护者 | [#212](https://github.com/ccx-lang/ccx/issues/212) |
 
 **形参与 `const`**
 
@@ -33,11 +29,7 @@
 
 ## 声明与成员访问
 
-单对象与组的声明、分配和访问见[语言参考](../reference/language.md#受管堆与借用)。定长字段由 [#212](https://github.com/ccx-lang/ccx/issues/212) 实现。
-
-`[n]` 字段在创建外层对象时分配固定长度的组。元素类型在字段处须已定义完整，规则与按值嵌入结构体相同。直接或间接的自包含报错并提示改用 `[]`。初始化外层对象时，未显式指定初值的定长字段仍分配并清零。
-
-**依据。** `[n]` 在局部变量和字段中都表示分配。省略括号声明的单对象字段和写 `[]` 的组字段默认留空，以便递归引用同一类型。
+单对象、组和定长堆字段的现行语义见[语言参考](../reference/language.md#受管堆与借用)和[受管堆设计](../design/managed-heap.md#声明分配与借用)。
 
 ## 堆引用作形参
 

@@ -2255,6 +2255,7 @@ case "$(uname -s):$(uname -m)" in
 esac
 if [ -n "$heap_host_target" ]; then
     sh tests/language/managed_heap_frontend.sh "$ccx" "$heap_host_target"
+    python3 tests/fixed_heap_fields.py "$ccx" "$heap_host_target" --clang="$clang"
 fi
 if [ -n "$clang" ] && [ -n "$heap_host_target" ]; then
     run_union_initializers_host "$heap_host_target"

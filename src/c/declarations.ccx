@@ -36,6 +36,10 @@ static void clear_bytes(Frontend *c, Expr dest, types::uint64_t size, unsigned a
     c->enter_block(end);
 }
 
+static void initialize_fixed_heap_fields(Frontend *c, Expr dest, source::Location loc);
+static void initialize_fixed_heap_member(Frontend *c, Expr dest, const Member *member, source::Location loc);
+static void initialize_fixed_heap_range(Frontend *c, Expr first, types::Value count, source::Location loc);
+
 static void initialize_zero(Frontend *c, Expr dest, source::Location loc)
 {
     CKind k = kind(c, dest.type);
@@ -209,6 +213,7 @@ static void initialize_array(Frontend *c, Expr first, types::uint64_t count, int
         if (empty_braces(c, nested)) {
             unsigned alignment, stride = layout(c, first.type, &alignment, loc);
             clear_object(c, first, count * stride, alignment, loc);
+            initialize_fixed_heap_range(c, first, integer(loc, signed_bits(count)), loc);
             return;
         }
         if (!zero_list(p)) {
@@ -225,11 +230,16 @@ static void initialize_array(Frontend *c, Expr first, types::uint64_t count, int
     if (i < count) {
         unsigned alignment, stride = layout(c, first.type, &alignment, loc);
         types::uint64_t remaining = (count - i) * stride;
-        if (remaining >= 64)
+        if (record_has_fixed_heap_fields(c, first.type)) {
+            Expr tail = indexed_object(c, first, i, loc);
+            clear_object(c, tail, remaining, alignment, loc);
+            initialize_fixed_heap_range(c, tail, integer(loc, signed_bits(count - i)), loc);
+        } else if (remaining >= 64) {
             clear_bytes(c, indexed_object(c, first, i, loc), remaining, alignment, loc);
-        else
+        } else {
             while (i < count)
                 initialize_zero(c, indexed_object(c, first, i++, loc), loc);
+        }
     }
 }
 
@@ -254,6 +264,7 @@ static void initialize_object(Frontend *c, Expr dest, int nested, source::Locati
         if (kind(c, dest.type) == C_RECORD) {
             unsigned alignment, size = layout(c, dest.type, &alignment, loc);
             clear_object(c, dest, size, alignment, loc);
+            initialize_fixed_heap_fields(c, dest, loc);
         } else {
             initialize_zero(c, dest, loc);
         }
@@ -273,6 +284,7 @@ static void initialize_object(Frontend *c, Expr dest, int nested, source::Locati
         int done = 0;
         if (zero_list(p)) {
             initialize_zero(c, dest, loc);
+            initialize_fixed_heap_fields(c, dest, loc);
             return;
         }
         if (r->is_union) {
@@ -294,15 +306,22 @@ static void initialize_object(Frontend *c, Expr dest, int nested, source::Locati
             return;
         }
         for (; i < r->count; ++i) {
-            Expr field;
-            if (r->members[i].method >= 0)
+            const Member *member = &r->members[i];
+            if (member->method >= 0)
                 continue;
-            field = field_object(c, dest, &r->members[i], loc);
+            Expr field = field_object(c, dest, member, loc);
             if (!done && abi::take(p, "}"))
                 done = 1;
             if (done) {
                 initialize_zero(c, field, loc);
+                initialize_fixed_heap_member(c, field, member, loc);
             } else {
+                if (member->default_heap_count) {
+                    types::Parser look = *p;
+                    if (abi::take(&look, "{") && abi::take(&look, "}"))
+                        abi::fail(p->loc, "omit the fixed heap field to allocate it or use nullptr to leave it empty",
+                                  member->name);
+                }
                 initialize(c, field, 1, loc);
                 if (!abi::take(p, ",")) {
                     abi::expect(p, "}");
@@ -462,7 +481,7 @@ static types::Value heap_allocate(Frontend *c, CType type, Expr count, int initi
         abi::fail(loc, "heap allocation requires an integer size", nullptr);
     Expr length = rvalue(wide, convert(c, count, wide, loc));
     if (coverage_constant(c->fn, &length.value, &literal, &budget)) {
-        types::uint64_t limit = abi::target_pointer_size(c->target) == 4 ? 4294967295UL : ~(types::uint64_t)0;
+        types::uint64_t limit = heap_allocation_limit(c);
         if ((!unsigned_type(c, count.type) && literal < 0) ||
             (types::uint64_t)literal > limit / stride)
             abi::fail(loc, "heap allocation size is out of range", nullptr);
@@ -480,11 +499,122 @@ static types::Value heap_allocate(Frontend *c, CType type, Expr count, int initi
         arguments[3] = rvalue(scalar(c, C_INT), integer(loc, !initialized));
         Expr handle = heap_runtime_call(c, "__ccx_heap_allocate_fields", wide, 4, arguments, loc);
         c->fn->op[c->fn->operations - 1].kind = types::HEAP_ALLOC_FIELDS;
+        if (!initialized && record_has_fixed_heap_fields(c, element)) {
+            unsigned init = c->new_block(loc), done = c->new_block(loc);
+            c->branch(handle, init, done, loc, 0, (source::Location){0}, (source::Location){0});
+            c->enter_block(init);
+            Expr data = heap_unary_call(c, "__ccx_heap_data", pointer(c, scalar(c, C_VOID)), handle, loc);
+            Expr first = {element, data.value, HEAP_ELEMENT, 0, 0, 0};
+            initialize_fixed_heap_range(c, first, length.value, loc);
+            c->jump(done, loc);
+            c->enter_block(done);
+        }
         return handle.value;
     }
     Expr handle = heap_runtime_call(c, "__ccx_heap_allocate", wide, 2, arguments, loc);
     c->fn->op[c->fn->operations - 1].kind = types::HEAP_ALLOC;
     return handle.value;
+}
+
+/* Register a single initializer per record and unit. Emit its body after parsing the unit. */
+static void initialize_fixed_heap_fields(Frontend *c, Expr dest, source::Location loc)
+{
+    if (!record_has_fixed_heap_fields(c, dest.type))
+        return;
+
+    unsigned record = c->types[dest.type].ref;
+    char symbol[types::NAME_SIZE] = "ccx.heap.init.";
+    char *suffix = symbol + sizeof "ccx.heap.init." - 1;
+    decimal(suffix, c->unit_index);
+    suffix += abi::strlen(suffix);
+    *suffix++ = '.';
+    decimal(suffix, record);
+
+    CType none = scalar(c, C_VOID);
+    heap_unary_call(c, symbol, none, rvalue(pointer(c, none), dest.value), loc);
+    unsigned id = (unsigned)find_function(c, symbol);
+    c->functions[id].fixed_heap_record = record + 1;
+    c->module->functions[id]->internal = 1;
+    if (!c->records.first_initializer)
+        c->records.first_initializer = id + 1;
+}
+
+static void initialize_fixed_heap_member(Frontend *c, Expr dest, const Member *member, source::Location loc)
+{
+    if (member->default_heap_count) {
+        Expr count = rvalue(scalar(c, C_ULLONG), integer(loc, signed_bits(member->default_heap_count)));
+        store(c, dest, heap_allocate(c, dest.type, count, 0, loc), loc);
+    } else {
+        initialize_fixed_heap_fields(c, dest, loc);
+    }
+}
+
+/* The caller has storage for at least one element and has cleared the payload. */
+static void initialize_fixed_heap_range(Frontend *c, Expr first, types::Value count, source::Location loc)
+{
+    if (!record_has_fixed_heap_fields(c, first.type))
+        return;
+    if (!count.name[0] && count.data.integer == 1) {
+        initialize_fixed_heap_fields(c, first, loc);
+        return;
+    }
+
+    unsigned alignment, stride = layout(c, first.type, &alignment, loc);
+    CType pointer_type = pointer(c, scalar(c, C_VOID));
+    Expr size = compute(c, types::BINARY, "mul.wrap.i64", scalar(c, C_ULLONG), count, integer(loc, stride), loc);
+    types::Value limit = pointer_add(c, first.value, size.value, loc);
+    unsigned loop = c->new_block(loc), step = c->new_block(loc), done = c->new_block(loc);
+    jump_value(c, loop, first.value, loc);
+    Expr cursor = merge(c, loop, pointer_type, loc, 0);
+    first.value = cursor.value;
+    initialize_fixed_heap_fields(c, first, loc);
+    types::Value next = pointer_add(c, cursor.value, integer(loc, stride), loc);
+    Expr finished = compute(c, types::COMPARE, "eq", pointer_type, next, limit, loc);
+    c->branch(finished, done, step, loc, 0, (source::Location){0}, (source::Location){0});
+    c->enter_block(step);
+    jump_value(c, loop, next, loc);
+    c->enter_block(done);
+}
+
+static void define_fixed_heap_initializers(Frontend *c)
+{
+    if (!c->records.first_initializer)
+        return;
+
+    types::Function *previous = c->fn;
+    HeapInference *inference = c->function.heap;
+    types::Coverage *coverage = c->coverage;
+    int previous_block = c->block;
+    c->function.heap = nullptr;
+    c->coverage = nullptr;
+    for (unsigned id = c->records.first_initializer - 1; id < c->module->count; ++id) {
+        unsigned record = c->functions[id].fixed_heap_record;
+        if (!record)
+            continue;
+        types::Function *function = c->module->functions[id];
+        c->fn = function;
+        if (c->owners)
+            c->owners->functions[id] = c->unit_index;
+        source::Location loc = function->loc;
+        function->declared = 0;
+        CType type = intern(c, C_RECORD, record - 1, 0);
+        Expr object = {type, named_value(loc, function->def[0].name), HEAP_ELEMENT, 0, 0, 0};
+        c->enter_block(c->new_block(loc));
+        const Record *layout = c->records.items[record - 1];
+        for (unsigned i = 0; i < layout->count; ++i) {
+            const Member *member = &layout->members[i];
+            if (member->method < 0 &&
+                (member->default_heap_count || record_has_fixed_heap_fields(c, member->type)))
+                initialize_fixed_heap_member(c, field_object(c, object, member, loc), member, loc);
+        }
+        c->append(loc, types::RET);
+        c->end_block();
+    }
+    c->records.first_initializer = 0;
+    c->fn = previous;
+    c->function.heap = inference;
+    c->coverage = coverage;
+    c->block = previous_block;
 }
 
 /* Select the constant-expression grammar only when the bound has an initializer. */
@@ -700,8 +830,10 @@ static void declaration(Frontend *c, unsigned scope)
             }
             entry->object.type = allocation;
             if (managed) {
-                if (!initialized)
+                if (!initialized) {
                     managed_fields(c, dest, 0, loc);
+                    initialize_fixed_heap_fields(c, dest, loc);
+                }
                 register_managed_local(c, dest);
             }
         }

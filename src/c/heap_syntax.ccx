@@ -54,6 +54,41 @@ static void check_heap_element_shape(Frontend *c, CType type, source::Location l
                   nullptr);
 }
 
+static int record_has_fixed_heap_fields(Frontend *c, CType type)
+{
+    return kind(c, type) == C_RECORD && c->records.items[c->types[type].ref]->fixed_heap_fields;
+}
+
+static types::uint64_t heap_allocation_limit(Frontend *c)
+{
+    return abi::target_pointer_size(c->target) == 4 ? 4294967295UL : ~(types::uint64_t)0;
+}
+
+static types::uint64_t heap_field_count(Frontend *c, CType type, const char *name, source::Location loc)
+{
+    if (kind(c, type) == C_WEAK_HEAP)
+        abi::fail(loc, "weak heap field cannot allocate storage", name);
+    CType element = c->types[type].ref;
+    if (kind(c, element) == C_RECORD && !complete_record(c, c->records.items[c->types[element].ref]))
+        abi::fail(loc, "fixed heap field requires a complete element type; use [] for a reference", name);
+
+    abi::expect(c->p, "[");
+    Expr bound = constant_expression(c);
+    abi::expect(c->p, "]");
+    if (is(c, "(") || is(c, "::"))
+        abi::fail(c->p->loc, "write [] before the function name for a heap return", nullptr);
+    if (is(c, "["))
+        abi::fail(c->p->loc, "heap field cannot have more than one array dimension", name);
+    types::uint64_t count = constant_bits(c, bound);
+    if (!integer_type(c, bound.type) || !count ||
+        (!unsigned_type(c, bound.type) && bound.value.data.integer < 0))
+        abi::fail(loc, "fixed heap field requires a positive integer bound", name);
+    unsigned alignment, stride = layout(c, element, &alignment, loc);
+    if (count > heap_allocation_limit(c) / stride)
+        abi::fail(loc, "fixed heap field allocation size is out of range", name);
+    return count;
+}
+
 static int visible_heap_tag(Frontend *c, const types::SourceModule *imported, const char *id,
                             source::Location loc)
 {

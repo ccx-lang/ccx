@@ -297,6 +297,7 @@ fi
 if find_macos_runner "$arch"; then
     python3 tests/macho_symbols.py "$ccx" "$profile" "$arch" "$tmp/symbols" "$external_clang" --run
     sh tests/frontend_capacity.sh "$ccx" "$profile" --run /usr/bin/arch -"$arch"
+    python3 tests/fixed_heap_fields.py "$ccx" "$profile" --arch="$arch" --clang="$external_clang"
     if [ "$arch" = arm64 ]; then
         sh tests/integer_workloads.sh "$ccx" "$profile"
         sh tests/leaf_registers.sh "$ccx"

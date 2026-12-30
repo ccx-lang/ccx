@@ -1,0 +1,67 @@
+module tests.fixed_heap_allocator;
+
+/* Keep table growth separate from numbered payload allocations. Each live payload
+   occupies a distinct slot, so a duplicate release traps even when sizes match. */
+static unsigned long long table[1024];
+static unsigned long long payload[16][8];
+static int table_ready, fail_at, attempts, frees, live[16];
+
+extern "C" void *__ccx_heap_resize(void *old, unsigned long long bytes)
+{
+    if (old == table)
+        return bytes ? table : nullptr;
+    if (!table_ready) {
+        table_ready = 1;
+        return table;
+    }
+    if (!bytes) {
+        for (int i = 0; i < 16; ++i) {
+            if (old == payload[i]) {
+                if (!live[i])
+                    unreachable();
+                live[i] = 0;
+                ++frees;
+                return nullptr;
+            }
+        }
+        unreachable();
+    }
+    if (old || bytes > sizeof payload[0])
+        unreachable();
+    ++attempts;
+    if (attempts == fail_at)
+        return nullptr;
+    for (int i = 0; i < 16; ++i) {
+        if (!live[i]) {
+            live[i] = 1;
+            for (int j = 0; j < 8; ++j)
+                payload[i][j] = ~0ULL;
+            return payload[i];
+        }
+    }
+    unreachable();
+}
+
+export void reset(int failure)
+{
+    fail_at = failure;
+    attempts = frees = 0;
+}
+
+export int allocated(void)
+{
+    return attempts;
+}
+
+export int released(void)
+{
+    return frees;
+}
+
+export int has_live_blocks(void)
+{
+    for (int i = 0; i < 16; ++i)
+        if (live[i])
+            return 1;
+    return 0;
+}
