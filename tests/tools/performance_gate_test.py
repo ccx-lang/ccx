@@ -1641,6 +1641,24 @@ class GateTest(unittest.TestCase):
                 expected = {key: value for key, value in base.items() if key != "size"}
                 self.assertEqual(comparison["cases"], [expected | {"reason": "same images as base"}])
 
+    def test_history_with_base_images_reuses_the_full_remeasure(self):
+        self.workspace.best = {"vm": "best"}
+        self.workspace.same_base_history = {"best": range(LAYOUTS)}
+        # Two noisy pairs in different layouts force a full remeasure. The later samples agree.
+        timing = Timing(spikes={("candidate", "vm", 3): [.15], ("candidate", "vm", 5): [.15]}, noise=0)
+        code, report = self.run_gate(timing, "--case", "vm")
+        [base] = report["cases"]
+        self.assertEqual((base["voided"][0]["status"], base["voided"][0]["reason"]), ("unreliable", "too noisy"))
+        self.assertEqual(len(report["samples"]["remeasure"]), 2 * ROUNDS * LAYOUTS)
+        [comparison] = report["history"]["comparisons"]
+        [history] = comparison["cases"]
+        self.assertEqual(history["status"], base["status"])
+        self.assertEqual((code, report["verdict"]), (3, "neutral"))
+        expected = {key: value for key, value in base.items() if key != "size"}
+        self.assertEqual(history, expected | {"reason": "same images as base"})
+        lines = [line for line in self.output.splitlines() if line.startswith("measured again in full: ")]
+        self.assertEqual(lines, ["measured again in full: vm 2"])
+
     def test_partly_identical_base_images_still_measure_history(self):
         self.workspace.best = {"vm": "best", "sort": "partly-matching"}
         self.workspace.same_base_history = {"best": range(LAYOUTS), "partly-matching": range(LAYOUTS - 1)}
