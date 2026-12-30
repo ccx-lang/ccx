@@ -477,6 +477,8 @@ static void read_module(const Manifest *m, const types::Target *target, types::S
         abi::expect(p, "import");
         read_module_name(p, id);
         abi::expect(p, "as");
+        if ((parent || (unit->test_root && !unit->test_path)) && !abi::strcmp(p->text, "assert"))
+            abi::fail(p->loc, "assert is reserved in a native test root module", p->text);
         abi::module_identifier(p, import.alias);
         abi::expect(p, ";");
         if (!enabled)

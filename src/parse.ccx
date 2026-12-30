@@ -265,22 +265,159 @@ extern "C" int unreachable_keyword(const char *token)
     return !abi::strcmp(token, "unreachable");
 }
 
+enum ModuleKeyword { MODULE_KEYWORD_NONE, MODULE_KEYWORD_USED, MODULE_KEYWORD_RESERVED };
+
+typedef struct {
+    char text[16];
+    enum ModuleKeyword kind;
+} ModuleKeywordEntry;
+
+enum { MODULE_KEYWORDS_PER_INITIAL = 10 };
+
+/* Store the spellings inline in one global object. Buckets follow a-z, then underscore. */
+static const ModuleKeywordEntry module_keywords[][MODULE_KEYWORDS_PER_INITIAL] = {
+    { /* a */
+        {"alignof", MODULE_KEYWORD_USED},
+        {"alignas", MODULE_KEYWORD_RESERVED},
+        {"auto", MODULE_KEYWORD_RESERVED},
+    },
+    { /* b */
+        {"bool", MODULE_KEYWORD_USED},
+        {"break", MODULE_KEYWORD_USED},
+    },
+    { /* c */
+        {"case", MODULE_KEYWORD_USED},
+        {"char", MODULE_KEYWORD_USED},
+        {"const", MODULE_KEYWORD_USED},
+        {"continue", MODULE_KEYWORD_USED},
+        {"constexpr", MODULE_KEYWORD_RESERVED},
+    },
+    { /* d */
+        {"default", MODULE_KEYWORD_USED},
+        {"do", MODULE_KEYWORD_USED},
+        {"double", MODULE_KEYWORD_RESERVED},
+    },
+    { /* e */
+        {"else", MODULE_KEYWORD_USED},
+        {"enum", MODULE_KEYWORD_USED},
+        {"extern", MODULE_KEYWORD_USED},
+    },
+    { /* f */
+        {"false", MODULE_KEYWORD_USED},
+        {"for", MODULE_KEYWORD_USED},
+        {"foreach", MODULE_KEYWORD_USED},
+        {"float", MODULE_KEYWORD_RESERVED},
+    },
+    { /* g */
+        {"goto", MODULE_KEYWORD_USED},
+    },
+    {}, /* h */
+    { /* i */
+        {"if", MODULE_KEYWORD_USED},
+        {"int", MODULE_KEYWORD_USED},
+        {"inline", MODULE_KEYWORD_RESERVED},
+    },
+    {}, /* j */
+    {}, /* k */
+    { /* l */
+        {"long", MODULE_KEYWORD_USED},
+    },
+    {}, /* m */
+    { /* n */
+        {"nullptr", MODULE_KEYWORD_USED},
+    },
+    { /* o */
+        {"offsetof", MODULE_KEYWORD_USED},
+    },
+    {}, /* p */
+    {}, /* q */
+    { /* r */
+        {"return", MODULE_KEYWORD_USED},
+        {"register", MODULE_KEYWORD_RESERVED},
+        {"restrict", MODULE_KEYWORD_RESERVED},
+    },
+    { /* s */
+        {"short", MODULE_KEYWORD_USED},
+        {"signed", MODULE_KEYWORD_USED},
+        {"sizeof", MODULE_KEYWORD_USED},
+        {"static", MODULE_KEYWORD_USED},
+        {"static_assert", MODULE_KEYWORD_USED},
+        {"struct", MODULE_KEYWORD_USED},
+        {"switch", MODULE_KEYWORD_USED},
+    },
+    { /* t */
+        {"true", MODULE_KEYWORD_USED},
+        {"typedef", MODULE_KEYWORD_USED},
+        {"thread_local", MODULE_KEYWORD_RESERVED},
+        {"typeof", MODULE_KEYWORD_RESERVED},
+        {"typeof_unqual", MODULE_KEYWORD_RESERVED},
+    },
+    { /* u */
+        {"union", MODULE_KEYWORD_USED},
+        {"unreachable", MODULE_KEYWORD_USED},
+        {"unsigned", MODULE_KEYWORD_USED},
+    },
+    { /* v */
+        {"void", MODULE_KEYWORD_USED},
+        {"volatile", MODULE_KEYWORD_USED},
+    },
+    { /* w */
+        {"while", MODULE_KEYWORD_USED},
+    },
+    {}, /* x */
+    {}, /* y */
+    {}, /* z */
+    { /* _ */
+        {"_Alignas", MODULE_KEYWORD_RESERVED},
+        {"_Atomic", MODULE_KEYWORD_RESERVED},
+        {"_BitInt", MODULE_KEYWORD_RESERVED},
+        {"_Complex", MODULE_KEYWORD_RESERVED},
+        {"_Decimal128", MODULE_KEYWORD_RESERVED},
+        {"_Decimal32", MODULE_KEYWORD_RESERVED},
+        {"_Decimal64", MODULE_KEYWORD_RESERVED},
+        {"_Generic", MODULE_KEYWORD_RESERVED},
+        {"_Imaginary", MODULE_KEYWORD_RESERVED},
+        {"_Thread_local", MODULE_KEYWORD_RESERVED},
+    },
+};
+
+static enum ModuleKeyword module_keyword_kind(const char *token)
+{
+    unsigned index = token[0] == '_' ? 'z' - 'a' + 1 : (unsigned)token[0] - 'a';
+    if (index >= sizeof module_keywords / sizeof module_keywords[0])
+        return MODULE_KEYWORD_NONE;
+    const ModuleKeywordEntry *entries = module_keywords[index];
+    for (unsigned i = 0; i < MODULE_KEYWORDS_PER_INITIAL && entries[i].kind; ++i) {
+        if (!abi::strcmp(token, entries[i].text))
+            return entries[i].kind;
+    }
+    return MODULE_KEYWORD_NONE;
+}
+
+extern "C" int module_keyword(const char *token)
+{
+    return module_keyword_kind(token) != MODULE_KEYWORD_NONE;
+}
+
 extern "C" void module_identifier(Parser *p, char out[types::NAME_SIZE])
 {
-    if (!abi::strcmp(p->text, "_Bool"))
-        abi::fail(p->loc, "_Bool was replaced by bool", nullptr);
-    if (!abi::strcmp(p->text, "_Static_assert"))
-        abi::fail(p->loc, "_Static_assert was replaced by static_assert", nullptr);
-    if (!abi::strcmp(p->text, "_Alignof"))
-        abi::fail(p->loc, "_Alignof was replaced by alignof", nullptr);
-    if (!abi::strcmp(p->text, "_Noreturn"))
-        abi::fail(p->loc, "_Noreturn was replaced by #attr[noreturn]", nullptr);
-    if (!abi::strcmp(p->text, "__builtin_offsetof"))
-        abi::fail(p->loc, "__builtin_offsetof was replaced by offsetof", nullptr);
-    if (boolean_keyword(p->text) != types::BOOL_KEYWORD_NONE || nullptr_keyword(p->text) ||
-        static_assert_keyword(p->text) || alignof_keyword(p->text) || offsetof_keyword(p->text) ||
-        unreachable_keyword(p->text) || !abi::strcmp(p->text, "foreach"))
+    if (p->text[0] == '_') {
+        if (!abi::strcmp(p->text, "_Bool"))
+            abi::fail(p->loc, "_Bool was replaced by bool", nullptr);
+        if (!abi::strcmp(p->text, "_Static_assert"))
+            abi::fail(p->loc, "_Static_assert was replaced by static_assert", nullptr);
+        if (!abi::strcmp(p->text, "_Alignof"))
+            abi::fail(p->loc, "_Alignof was replaced by alignof", nullptr);
+        if (!abi::strcmp(p->text, "_Noreturn"))
+            abi::fail(p->loc, "_Noreturn was replaced by #attr[noreturn]", nullptr);
+        if (!abi::strcmp(p->text, "__builtin_offsetof"))
+            abi::fail(p->loc, "__builtin_offsetof was replaced by offsetof", nullptr);
+    }
+    enum ModuleKeyword keyword = module_keyword_kind(p->text);
+    if (keyword == MODULE_KEYWORD_USED)
         abi::fail(p->loc, "keyword cannot be used as an identifier", p->text);
+    if (keyword == MODULE_KEYWORD_RESERVED)
+        abi::fail(p->loc, "reserved keyword is not supported", p->text);
     name(p, out);
 }
 

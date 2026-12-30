@@ -28,6 +28,13 @@ static Expr primary(Frontend *c)
     if (abi::nullptr_keyword(p->text))
         return nullptr_literal(c);
     if (identifier(p->text)) {
+        /* A scalar type followed by [ is an allocation, not a name lookup. */
+        if (abi::module_keyword(p->text) && (integer_specifier(p->text) || is(c, "void"))) {
+            types::Parser look = *p;
+            abi::next(&look);
+            if (!abi::strcmp(look.text, "["))
+                abi::fail(loc, "heap array allocation requires an owning heap destination", nullptr);
+        }
         char id[types::NAME_SIZE], symbol[types::NAME_SIZE];
         const types::SourceModule *imported = read_name(c, p, id);
         const types::SourceModule *unit = imported ? imported : c->unit;
@@ -105,9 +112,7 @@ static Expr primary(Frontend *c)
                 start = retain_across_effects(c, start, bound, loc);
             return span_subrange(c, view, start, count, loc);
         }
-        if (is(c, "[") &&
-            ((!imported && (integer_specifier(id) || !abi::strcmp(id, "void"))) ||
-             visible_heap_tag(c, imported, id, loc) >= 0))
+        if (is(c, "[") && visible_heap_tag(c, imported, id, loc) >= 0)
             abi::fail(loc, "heap array allocation requires an owning heap destination", nullptr);
         if (is(c, "{") && visible_heap_tag(c, imported, id, loc) >= 0)
             abi::fail(loc, "heap object allocation requires an owning heap destination", nullptr);

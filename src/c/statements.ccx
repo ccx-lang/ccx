@@ -34,9 +34,12 @@ static void compound(Frontend *c, unsigned scope, int function_body)
     unsigned parent = begin_source_construct(c, "block", c->p->loc);
     abi::expect(c->p, "{");
     while (!is(c, "}")) {
-        if (c->block < 0 && !is(c, "case") && !is(c, "default") && !label_ahead(c->p))
+        int labeled = label_ahead(c->p);
+        if (c->block < 0 && !is(c, "case") && !is(c, "default") && !labeled)
             c->enter_block(c->new_block(c->p->loc));
-        if (abi::static_assert_keyword(c->p->text))
+        if (labeled)
+            statement(c);
+        else if (abi::static_assert_keyword(c->p->text))
             static_assertion(c);
         else if (starts_type(c)) {
             unsigned enclosing = begin_source_construct(c, "declaration", c->p->loc);
@@ -155,11 +158,11 @@ static void foreach_statement(Frontend *c, source::Location loc)
     unsigned scope = c->local_count, heap_scope = c->control.heap_scope;
     abi::expect(p, "(");
     source::Location first_loc = p->loc;
-    abi::module_identifier(p, first);
+    binding_identifier(c, p, first);
     int indexed = abi::take(p, ",");
     source::Location item_loc = indexed ? p->loc : first_loc;
     if (indexed)
-        abi::module_identifier(p, second);
+        binding_identifier(c, p, second);
     abi::expect(p, "in");
     source::Location range_start = p->loc;
     Expr source = expression(c);
@@ -522,21 +525,10 @@ static void statement_body(Frontend *c)
 {
     types::Parser *p = c->p;
     source::Location loc = p->loc;
-    if (test_syntax(c) && is(c, "assert")) {
-        test_assertion(c);
-    } else if (is(c, "{")) {
-        compound(c, c->local_count, 0);
-    } else if (abi::take(p, "goto")) {
+    if (label_ahead(p) && !is(c, "case") && !is(c, "default")) {
         char id[types::NAME_SIZE];
         Label *dest;
-        abi::module_identifier(p, id);
-        abi::expect(p, ";");
-        dest = label(c, loc, id);
-        heap_goto(c, dest, loc);
-    } else if (label_ahead(p) && !is(c, "case") && !is(c, "default")) {
-        char id[types::NAME_SIZE];
-        Label *dest;
-        abi::module_identifier(p, id);
+        binding_identifier(c, p, id);
         abi::expect(p, ":");
         dest = label(c, loc, id);
         if (dest->defined)
@@ -547,6 +539,17 @@ static void statement_body(Frontend *c)
             c->jump(dest->block, loc);
         c->enter_block(dest->block);
         statement(c);
+    } else if (test_syntax(c) && is(c, "assert")) {
+        test_assertion(c);
+    } else if (is(c, "{")) {
+        compound(c, c->local_count, 0);
+    } else if (abi::take(p, "goto")) {
+        char id[types::NAME_SIZE];
+        Label *dest;
+        binding_identifier(c, p, id);
+        abi::expect(p, ";");
+        dest = label(c, loc, id);
+        heap_goto(c, dest, loc);
     } else if (abi::take(p, "return")) {
         types::Value v = integer(loc, 0);
         types::Operation *op;

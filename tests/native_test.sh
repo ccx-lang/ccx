@@ -1307,6 +1307,31 @@ printf 'module tests.reserved %s/reserved.ccx\ntest tests.reserved\n' "$work" > 
 expect_run 2 "$work/reserved.build"
 expect_text "reserved.ccx:3:12: assert is reserved in a native test root module"
 
+cat > "$work/reserved_dep.ccx" <<'SOURCE'
+module tests.reserved_dep;
+export int value(void) { return 42; }
+SOURCE
+printf 'module tests.reserved_dep %s/reserved_dep.ccx\n' "$work" >> "$work/reserved.build"
+while IFS='|' read -r location source; do
+    printf 'module tests.reserved;\n\n%b\n' "$source" > "$work/reserved.ccx"
+    expect_run 2 "$work/reserved.build"
+    expect_text "reserved.ccx:$location: assert is reserved in a native test root module"
+done <<'CASES'
+3:8|struct assert { int value; };
+3:7|union assert { int value; };
+3:6|enum assert { VALUE };
+4:6|#test\nvoid assert(void) {}
+4:23|#test\nvoid shadowed(void) { assert: ; }
+4:64|#test\nvoid names(void) { int data[1]; span int view = data; foreach (assert in view) {} }
+4:67|#test\nvoid names(void) { int data[1]; span int view = data; foreach (i, assert in view) {} }
+4:29|#test\nvoid names(void) { heap int assert[1]; }
+4:42|#test\nvoid names(void) { int data[1]; span int assert = data; }
+3:30|import tests.reserved_dep as assert;
+CASES
+printf 'module tests.reserved;\n\n#test\nvoid __ccx_m_hidden(void) {}\n' > "$work/reserved.ccx"
+expect_run 2 "$work/reserved.build"
+expect_text "reserved.ccx:4:6: reserved method symbol prefix: __ccx_m_hidden"
+
 {
     printf '%s\n' 'static int many_sites(int value) {'
     site=0
