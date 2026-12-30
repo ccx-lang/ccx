@@ -1,6 +1,36 @@
 module ccx.ir;
 
 #test
+void clears_reused_managed_call_operands(void)
+{
+    types::Function owner = {0};
+    types::OperandPool *pool = &owner.operand_pool;
+    types::Edge first = {0};
+    ir_resize_edge(pool, &first, 1);
+    types::OperandPool mark = *pool;
+
+    types::Operation discarded = {0};
+    ir_init_call_operands(pool, &discarded, 4);
+    for (unsigned i = types::IR_INLINE_ARGS; i < 4; ++i) {
+        types::Value *argument = ir_argument_ref(&discarded, i);
+        abi::strcpy(argument->name, "stale");
+        argument->data.integer = 99;
+    }
+    ir_rewind_operands(pool, mark);
+
+    types::Parser parser;
+    abi::parser_init(&parser, "managed-call.ir", "11, 32, %fields, 3");
+    types::Operation parsed = {0};
+    parse_managed_call(&parser, &owner, &parsed, types::HEAP_ALLOC_FIELDS);
+    assert(parsed.payload.call.tail == discarded.payload.call.tail);
+    const types::Value *fields = ir_argument_ref(&parsed, 2);
+    const types::Value *count = ir_argument_ref(&parsed, 3);
+    assert(!count->name[0] && count->data.integer == 3);
+    assert(!abi::strcmp(fields->name, "fields") && fields->data.integer == 0);
+    abi::ir_free_function(&owner);
+}
+
+#test
 #mutate[numbered_definition, arithmetic, comparison, bitwise, return, unary]
 void checks_numbered_definition_candidates(void)
 {
