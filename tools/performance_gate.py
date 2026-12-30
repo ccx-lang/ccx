@@ -49,7 +49,8 @@ VARIANT_CASES = (
     ("thin1", "10000"), ("thin2", "10000"), ("thin4", "10000"), ("preheader_foreach", "20000"),
     ("preheader_pre", "20000"),
 )
-GATE_CASES = INTEGER_CASES + EXTENDED_CASES + VARIANT_CASES
+AGGREGATE_CASES = (("copy_small", "6000000"), ("copy_large", "3000000"), ("copy_by_value", "1500000"))
+GATE_CASES = INTEGER_CASES + EXTENDED_CASES + VARIANT_CASES + AGGREGATE_CASES
 SIZES = dict(GATE_CASES)
 CONTROL_CASE = ("fib", "34")
 SAME_IMAGES_AS_BASE = "same images as base"

@@ -1035,6 +1035,14 @@ class GateTest(unittest.TestCase):
     def records(self):
         return sorted((self.workspace.root / "performance" / "records").glob("*.json"))
 
+    def test_gate_case_names_match_integer_workloads(self):
+        script = (ROOT / "tests/integer_workloads.sh").read_text()
+        _, opening, tail = script.partition("done <<'CASES'\n")
+        rows, closing, _ = tail.partition("\nCASES\n")
+        self.assertTrue(opening and closing, "integer_workloads.sh is missing its CASES table")
+        tested = {line.split()[0] for line in rows.splitlines()}
+        self.assertEqual(tested, {name for name, _ in GATE_CASES})
+
     def test_each_unit_runs_once_per_round_in_both_orders(self):
         units = [(("main", "vm", layout), ("base", "candidate")) for layout in range(LAYOUTS)]
         seen, orders = Counter(), set()

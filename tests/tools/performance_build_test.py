@@ -143,7 +143,8 @@ class LayoutTest(unittest.TestCase):
             shifts = image["module_shift"]
             self.assertEqual(set(shifts), {"benchmarks/integer.ccx", "benchmarks/integer_macos.ccx",
                                            "benchmarks/integer_variants.ccx", "benchmarks/trap_paths.ccx",
-                                           "benchmarks/integer_managed.ccx", "tests/language/macho_hot_loop.ccx"})
+                                           "benchmarks/integer_managed.ccx", "benchmarks/struct_copy.ccx",
+                                           "tests/language/macho_hot_loop.ccx"})
             self.assertEqual(len(set(shifts.values())), 1)
             self.assertGreater(shifts["benchmarks/integer.ccx"], 8)
 
