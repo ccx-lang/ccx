@@ -108,6 +108,25 @@ extern "C" void clear_volatile(void)
     volatile struct Value_w8 value = {};
 }
 
+/* Each loop covers 72 bytes, so an incorrect alignment of 8 would widen it. */
+extern "C" int clear_array_tail(void)
+{
+    unsigned short values[37] = {1};
+    return values[0] == 1 && matches(values + 1, sizeof values - sizeof values[0], 0, 0);
+}
+
+extern "C" int clear_empty_array(void)
+{
+    unsigned short values[36] = {};
+    return matches(values, sizeof values, 0, 0);
+}
+
+extern "C" int copy_array_string(void)
+{
+    char values[72] = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    return matches(values, sizeof values - 1, 'A', 0) && values[71] == 0;
+}
+
 union Tail { unsigned char first; unsigned long long words[9]; };
 struct TailFrame { unsigned long long before; union Tail tail; unsigned long long after; };
 
@@ -170,7 +189,8 @@ int main(void)
 {
     if (!check_w8() || !check_w4_multiple() || !check_w4_remainder() ||
         !check_w2_multiple() || !check_w2_remainder() || !check_w1_multiple() ||
-        !check_w1_remainder() || !check_tail()$by_value)
+        !check_w1_remainder() || !check_tail() || !clear_array_tail() ||
+        !clear_empty_array() || !copy_array_string()$by_value)
         return 1;
     return 42;
 }
@@ -220,6 +240,9 @@ check_memory copy_volatile_source 'volatile i8u' i8 1 'add.wrap.i64'
 check_memory copy_volatile_dest i8u 'volatile i8' 1 'add.wrap.i64'
 
 check_memory clear_volatile '' 'volatile i8' 1 ptradd
+check_memory clear_array_tail '' i8 1 ptradd
+check_memory clear_empty_array '' i8 1 ptradd
+check_memory copy_array_string i8u i8 1 'add.wrap.i64'
 if [ "$mode" = wasm ]; then
     for opt in O0 O1; do
         "$ccx" --target=wasm32-none "-$opt" --wasm-export=run=tests.aggregate_words::main --emit=exe "$fixture" -o "$work/check.wasm"
