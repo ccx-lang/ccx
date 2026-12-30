@@ -112,11 +112,17 @@ def check_cache(ccx, target, directory, runner, with_alias):
     if with_alias:
         modules.append((worker_module, worker))
         worker_count = "worker::child_size()"
+        # Owner and Child plus these six records give the worker eight ordinals.
+        # A leaked counter makes the next module's ordinals cross from 9 to 10.
+        worker_records = "".join(f"struct Extra{i} {{ heap int data[1]; }};\n" for i in range(6))
+        worker_objects = "".join(f"    {{ struct Extra{i} extra; }}\n" for i in range(6))
         worker.write_text(
             f"module {worker_module};\n"
             f"import {provider} as provider;\n"
+            f"{worker_records}"
             "export int child_size(void) {\n"
             "    struct provider::Owner peer;\n"
+            f"{worker_objects}"
             "    return span_size(peer.children[0].data);\n"
             "}\n"
         )
@@ -149,7 +155,11 @@ def check_cache(ccx, target, directory, runner, with_alias):
             f"module {importer};\n"
             f"import {provider} as provider;\n"
             f"{worker_import}"
+            "struct Local { heap int own[1]; };\n"
             "export int main(void) {\n"
+            "    struct Local local;\n"
+            "    if (span_size(local.own) != 1) return 2;\n"
+            f"    {{ heap {owner_type} group[1]; if (span_size(group) != 1) return 3; }}\n"
             f"    {owner_type} object;\n"
             "    object.children[0].data[0] = 19;\n"
             "    if (object.children[0].data[0] != 19) return 1;\n"
