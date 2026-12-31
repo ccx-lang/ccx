@@ -947,11 +947,11 @@ def gate(args, workspace, measure, run, report, log):
             log(f"history {rev[:12]}: {SAME_IMAGES_AS_BASE}; using the final base verdicts")
 
     checksums = {}
+    runtime_padding = padding
 
     def timed_units(units, images, rounds, sample_ms, kept, repeat_padding=None):
-        settings = measure_args
-        if repeat_padding:
-            settings = SimpleNamespace(**vars(measure_args), repeat_padding=repeat_padding)
+        settings = SimpleNamespace(**{**vars(measure_args), "stack_padding": runtime_padding,
+                                       "repeat_padding": repeat_padding or {}})
         try:
             return measure_units(units, images, rounds, rng, measure, machine, settings, checksums, sample_ms,
                                  kept, jobs, pace)
@@ -1144,6 +1144,8 @@ def gate(args, workspace, measure, run, report, log):
     if retest:
         second_seed = workspace.new_seed()
         report["settings"]["confirmation_seed"] = second_seed
+        runtime_padding = stack_padding(second_seed)
+        report["settings"]["confirmation_stack_padding_bytes"] = runtime_padding
         log(f"retesting {len({name for _, name in retest})} cases on new layouts")
         second_labels = {f"history {history_of[name]}": history_sides[history_of[name]]
                          for kind, name in retest if kind == "history"}

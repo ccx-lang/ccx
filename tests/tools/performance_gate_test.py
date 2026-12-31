@@ -1091,7 +1091,7 @@ class GateTest(unittest.TestCase):
 
     def test_compared_programs_use_equal_paths_and_seeded_environments(self):
         self.workspace.best = {"vm": "older-compiler"}
-        timing = Timing(noise=0)
+        timing = Timing(noise=0, slower={("candidate", "vm"): .04})
         launches = []
 
         def measure(command, machine, args, metrics):
@@ -1100,21 +1100,27 @@ class GateTest(unittest.TestCase):
 
         with mock.patch.dict(os.environ, {"KEEP": "same across the pair"}, clear=True):
             code, report = self.run_gate(measure, "--case", "vm")
-        self.assertEqual((code, report["verdict"]), (3, "neutral"))
+        self.assertEqual((code, report["verdict"]), (1, "slower"))
         padding = report["settings"]["stack_padding_bytes"]
         self.assertEqual(padding, stack_padding(report["settings"]["seed"]))
-        self.assertNotEqual(padding, stack_padding(report["settings"]["seed"] + 1))
+        confirmation = report["settings"]["confirmation_stack_padding_bytes"]
+        self.assertEqual(confirmation, stack_padding(report["settings"]["confirmation_seed"]))
+        self.assertNotEqual(padding, confirmation)
         opened = iter(launches)
         main = report["samples"]["main"]
         self.assertTrue(any("history older-compiler" in pair["order"] for pair in main))
         self.assertTrue(any("reference" in pair["order"] for pair in main))
         self.assertEqual(len({pair["stack_padding_bytes"] for pair in main if pair["unit"][0] == "main"}),
                          ROUNDS * LAYOUTS)
-        for pair in report["samples"]["warmup"] + main:
-            batch = [next(opened) for _ in pair["order"]]
-            self.assertEqual(len({length for length, _ in batch}), 1)
-            expected = {"KEEP": "same across the pair", STACK_PADDING_ENV: "x" * pair["stack_padding_bytes"]}
-            self.assertTrue(all(environment == expected for _, environment in batch))
+        self.assertEqual(len(report["samples"]["confirm"]), ROUNDS * LAYOUTS)
+        for phase, schedule in (("warmup", padding), ("main", padding), ("confirm", confirmation)):
+            for pair in report["samples"][phase]:
+                batch = [next(opened) for _ in pair["order"]]
+                self.assertEqual(len({length for length, _ in batch}), 1, phase)
+                length = schedule[pair["round"] * LAYOUTS + pair["unit"][2]]
+                self.assertEqual(pair["stack_padding_bytes"], length)
+                expected = {"KEEP": "same across the pair", STACK_PADDING_ENV: "x" * length}
+                self.assertTrue(all(environment == expected for _, environment in batch))
         self.assertIsNone(next(opened, None))
 
     def test_parallel_run_finds_the_slowdown(self):
