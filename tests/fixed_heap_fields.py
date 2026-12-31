@@ -98,6 +98,65 @@ def check_diagnostics(ccx, target, directory):
     run(command)
 
 
+DEFAULT_BOUND_TYPES = (
+    "module tests.fixed_heap_fields;\n"
+    "struct Node { int tag; heap int data[4]; };\n"
+    "struct Outer { int tag; struct Node child; };\n"
+    "struct Two { heap int a[2]; heap int b[8]; };\n"
+    "struct Side { int tag; int value; };\n"
+)
+
+
+def check_default_bounds(ccx, target, directory):
+    cases = (
+        ("local", "struct Node a; a.data[4] = 1;", 1),
+        ("heap", "heap Node a; a.data[4] = 1;", 1),
+        ("nested", "struct Outer a; a.child.data[4] = 1;", 1),
+        ("nested-heap", "heap Outer a = {}; a.child.data[4] = 1;", 1),
+        ("empty", "struct Node a = {}; a.data[4] = 1;", 1),
+        ("partial", "struct Node a = {7}; a.data[4] = 1;", 1),
+        ("shorter", "struct Node a; a.data = int[2]; a.data[3] = 1;", 1),
+        ("default-second-field", "struct Two x = {int[9]}; x.b[8] = 1;", 1),
+        ("global-write", "static struct Side side; struct Node a; side.value = 1; a.data[4] = 1;", 1),
+        ("pointer-write", "int side, *p = &side; struct Node a; *p = 1; a.data[4] = 1;", 0),
+        ("write-offset", "struct Two w; w.a = int[1]; w.b[3] = 1;", 0),
+        ("block-start", "struct Node a; for (int i = 0; i < 2; ++i) {"
+         " if (i) a.data[4] = 1; a.data = int[8]; }", 0),
+        ("written-local", "heap int p[] = int[8]; heap Node a = {0, p}; heap Node b; a.data[4] = 1;", 0),
+        ("initialized-object", "heap int p[] = int[8]; struct Node a = {0, p}; struct Node b; a.data[4] = 1;", 0),
+        ("initialized-offset", "struct Outer a = {7}; a.child.data[4] = 1;", 1),
+    )
+    output = directory / "default-bounds.ir"
+    for name, body, status in cases:
+        source = directory / f"bounds-{name}.ccx"
+        source.write_text(DEFAULT_BOUND_TYPES + f"export int main(void) {{ {body} return 0; }}\n")
+        for level in ("-O0", "-O1"):
+            output.unlink(missing_ok=True)
+            diagnostic = run([ccx, f"--target={target}", level, "--emit=ir", source, "-o", output], status)
+            if status and ("heap subscript is out of bounds" not in diagnostic or output.exists()):
+                raise SystemExit(f"{level} {body}: expected a heap bounds diagnostic, got {diagnostic!r}")
+
+
+def check_coverage_bounds(ccx, target, directory):
+    source = directory / "covered-bounds.ccx"
+    manifest = directory / "covered-bounds.build"
+    mapping = directory / "bounds.map"
+    output = directory / "covered-bounds"
+    write_manifest(manifest, target, source)
+    for replace, status in (("", 1), ("a.data = int[8]; ", 0)):
+        body = f"struct Node a; {replace}a.data[4] = 1; return a.data[4] != 1;"
+        source.write_text(DEFAULT_BOUND_TYPES + f"export int main(void) {{ {body} }}\n")
+        for level in ("-O0", "-O1"):
+            for flags in ([], [f"--coverage-map={mapping}"]):
+                diagnostic = run([ccx, "build", manifest, level, *flags, "-o", output], status)
+                if status and ("heap subscript is out of bounds" not in diagnostic or output.exists()):
+                    raise SystemExit(f"{level} {flags} {body}: expected a heap bounds diagnostic, got {diagnostic!r}")
+                if not status and flags and not mapping.is_file():
+                    raise SystemExit(f"{level} did not produce the requested bounds coverage map")
+                output.unlink(missing_ok=True)
+                mapping.unlink(missing_ok=True)
+
+
 def check_cache(ccx, target, directory, runner, with_alias):
     directory.mkdir()
     owner = directory / "provider.ccx"
@@ -214,6 +273,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="ccx-fixed-heap-fields-") as tmp:
         directory = Path(tmp)
         check_diagnostics(args.ccx, args.target, directory)
+        check_default_bounds(args.ccx, args.target, directory)
+        check_coverage_bounds(args.ccx, args.target, directory)
         check_size(args.ccx, args.target, directory)
         manifest = directory / "fields.build"
         write_manifest(manifest, args.target, "tests/language/fixed_heap_fields.ccx")
@@ -221,7 +282,9 @@ def main():
             binary = directory / f"fields{level}"
             run([args.ccx, "build", manifest, level, "-o", binary])
             run([*runner, binary])
-            for arguments in (("variable",), ("explicit", "null"), ("failed", "child", "allocation")):
+            traps = (("variable",), ("explicit", "null"), ("failed", "child", "allocation"),
+                     ("direct", "explicit", "null", "field"), ("past", "a", "loop", "join", "boundary"))
+            for arguments in traps:
                 run([*runner, binary, *arguments], (-signal.SIGILL, -signal.SIGTRAP))
         if args.clang:
             source = directory / "fields.c"
