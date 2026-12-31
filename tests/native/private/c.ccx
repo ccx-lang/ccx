@@ -93,14 +93,15 @@ void records_empty_braces_for_the_host_view(void)
     assert(!empty_braces(frontend, 1));
     assert(!abi::strcmp(p.text, "0") && unit->host_edit_count == 1 && !module->managed_host_view);
 
-    /* A nested member of an automatic object needs the IR to clear its padding. */
+    /* The IR view consumes the braces without recording an edit for the source view. */
     abi::c_parser_init(&p, "empty.ccx", &empty);
-    assert(empty_braces(frontend, 1) && unit->host_edit_count == 2 && module->managed_host_view);
+    assert(empty_braces(frontend, 1));
+    assert(!abi::strcmp(p.text, "tail") && unit->host_edit_count == 1 && module->managed_host_view);
 
     frontend->host_c = 0;
     module->managed_host_view = 0;
     abi::c_parser_init(&p, "empty.ccx", &empty);
-    assert(empty_braces(frontend, 1) && unit->host_edit_count == 2 && !module->managed_host_view);
+    assert(empty_braces(frontend, 1) && unit->host_edit_count == 1 && !module->managed_host_view);
 
     abi::host_resize(unit->host_edits, 0);
     abi::host_resize(unit, 0);
