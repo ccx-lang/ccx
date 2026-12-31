@@ -93,6 +93,9 @@ HOST_REASONS = frozenset({"too few layouts", "too noisy", "not reproduced"})
 BUSY_PROCESS_PERCENT = 10
 # Units measured at once by default; the host load check counts the gate's own workers as busy.
 MAX_JOBS = 4
+STACK_PADDING_ENV = "CCX_BENCH_STACK_PAD"
+STACK_ALIGNMENT = 16
+STACK_POSITIONS = 32
 TOOL_FILES = ("tools/performance_gate.py", "tools/performance_build.py", "tools/performance_verdict.py",
               "tools/performance_records.py", "tools/benchmark_pair.py", "tools/benchmark_loops.py")
 
@@ -224,19 +227,23 @@ class Workspace:
         return self.named(compiler, build_reference, compiler, self.root, compiler_root, self.target,
                           directory)["image"]
 
-    def compile_sample(self, compiler, compiler_root, source_root, level, directory, machine, timeout):
+    def compile_sample(self, compiler, compiler_root, source_root, level, directory, machine, timeout, env):
         """Process CPU and elapsed time of one cold build of SOURCE_ROOT's compiler at LEVEL."""
         directory.mkdir(parents=True, exist_ok=True)
         manifest = directory / "program.build"
         if not manifest.is_file():
             bootstrap = Path(source_root) / build.TARGETS[self.target]["bootstrap"]
             manifest.write_text(build.program_manifest(bootstrap, source_root, compiler_root, self.target))
+        executable = directory / "ccx"
+        if not executable.is_file():
+            os.link(compiler, executable)
         output = directory / f"program-{level}"
         output.unlink(missing_ok=True)
         with open(directory / "compile.log", "a") as log:
             start = time.monotonic_ns()
-            command = [str(compiler), "build", str(manifest), f"-{level}", "-o", str(output)]
-            with subprocess.Popen(command, cwd=compiler_root, stdout=log, stderr=subprocess.STDOUT) as process:
+            command = [str(executable), "build", str(manifest), f"-{level}", "-o", str(output)]
+            with subprocess.Popen(command, cwd=compiler_root, env=env, stdout=log,
+                                  stderr=subprocess.STDOUT) as process:
                 try:
                     cpu, _ = wait_workload(process, machine, timeout)
                 except subprocess.TimeoutExpired:
@@ -349,6 +356,21 @@ def plan_round(units, rng):
     return planned
 
 
+def stack_padding(seed):
+    """Shuffle distinct aligned byte counts without changing the timing order or code layouts."""
+    lengths = list(range(0, STACK_POSITIONS * STACK_ALIGNMENT, STACK_ALIGNMENT))
+    random.Random(f"{seed}:stack").shuffle(lengths)
+    return lengths
+
+
+def launch_environment(args, position, padding=None):
+    if padding is None:
+        lengths = getattr(args, "stack_padding", (0,))
+        padding = lengths[position % len(lengths)]
+    inherited = getattr(args, "environment", os.environ)
+    return {**inherited, STACK_PADDING_ENV: "x" * padding}, padding
+
+
 def measure_units(units, images, rounds, rng, measure, machine, args, checksums=None, sample_ms=None, kept=None,
                   jobs=1, pace=None, run_unit=None):
     """Measure UNITS for ROUNDS rounds; IMAGES maps a label to its image of each layout.
@@ -453,7 +475,10 @@ def measure_units(units, images, rounds, rng, measure, machine, args, checksums=
 
     def measure_unit(number, key, order):
         _, case, layout = key
-        case_args = SimpleNamespace(**{**vars(args), "min_sample_ms": sample_ms.get(case, args.min_sample_ms)})
+        previous_padding = getattr(args, "repeat_padding", {}).get(key)
+        env, padding = launch_environment(args, number * LAYOUTS + layout, previous_padding)
+        case_args = SimpleNamespace(**{**vars(args), "min_sample_ms": sample_ms.get(case, args.min_sample_ms),
+                                       "env": env})
         first = machine.memory()
         samples = {}
         for label in order:
@@ -474,7 +499,8 @@ def measure_units(units, images, rounds, rng, measure, machine, args, checksums=
             reasons.append("nonpositive benchmark CPU time")
         if any(off_cpu(sample) for sample in samples.values()):
             reasons.append("time off the CPU")
-        return {"unit": list(key), "round": number, "order": list(order), "samples": samples, "excluded": reasons}
+        return {"unit": list(key), "round": number, "order": list(order), "samples": samples,
+                "excluded": reasons, "stack_padding_bytes": padding}
 
     measure_unit = run_unit or measure_unit
 
@@ -663,6 +689,23 @@ def control_images(base, directory):
     return copies
 
 
+def launch_images(images, directory):
+    """Hard-link each layout under an executable path of the same byte length."""
+    width = max(len(os.fsencode(image.name)) for layouts in images.values() for image in layouts)
+    launch = {}
+    index = 0
+    for label, layouts in images.items():
+        launch[label] = []
+        for image in layouts:
+            padding = "x" * (width - len(os.fsencode(image.name)))
+            path = directory / f"{index:06d}{padding}" / image.name
+            path.parent.mkdir(parents=True)
+            os.link(image, path)
+            launch[label].append(path)
+            index += 1
+    return launch
+
+
 def measure_compile(workspace, compilers, frozen_root, directory, rng, log, machine, args, pace, levels=LEVELS,
                     kept=None, jobs=1):
     """Interleaved cold builds of the frozen compiler source: process CPU of each compiler and level.
@@ -672,19 +715,21 @@ def measure_compile(workspace, compilers, frozen_root, directory, rng, log, mach
     worker building in directories of its own, and a round built on a busy host, partly off the CPU or under
     memory pressure is built again. Its pairs are appended to KEPT."""
     times = {level: {tree: [None] * COMPILE_ROUNDS for tree in compilers} for level in levels}
+    side_directory = {tree: f"compiler-{index:04d}" for index, tree in enumerate(sorted(compilers))}
     slots = queue.SimpleQueue()
     for slot in range(jobs):
         slots.put(slot)
 
     def build_round(number, key, order):
-        _, level, _ = key
+        _, level, index = key
+        env, padding = launch_environment(args, index)
         slot = slots.get()
         try:
             first = machine.memory()
             samples = {}
             for tree in order:
                 compiler, root = compilers[tree]
-                output = directory / f"job-{slot}" / tree[:12]
+                output = directory / f"job-{slot}" / side_directory[tree]
                 timeout = TIMEOUT_SECONDS
                 if pace.deadline is not None:
                     timeout = min(timeout, pace.deadline - pace.clock())
@@ -692,7 +737,7 @@ def measure_compile(workspace, compilers, frozen_root, directory, rng, log, mach
                     raise HostBusy("host busy: the deadline expired during a frozen compiler round")
                 try:
                     samples[tree] = workspace.compile_sample(compiler, root, frozen_root, level, output,
-                                                             machine, timeout)
+                                                             machine, timeout, env)
                 except subprocess.TimeoutExpired as error:
                     if pace.deadline is not None and pace.clock() >= pace.deadline:
                         raise HostBusy("host busy: the deadline expired during a frozen compiler build") from error
@@ -706,7 +751,8 @@ def measure_compile(workspace, compilers, frozen_root, directory, rng, log, mach
             reasons.append("nonpositive compiler CPU time")
         if any(off_cpu(sample) for sample in samples.values()):
             reasons.append("time off the CPU")
-        return {"unit": list(key), "round": number, "order": list(order), "samples": samples, "excluded": reasons}
+        return {"unit": list(key), "round": number, "order": list(order), "samples": samples,
+                "excluded": reasons, "stack_padding_bytes": padding}
 
     for level in levels:
         log(f"timing -{level} builds of the frozen compiler")
@@ -841,8 +887,11 @@ def gate(args, workspace, measure, run, report, log):
     jobs = args.jobs or workspace.jobs
     pace = Pace(jobs, workspace.cpus, workspace.remeasure_seconds, workspace.quiet_seconds, log)
     machine = workspace.machine()
+    seed = workspace.new_seed()
+    padding = stack_padding(seed)
     measure_args = SimpleNamespace(min_sample_ms=workspace.min_sample_ms, load_window_ms=workspace.load_window_ms,
-                                   repetitions=1, thread_cpu=True, timeout=TIMEOUT_SECONDS)
+                                   repetitions=1, thread_cpu=True, timeout=TIMEOUT_SECONDS,
+                                   environment=dict(os.environ), stack_padding=padding)
     advice = lambda: busy_advice(workspace.busy_processes())
 
     def timed_compile(levels):
@@ -852,8 +901,8 @@ def gate(args, workspace, measure, run, report, log):
         except HostBusy as error:
             raise HostBusy(f"{error}. {advice()}") from error
 
-    seed = workspace.new_seed()
     report["settings"] = {"layouts": LAYOUTS, "rounds": ROUNDS, "seed": seed, "compile_rounds": COMPILE_ROUNDS,
+                          "stack_padding_bytes": padding,
                           "jobs": jobs, "cpus": pace.cpus, "remeasure_jobs": pace.quiet_jobs,
                           "remeasure_seconds": pace.seconds,
                           "quiet_seconds": pace.quiet_seconds,
@@ -867,6 +916,7 @@ def gate(args, workspace, measure, run, report, log):
     images, info = build_images(workspace, {**sides, **labels}, seed, run / "layouts", log)
     images["control"] = control_images(images["base"], run / "layouts" / "control")
     images["reference"] = [workspace.reference(*sides["base"], run / "reference")]
+    images = launch_images(images, run / "launch")
     shifts = [entry["shift"] for entry in info["base"]]
     report["digests"]["images"] = {label: [entry["sha256"] for entry in built] for label, built in info.items()}
     report["layouts"] = {label: [{key: value for key, value in entry.items() if key != "image"} for entry in built]
@@ -897,10 +947,13 @@ def gate(args, workspace, measure, run, report, log):
             log(f"history {rev[:12]}: {SAME_IMAGES_AS_BASE}; using the final base verdicts")
 
     checksums = {}
+    runtime_padding = padding
 
-    def timed_units(units, images, rounds, sample_ms, kept):
+    def timed_units(units, images, rounds, sample_ms, kept, repeat_padding=None):
+        settings = SimpleNamespace(**{**vars(measure_args), "stack_padding": runtime_padding,
+                                       "repeat_padding": repeat_padding or {}})
         try:
-            return measure_units(units, images, rounds, rng, measure, machine, measure_args, checksums, sample_ms,
+            return measure_units(units, images, rounds, rng, measure, machine, settings, checksums, sample_ms,
                                  kept, jobs, pace)
         except HostBusy as error:
             raise HostBusy(f"{error}. {advice()}") from error
@@ -962,7 +1015,7 @@ def gate(args, workspace, measure, run, report, log):
         judged = verdicts(results, shifts, keys)
         labels = dict(units)
         for _ in range(OUTLIER_PASSES):
-            again = {}
+            again, padding = {}, {}
             for key, verdict in judged.items():
                 if verdict["reason"] != "too noisy":
                     continue
@@ -973,12 +1026,15 @@ def gate(args, workspace, measure, run, report, log):
                 found = lone_outlier([ratios(pairs, numerator, denominator) for pairs in valid])
                 if found and (kind, case, found[0]) not in again:
                     layout, index = found
-                    valid[layout][index]["excluded"].append("outlier")
-                    again[(kind, case, layout)] = labels[(kind, case, layout)]
+                    pair = valid[layout][index]
+                    pair["excluded"].append("outlier")
+                    unit = (kind, case, layout)
+                    again[unit] = labels[unit]
+                    padding[unit] = pair["stack_padding_bytes"]
             if not again:
                 break
             log(f"measuring {len(again)} outlier pair{'s' if len(again) > 1 else ''} again")
-            for key, pairs in timed_units(list(again.items()), images, 1, sample_ms, samples).items():
+            for key, pairs in timed_units(list(again.items()), images, 1, sample_ms, samples, padding).items():
                 results[key].extend(pairs)
             judged = verdicts(results, shifts, keys)
         return judged
@@ -1088,6 +1144,8 @@ def gate(args, workspace, measure, run, report, log):
     if retest:
         second_seed = workspace.new_seed()
         report["settings"]["confirmation_seed"] = second_seed
+        runtime_padding = stack_padding(second_seed)
+        report["settings"]["confirmation_stack_padding_bytes"] = runtime_padding
         log(f"retesting {len({name for _, name in retest})} cases on new layouts")
         second_labels = {f"history {history_of[name]}": history_sides[history_of[name]]
                          for kind, name in retest if kind == "history"}
@@ -1097,6 +1155,7 @@ def gate(args, workspace, measure, run, report, log):
         checked = {key: identical_case() for key in retest if same_images(second_info, *comparison_pair(key)[1:])}
         differing = [key for key in retest if key not in checked]
         if differing:
+            second_images = launch_images(second_images, run / "confirm-launch")
             second_units = units_for(differing)
             second = timed_units(second_units, second_images, ROUNDS, sample_ms, kept["confirm"])
             measured = remeasured(second, second_units, second_images, second_shifts, differing, kept["confirm"])

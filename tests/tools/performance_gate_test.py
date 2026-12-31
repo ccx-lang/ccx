@@ -24,8 +24,9 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 from performance_build import BuildError, FROZEN_REVISION
-from performance_gate import (CONTROL_RERUNS, GATE_CASES, REMEASURE_ATTEMPTS, GateFailure, HostBusy, Pace, Workspace,
-                              default_jobs, main, measure_compile, measure_units, plan_round, run_jobs, summary)
+from performance_gate import (CONTROL_RERUNS, GATE_CASES, REMEASURE_ATTEMPTS, STACK_PADDING_ENV, GateFailure,
+                              HostBusy, Pace, Workspace, default_jobs, main, measure_compile, measure_units,
+                              plan_round, run_jobs, stack_padding, summary)
 from performance_records import validate_record
 from performance_verdict import COMPILE_ROUNDS, LAYOUTS, OUTLIER_PASSES, ROUNDS
 
@@ -242,7 +243,7 @@ class FakeWorkspace:
         image.write_text("c")
         return image
 
-    def compile_sample(self, compiler, compiler_root, source_root, level, directory, machine, timeout):
+    def compile_sample(self, compiler, compiler_root, source_root, level, directory, machine, timeout, env):
         side = compiler.parent.name
         spike = 0
         if side == "candidate" and self.compile_spike:
@@ -329,6 +330,38 @@ class WorkspaceTest(unittest.TestCase):
         self.folder = Path(folder.name)
         self.workspace = Workspace()
         self.workspace.cache = self.folder / "cache"
+
+    def test_compilers_and_build_arguments_have_equal_launch_lengths(self):
+        compilers = {}
+        for revision in ("main", "candidate-with-a-long-name", "frozen"):
+            folder = self.folder / revision
+            folder.mkdir()
+            compiler = folder / "ccx-self"
+            compiler.write_text(revision)
+            compilers[revision] = compiler, folder
+        args = SimpleNamespace(load_window_ms=1, environment={"KEEP": "yes"}, stack_padding=stack_padding(12))
+        launches = []
+        process = mock.MagicMock(returncode=0)
+        process.__enter__.return_value = process
+
+        def spawn(command, **options):
+            self.assertTrue(Path(command[0]).is_file())
+            launches.append((tuple(len(os.fsencode(word)) for word in command), options["env"]))
+            return process
+
+        pairs = []
+        with mock.patch("performance_gate.build.program_manifest", return_value=""), \
+                mock.patch("performance_gate.subprocess.Popen", side_effect=spawn), \
+                mock.patch("performance_gate.wait_workload", return_value=(100_000_000, 0)):
+            measure_compile(self.workspace, compilers, self.folder, self.folder / "runs", random.Random(1),
+                            lambda _: None, FakeMachine(), args, Pace(1, 10, 5, 0), levels=("O0",), kept=pairs)
+        self.assertEqual(len(launches), len(compilers) * COMPILE_ROUNDS)
+        self.assertEqual(len({pair["stack_padding_bytes"] for pair in pairs}), COMPILE_ROUNDS)
+        for index, pair in enumerate(pairs):
+            length = pair["stack_padding_bytes"]
+            batch = launches[index * len(compilers):(index + 1) * len(compilers)]
+            self.assertEqual(len({sizes for sizes, _ in batch}), 1)
+            self.assertTrue(all(env == {"KEEP": "yes", STACK_PADDING_ENV: "x" * length} for _, env in batch))
 
     def test_compiler_build_failure_names_the_revision(self):
         with mock.patch("performance_build.export_tree", return_value=self.folder), \
@@ -913,7 +946,7 @@ class ConcurrentCompiles:
         self.builds = {}
         self.sequence = Counter()
 
-    def compile_sample(self, compiler, compiler_root, source_root, level, directory, machine, timeout):
+    def compile_sample(self, compiler, compiler_root, source_root, level, directory, machine, timeout, env):
         thread = threading.get_ident()
         with self.lock:
             if directory in self.active:
@@ -1056,6 +1089,40 @@ class GateTest(unittest.TestCase):
             orders.update(order for _, order in plan_round(units, random.Random(seed)))
         self.assertEqual(orders, {("base", "candidate"), ("candidate", "base")})
 
+    def test_compared_programs_use_equal_paths_and_seeded_environments(self):
+        self.workspace.best = {"vm": "older-compiler"}
+        timing = Timing(noise=0, slower={("candidate", "vm"): .04})
+        launches = []
+
+        def measure(command, machine, args, metrics):
+            launches.append((len(os.fsencode(command[0])), args.env))
+            return timing(command, machine, args, metrics)
+
+        with mock.patch.dict(os.environ, {"KEEP": "same across the pair"}, clear=True):
+            code, report = self.run_gate(measure, "--case", "vm")
+        self.assertEqual((code, report["verdict"]), (1, "slower"))
+        padding = report["settings"]["stack_padding_bytes"]
+        self.assertEqual(padding, stack_padding(report["settings"]["seed"]))
+        confirmation = report["settings"]["confirmation_stack_padding_bytes"]
+        self.assertEqual(confirmation, stack_padding(report["settings"]["confirmation_seed"]))
+        self.assertNotEqual(padding, confirmation)
+        opened = iter(launches)
+        main = report["samples"]["main"]
+        self.assertTrue(any("history older-compiler" in pair["order"] for pair in main))
+        self.assertTrue(any("reference" in pair["order"] for pair in main))
+        self.assertEqual(len({pair["stack_padding_bytes"] for pair in main if pair["unit"][0] == "main"}),
+                         ROUNDS * LAYOUTS)
+        self.assertEqual(len(report["samples"]["confirm"]), ROUNDS * LAYOUTS)
+        for phase, schedule in (("warmup", padding), ("main", padding), ("confirm", confirmation)):
+            for pair in report["samples"][phase]:
+                batch = [next(opened) for _ in pair["order"]]
+                self.assertEqual(len({length for length, _ in batch}), 1, phase)
+                length = schedule[pair["round"] * LAYOUTS + pair["unit"][2]]
+                self.assertEqual(pair["stack_padding_bytes"], length)
+                expected = {"KEEP": "same across the pair", STACK_PADDING_ENV: "x" * length}
+                self.assertTrue(all(environment == expected for _, environment in batch))
+        self.assertIsNone(next(opened, None))
+
     def test_parallel_run_finds_the_slowdown(self):
         self.workspace.jobs = 4
         timing = Timing(slower={("candidate", "vm"): .03})
@@ -1186,10 +1253,14 @@ class GateTest(unittest.TestCase):
     def test_outlier_pair_of_a_noisy_case_is_measured_again(self):
         # One pair of vm runs 15% slow in layout 3 and its other pairs are steady: that alone makes vm too
         # noisy, so the gate measures the pair's unit once more and judges vm on the new pair.
-        timing = Timing(spikes={("candidate", "vm", 3): [.15]})
+        timing = Timing(spikes={("candidate", "vm", 3): [0, .15]})
         code, report = self.run_gate(timing, "--case", "vm", "--case", "sort")
         self.assertEqual((code, report["verdict"]), (3, "neutral"))
         self.assertEqual(self.outlier_pairs(report), [["main", "vm", 3]])
+        pairs = [pair for pair in report["samples"]["main"] if pair["unit"] == ["main", "vm", 3]]
+        outlier = next(pair for pair in pairs if pair["excluded"] == ["outlier"])
+        self.assertEqual(outlier["round"], 1)
+        self.assertEqual(pairs[-1]["stack_padding_bytes"], outlier["stack_padding_bytes"])
         self.assertEqual(Counter(case for side, case in timing.calls if side == "candidate")["vm"],
                          1 + ROUNDS * LAYOUTS + 1)
         self.assertIn("outlier 1", self.output)
