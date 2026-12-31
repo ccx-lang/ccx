@@ -191,6 +191,129 @@ static void check_constant_bound(Frontend *c, const types::Value *index, const t
         reject_bound(c, loc, message);
 }
 
+static const types::Value *heap_extent(Frontend *c, const types::Operation *stored);
+
+static const types::Operation *bound_definition(Frontend *c, const types::Value *value)
+{
+    int id = value->name[0] ? abi::ir_value(c->fn, value->name) : -1;
+    return id >= 0 && c->fn->def[id].order >= 0 ? &c->fn->op[c->fn->def[id].order] : nullptr;
+}
+
+/* Peel the constant offsets produced for direct and by-value nested members. */
+static const types::Operation *field_root(Frontend *c, const types::Value **address, unsigned *offset)
+{
+    for (unsigned budget = NESTING_LIMIT; budget; --budget) {
+        const types::Operation *op = bound_definition(c, *address);
+        if (!op || op->kind != types::PTRADD)
+            return op;
+        const types::Value *delta = &op->args[1];
+        if (delta->name[0] || (types::uint64_t)delta->data.integer > types::MAX_GLOBAL_SIZE - *offset)
+            return nullptr;
+        *offset += (unsigned)delta->data.integer;
+        *address = &op->args[0];
+    }
+    return nullptr;
+}
+
+static types::uint64_t fixed_field_count(Frontend *c, unsigned record, unsigned offset)
+{
+    const Record *r = c->records.items[record];
+    if (!r->fixed_heap_fields || offset >= r->size)
+        return 0;
+    for (unsigned i = r->count; i;) {
+        const Member *member = &r->members[--i];
+        if (member->method >= 0 || member->offset > offset)
+            continue;
+        offset -= member->offset;
+        if (kind(c, member->type) == C_RECORD)
+            return fixed_field_count(c, c->types[member->type].ref, offset);
+        return offset ? 0 : member->default_heap_count;
+    }
+    return 0;
+}
+
+/* A successful default allocation establishes a bound until the same-block
+   scan encounters a potentially aliasing write or a call with unknown effects. */
+static types::uint64_t default_field_extent(Frontend *c, Expr field)
+{
+    const types::Value *address = &field.value;
+    unsigned offset = 0;
+    const types::Operation *root = field_root(c, &address, &offset);
+    if (!root || field.flags & EXPR_THROUGH_POINTER)
+        return 0;
+    const types::Operation *access = nullptr, *handle = nullptr;
+    if (root->kind == types::HEAP_AT && field.borrow_root) {
+        handle = bound_definition(c, &root->args[0]);
+        if (!handle || (handle->kind != types::LOAD && handle->kind != types::HEAP_LOAD))
+            return 0;
+        access = root;
+        address = &handle->args[0];
+    } else if (root->kind != types::ALLOC) {
+        return 0;
+    }
+    Expr slot = field;
+    slot.value = *address;
+    unsigned local = local_object(c, slot);
+    if (!local)
+        return 0;
+    CType type = c->locals[local - 1].object.type;
+    if (access) {
+        if (kind(c, type) != C_HEAP || c->types[type].extent)
+            return 0;
+        type = c->types[type].ref;
+    }
+    if (kind(c, type) != C_RECORD)
+        return 0;
+    types::uint64_t count = fixed_field_count(c, c->types[type].ref, offset);
+    if (!count)
+        return 0;
+
+    unsigned first = c->fn->block[c->block].first;
+    for (unsigned i = c->fn->operations; i > first;) {
+        const types::Operation *op = &c->fn->op[--i];
+        if (op == access)
+            continue;
+        if (op->kind == types::STORE) {
+            const types::Value *destination = &op->args[0];
+            unsigned written_offset = 0;
+            const types::Operation *written = field_root(c, &destination, &written_offset);
+            if (!written || written->kind != types::ALLOC)
+                return 0;
+            if (abi::strcmp(destination->name, address->name))
+                continue;
+            if (access && op < handle && !written_offset) {
+                const types::Operation *allocation = bound_definition(c, &op->args[1]);
+                if (allocation && allocation->kind == types::HEAP_ALLOC_FIELDS) {
+                    const types::Value *clear = abi::ir_argument(allocation, 3);
+                    if (!clear->name[0] && clear->data.integer == 1)
+                        return count;
+                }
+            } else if (!access && written_offset == offset) {
+                const types::Value *extent = heap_extent(c, op);
+                types::int64_t size;
+                unsigned budget = NESTING_LIMIT;
+                if (extent && coverage_constant(c->fn, extent, &size, &budget))
+                    return (types::uint64_t)size;
+            }
+            return 0;
+        }
+        types::Kind operation = abi::ir_machine_kind(op->kind);
+        if (operation == types::CALL || operation == types::ICALL) {
+            if (!access && op->kind == types::CALL && op->argc == 1) {
+                int id = find_function(c, op->name);
+                if (id >= 0 && c->functions[id].fixed_heap_record) {
+                    const types::Value *dest = &op->args[0];
+                    unsigned initialized = 0;
+                    if (field_root(c, &dest, &initialized) == root && initialized <= offset)
+                        return fixed_field_count(c, c->functions[id].fixed_heap_record - 1, offset - initialized);
+                }
+            }
+            return 0;
+        }
+    }
+    return 0;
+}
+
 static int offset_from_array_end(Frontend *c, const types::Value *end, types::int64_t index,
                                  int negative, unsigned stride)
 {

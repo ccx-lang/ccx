@@ -262,11 +262,20 @@ static const types::Value *heap_extent(Frontend *c, const types::Operation *stor
 
 static void check_heap_bound(Frontend *c, Expr base, const types::Value *index, source::Location loc)
 {
-    if (!local_object(c, base))
+    if (c->bounds.skip || c->block < 0)
         return;
-    const types::Operation *stored = heap_slot_store(c, &base.value, c->fn->operations);
+    const types::Operation *stored = local_object(c, base)
+        ? heap_slot_store(c, &base.value, c->fn->operations) : nullptr;
     const types::Value *extent = stored ? heap_extent(c, stored) : nullptr;
-    if (!extent || c->bounds.skip)
+    types::Value inferred;
+    if (!extent && c->types[base.type].extent) {
+        types::uint64_t count = default_field_extent(c, base);
+        if (count) {
+            inferred = integer(loc, signed_bits(count));
+            extent = &inferred;
+        }
+    }
+    if (!extent)
         return;
     if (!c->types[base.type].extent) {
         if (!extent->name[0] && !extent->data.integer)

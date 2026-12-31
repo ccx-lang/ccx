@@ -180,6 +180,84 @@ static int group_size(heap Pair group[])
     return span_size(group) + span_size(group[1].right);
 }
 
+struct Bounded { int tag; heap int data[4]; };
+
+static void extend(heap Bounded box)
+{
+    box.data = int[8];
+    box.data[4] = 23;
+}
+
+static struct Bounded make_bounded(int size)
+{
+    struct Bounded box;
+    box.data = int[size];
+    return box;
+}
+
+struct Two { heap int a[2]; heap int b[8]; };
+
+static int check_bounds_fallback(void)
+{
+    {
+        heap Bounded box;
+        box.data = int[8];
+        box.data[4] = 11;
+        if (box.data[4] != 11)
+            return 0;
+    }
+    {
+        heap Bounded box;
+        heap Bounded alias = box;
+        alias.data = int[8];
+        alias.data[4] = 17;
+        if (box.data[4] != 17)
+            return 0;
+    }
+    {
+        heap Bounded box;
+        extend(box);
+        if (box.data[4] != 23)
+            return 0;
+    }
+    {
+        heap Bounded box;
+        for (int i = 0; i < 2; ++i) {
+            box.data = int[8];
+            box.data[4] = 29 + i;
+        }
+        if (box.data[4] != 30)
+            return 0;
+    }
+    {
+        heap int supplied[8];
+        supplied[4] = 37;
+        struct Bounded local = {0, supplied};
+        heap Bounded box = {0, supplied};
+        if (local.data[4] != 37 || box.data[4] != 37)
+            return 0;
+    }
+    {
+        struct Bounded local;
+        local.data = int[8];
+        local.data[4] = 41;
+        if (local.data[4] != 41)
+            return 0;
+        local = make_bounded(8);
+        local.data[4] = 43;
+        if (local.data[4] != 43)
+            return 0;
+    }
+    {
+        struct Two mixed = {int[9]};
+        mixed.a[2] = 47;
+        mixed.b[7] = 53;
+        if (mixed.a[2] != 47 || mixed.b[7] != 53)
+            return 0;
+    }
+    return !allocator::has_live_blocks();
+}
+
 export int main(int argc, char **argv)
 {
     if (argc == 2) {
@@ -194,6 +272,16 @@ export int main(int argc, char **argv)
         allocator::reset(3);
         heap Pair box;
         return read_right(box, 0);
+    }
+    if (argc == 5) {
+        heap Bounded box = {0, nullptr};
+        return box.data[4];
+    }
+    if (argc == 6) {
+        heap Bounded box;
+        for (int i = 0; i < 1; ++i)
+            box.tag = i;
+        return box.data[4];
     }
     for (int fail = 0; fail <= 3; ++fail) {
         int result = verify_heap(fail);
@@ -213,5 +301,7 @@ export int main(int argc, char **argv)
         return 11;
     if (group_size(Pair[2]) != 5 || !clean_after(5))
         return 12;
+    if (!check_bounds_fallback())
+        return 13;
     return 0;
 }

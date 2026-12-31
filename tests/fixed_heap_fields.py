@@ -98,6 +98,32 @@ def check_diagnostics(ccx, target, directory):
     run(command)
 
 
+def check_default_bounds(ccx, target, directory):
+    source = directory / "default-bounds.ccx"
+    output = directory / "default-bounds.ir"
+    types = (
+        "module tests.fixed_heap_diagnostic;\n"
+        "struct Node { int tag; heap int data[4]; };\n"
+        "struct Outer { int tag; struct Node child; };\n"
+        "struct Two { heap int a[2]; heap int b[8]; };\n"
+    )
+    for body in (
+        "struct Node a; a.data[4] = 1;",
+        "heap Node a; a.data[4] = 1;",
+        "struct Outer a; a.child.data[4] = 1;",
+        "heap Outer a = {}; a.child.data[4] = 1;",
+        "struct Node a = {}; a.data[4] = 1;",
+        "struct Node a = {7}; a.data[4] = 1;",
+        "struct Node a; a.data = int[2]; a.data[3] = 1;",
+        "struct Two x = {int[9]}; x.b[8] = 1;",
+    ):
+        source.write_text(types + f"export int main(void) {{ {body} return 0; }}\n")
+        for level in ("-O0", "-O1"):
+            diagnostic = run([ccx, f"--target={target}", level, "--emit=ir", source, "-o", output], 1)
+            if "heap subscript is out of bounds" not in diagnostic or output.exists():
+                raise SystemExit(f"{level} {body}: expected a heap bounds diagnostic, got {diagnostic!r}")
+
+
 def check_cache(ccx, target, directory, runner, with_alias):
     directory.mkdir()
     owner = directory / "provider.ccx"
@@ -214,6 +240,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="ccx-fixed-heap-fields-") as tmp:
         directory = Path(tmp)
         check_diagnostics(args.ccx, args.target, directory)
+        check_default_bounds(args.ccx, args.target, directory)
         check_size(args.ccx, args.target, directory)
         manifest = directory / "fields.build"
         write_manifest(manifest, args.target, "tests/language/fixed_heap_fields.ccx")
@@ -221,7 +248,9 @@ def main():
             binary = directory / f"fields{level}"
             run([args.ccx, "build", manifest, level, "-o", binary])
             run([*runner, binary])
-            for arguments in (("variable",), ("explicit", "null"), ("failed", "child", "allocation")):
+            traps = (("variable",), ("explicit", "null"), ("failed", "child", "allocation"),
+                     ("direct", "explicit", "null", "field"), ("past", "a", "loop", "join", "boundary"))
+            for arguments in traps:
                 run([*runner, binary, *arguments], (-signal.SIGILL, -signal.SIGTRAP))
         if args.clang:
             source = directory / "fields.c"
