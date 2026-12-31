@@ -1357,7 +1357,7 @@ if [ -n "$clang" ]; then
     "$tmp/nullptr_host" || status=$?
     test "$status" = 42
 fi
-# Static objects and automatic scalars keep the source view, with empty braces spelled {0}.
+# Static objects and automatic objects without padding or a union tail keep the source view.
 cat > "$tmp/empty_view.ccx" <<'SOURCE'
 module tests.empty_view;
 
@@ -1369,6 +1369,8 @@ struct Point {
 union Word { unsigned char tag; unsigned long long words[4]; };
 union Full { unsigned long long words[4]; union Word inactive; };
 struct Padded { char tag; int value; };
+struct Plain { int x; int y; };
+typedef unsigned long long U64;
 
 /* Empty braces {} in comments and strings survive the host C view. */
 static const char braces[] = "{}";
@@ -1382,10 +1384,15 @@ int main(void)
 {
     int local = {};
     int literal = (int){};
+    U64 r[8] = {};
+    struct Plain plain = {};
+    struct Plain pair[2] = {{}, {3, 4}};
     union Full full = {0};
+    union Full full_empty = {};
     struct Padded padded = {0};
     idle();
-    if (full.words[3] || zero.words[3] || padded.tag || padded.value)
+    if (r[7] || plain.x || plain.y || pair[0].y || pair[1].x != 3 ||
+        full.words[3] || full_empty.words[3] || zero.words[3] || padded.tag || padded.value)
         return 2;
     return braces[0] == '{' && !number && points[1].at == &number && !local && !literal ? 42 : 1;
 }
@@ -1397,14 +1404,17 @@ grep -Fxq 'static int number = {0};' "$tmp/empty_view.c"
 grep -Fxq 'static struct Point points[2] = {{0}, {&number, 4}};' "$tmp/empty_view.c"
 grep -Fxq '    int local = {0};' "$tmp/empty_view.c"
 grep -Fxq '    int literal = (int){0};' "$tmp/empty_view.c"
+grep -Fxq '    U64 r[8] = {0};' "$tmp/empty_view.c"
+grep -Fxq '    struct Plain plain = {0};' "$tmp/empty_view.c"
+grep -Fxq '    struct Plain pair[2] = {{0}, {3, 4}};' "$tmp/empty_view.c"
 grep -Fxq 'static union Word zero = {0};' "$tmp/empty_view.c"
 grep -Fxq '    union Full full = {0};' "$tmp/empty_view.c"
+grep -Fxq '    union Full full_empty = {0};' "$tmp/empty_view.c"
 grep -Fxq '    struct Padded padded = {0};' "$tmp/empty_view.c"
 grep -Fxq '/* Empty braces {} in comments and strings survive the host C view. */' "$tmp/empty_view.c"
 grep -Fxq 'static const char braces[] = "{}";' "$tmp/empty_view.c"
 grep -Fxq 'static void idle(void) {}' "$tmp/empty_view.c"
-# C11 leaves the padding of a nested {0} member unspecified once a sibling runs code, so empty
-# braces nested in an automatic object take the host C from the IR.
+# Empty braces that must clear padding or a union tail use the host C from the IR.
 printf 'target targets/riscv64-linux-lp64.target\nmodule tests.empty_initializers tests/language/empty_initializers.ccx\nentry tests.empty_initializers\n' \
     > "$tmp/empty_initializers.build"
 "$ccx" build "$tmp/empty_initializers.build" --emit=host-c -o "$tmp/empty_initializers.c"

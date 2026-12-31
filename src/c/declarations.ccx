@@ -40,8 +40,9 @@ static void initialize_fixed_heap_fields(Frontend *c, Expr dest, source::Locatio
 static void initialize_fixed_heap_member(Frontend *c, Expr dest, const Member *member, source::Location loc);
 static void initialize_fixed_heap_range(Frontend *c, Expr first, types::Value count, source::Location loc);
 
-/* Implicit zero initialization visits each structure field and only the first union field. */
-static int zero_initializer_has_union_tail(Frontend *c, CType type, source::Location loc)
+/* Zero initialization visits each structure field and only the first union field.
+   An empty initializer also requires every padding byte to be zero. */
+static int zero_initializer_needs_ir(Frontend *c, CType type, int clear_padding, source::Location loc)
 {
     while (kind(c, type) == C_ARRAY)
         type = c->types[type].ref;
@@ -51,19 +52,28 @@ static int zero_initializer_has_union_tail(Frontend *c, CType type, source::Loca
     if (r->is_union) {
         unsigned alignment;
         CType first = r->members[0].type;
-        return layout(c, first, &alignment, loc) < r->size || zero_initializer_has_union_tail(c, first, loc);
+        return layout(c, first, &alignment, loc) < r->size || zero_initializer_needs_ir(c, first, clear_padding, loc);
     }
+    unsigned end = 0;
     for (unsigned i = 0; i < r->count; ++i) {
         const Member *member = &r->members[i];
-        if (member->method < 0 && zero_initializer_has_union_tail(c, member->type, loc))
+        if (member->method >= 0)
+            continue;
+        if (clear_padding) {
+            unsigned alignment;
+            if (member->offset > end)
+                return 1;
+            end = member->offset + layout(c, member->type, &alignment, loc);
+        }
+        if (zero_initializer_needs_ir(c, member->type, clear_padding, loc))
             return 1;
     }
-    return 0;
+    return clear_padding && end < r->size;
 }
 
 static void host_zero_initializer(Frontend *c, CType type, source::Location loc)
 {
-    if (c->host_c && !c->module->managed_host_view && zero_initializer_has_union_tail(c, type, loc))
+    if (c->host_c && !c->module->managed_host_view && zero_initializer_needs_ir(c, type, 0, loc))
         c->module->managed_host_view = 1;
 }
 
@@ -133,6 +143,12 @@ static int empty_braces(Frontend *c, int use_ir)
             abi::strcpy(host_edit(c, close, close)->text, "0");
     }
     return 1;
+}
+
+static int automatic_empty_braces(Frontend *c, CType type, source::Location loc)
+{
+    int use_ir = c->host_c && is(c, "}") && zero_initializer_needs_ir(c, type, 1, loc);
+    return empty_braces(c, use_ir);
 }
 
 static int zero_list(types::Parser *p)
@@ -237,7 +253,7 @@ static void initialize_array(Frontend *c, Expr first, types::uint64_t count, sou
     } else {
         if (!abi::take(p, "{"))
             abi::fail(loc, "array initializer requires braces", nullptr);
-        if (empty_braces(c, 1)) {
+        if (automatic_empty_braces(c, first.type, loc)) {
             unsigned alignment, stride = layout(c, first.type, &alignment, loc);
             clear_object(c, first, count * stride, alignment, loc);
             initialize_fixed_heap_range(c, first, integer(loc, signed_bits(count)), loc);
@@ -289,7 +305,7 @@ static void initialize_object(Frontend *c, Expr dest, int nested, source::Locati
             receive_record(c, dest, source, loc);
         else
             copy_object(c, dest, source, loc);
-    } else if (empty_braces(c, nested || dest_kind == C_RECORD)) {
+    } else if (automatic_empty_braces(c, dest.type, loc)) {
         if (dest_kind == C_RECORD) {
             unsigned alignment, size = layout(c, dest.type, &alignment, loc);
             clear_object(c, dest, size, alignment, loc);

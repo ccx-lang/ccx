@@ -16,8 +16,8 @@ case "$(uname -s):$(uname -m)" in
     Linux:riscv64) target=riscv64-linux-lp64 ;;
 esac
 
-for view in union record array padding literal union_zero nested_zero array_zero literal_zero \
-    omitted_field bulk_zero full_first_field omitted_elements; do
+for view in union record array padding tail_padding nested_padding union_padding literal \
+    union_zero nested_zero array_zero literal_zero omitted_field bulk_zero late_zero full_first_field omitted_elements; do
     object=value
     setup=
     check_value=
@@ -27,6 +27,9 @@ for view in union record array padding literal union_zero nested_zero array_zero
         record) declaration='struct Holder value = {};' ;;
         array) declaration='union Word value[2] = {};' ;;
         padding) declaration='struct Padded value = {};' ;;
+        tail_padding) declaration='struct Tail value = {};' ;;
+        nested_padding) declaration='struct Nested value = {};' ;;
+        union_padding) declaration='union PaddedFirst value = {};' ;;
         literal) declaration='union Word *value = &(union Word){};'; object='*value' ;;
         union_zero) declaration='union Word value = {0};' ;;
         nested_zero)
@@ -41,6 +44,7 @@ static int next(void) { return ++calls; }'
         literal_zero) declaration='union Word *value = &(union Word){0};'; object='*value' ;;
         omitted_field) declaration='struct Holder value = {1};'; object=value.word ;;
         bulk_zero) declaration='struct Bulk value = {0};'; object=value.words ;;
+        late_zero) declaration='struct Late value = {0};'; object=value.words ;;
         full_first_field) declaration='union Envelope value = {0};'; object=value.bulk.words ;;
         omitted_elements)
             setup='static union Word ready = {0};'
@@ -53,7 +57,11 @@ module tests.host_empty;
 union Word { unsigned char tag; unsigned long long words[4]; };
 struct Holder { int number; union Word word; };
 struct Padded { char tag; int value; };
+struct Tail { int value; char tag; };
+struct Nested { int number; struct Tail entries[2]; };
+union PaddedFirst { struct Tail first; unsigned long long word; };
 struct Bulk { union Word words[2]; };
+struct Late { int number; union Word words[2]; };
 union Envelope { struct Bulk bulk; unsigned long long words[8]; };
 $setup
 
