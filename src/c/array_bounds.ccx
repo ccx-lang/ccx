@@ -277,6 +277,9 @@ static types::uint64_t default_field_extent(Frontend *c, Expr field)
             const types::Value *destination = &op->args[0];
             unsigned written_offset = 0;
             const types::Operation *written = field_root(c, &destination, &written_offset);
+            /* Managed fields cannot have static storage. */
+            if (written && written->kind == types::ADDRESS)
+                continue;
             if (!written || written->kind != types::ALLOC)
                 return 0;
             if (abi::strcmp(destination->name, address->name))
@@ -299,6 +302,12 @@ static types::uint64_t default_field_extent(Frontend *c, Expr field)
         }
         types::Kind operation = abi::ir_machine_kind(op->kind);
         if (operation == types::CALL || operation == types::ICALL) {
+            if (c->coverage && op->kind == types::CALL) {
+                /* Coverage calls lower to counter writes after frontend bounds checking. */
+                unsigned helper = c->coverage_functions[op->argc == 2];
+                if (helper && !abi::strcmp(op->name, c->module->functions[helper - 1]->name))
+                    continue;
+            }
             if (!access && op->kind == types::CALL && op->argc == 1) {
                 int id = find_function(c, op->name);
                 if (id >= 0 && c->functions[id].fixed_heap_record) {
