@@ -40,12 +40,40 @@ static void initialize_fixed_heap_fields(Frontend *c, Expr dest, source::Locatio
 static void initialize_fixed_heap_member(Frontend *c, Expr dest, const Member *member, source::Location loc);
 static void initialize_fixed_heap_range(Frontend *c, Expr first, types::Value count, source::Location loc);
 
+/* Implicit zero initialization visits each structure field and only the first union field. */
+static int zero_initializer_has_union_tail(Frontend *c, CType type, source::Location loc)
+{
+    while (kind(c, type) == C_ARRAY)
+        type = c->types[type].ref;
+    if (kind(c, type) != C_RECORD)
+        return 0;
+    const Record *r = c->records.items[c->types[type].ref];
+    if (r->is_union) {
+        unsigned alignment;
+        CType first = r->members[0].type;
+        return layout(c, first, &alignment, loc) < r->size || zero_initializer_has_union_tail(c, first, loc);
+    }
+    for (unsigned i = 0; i < r->count; ++i) {
+        const Member *member = &r->members[i];
+        if (member->method < 0 && zero_initializer_has_union_tail(c, member->type, loc))
+            return 1;
+    }
+    return 0;
+}
+
+static void host_zero_initializer(Frontend *c, CType type, source::Location loc)
+{
+    if (c->host_c && !c->module->managed_host_view && zero_initializer_has_union_tail(c, type, loc))
+        c->module->managed_host_view = 1;
+}
+
 static void initialize_zero(Frontend *c, Expr dest, source::Location loc)
 {
     CKind k = kind(c, dest.type);
     if (k == C_ARRAY || k == C_RECORD) {
         unsigned alignment, size = layout(c, dest.type, &alignment, loc);
         if (size >= 64 || (k == C_RECORD && c->records.items[c->types[dest.type].ref]->is_union)) {
+            host_zero_initializer(c, dest.type, loc);
             clear_bytes(c, dest, size, alignment, loc);
             return;
         }
@@ -92,18 +120,17 @@ static void clear_object(Frontend *c, Expr dest, types::uint64_t size, unsigned 
     }
 }
 
-/* C23 empty braces clear the whole object. The C11 host view spells them {0}, which leaves the
-   padding of a nested member unspecified once other members run code, so a module that clears a
-   nested member of an automatic object writes its host C from the IR. */
-static int empty_braces(Frontend *c, int nested)
+/* Use the IR's explicit stores when the C11 initializer cannot guarantee all the required zeros. */
+static int empty_braces(Frontend *c, int use_ir)
 {
     const char *close = c->p->token_start;
     if (!abi::take(c->p, "}"))
         return 0;
     if (c->host_c) {
-        abi::strcpy(host_edit(c, close, close)->text, "0");
-        if (nested)
+        if (use_ir)
             c->module->managed_host_view = 1;
+        else
+            abi::strcpy(host_edit(c, close, close)->text, "0");
     }
     return 1;
 }
@@ -191,7 +218,7 @@ static CType complete_array(Frontend *c, CType type, source::Location loc)
 }
 
 /* Explicit elements and the zero tail use the same layout for stack and heap storage. */
-static void initialize_array(Frontend *c, Expr first, types::uint64_t count, int nested, source::Location loc)
+static void initialize_array(Frontend *c, Expr first, types::uint64_t count, source::Location loc)
 {
     types::Parser *p = c->p;
     unsigned i = 0, size;
@@ -210,7 +237,7 @@ static void initialize_array(Frontend *c, Expr first, types::uint64_t count, int
     } else {
         if (!abi::take(p, "{"))
             abi::fail(loc, "array initializer requires braces", nullptr);
-        if (empty_braces(c, nested)) {
+        if (empty_braces(c, 1)) {
             unsigned alignment, stride = layout(c, first.type, &alignment, loc);
             clear_object(c, first, count * stride, alignment, loc);
             initialize_fixed_heap_range(c, first, integer(loc, signed_bits(count)), loc);
@@ -235,6 +262,7 @@ static void initialize_array(Frontend *c, Expr first, types::uint64_t count, int
             clear_object(c, tail, remaining, alignment, loc);
             initialize_fixed_heap_range(c, tail, integer(loc, signed_bits(count - i)), loc);
         } else if (remaining >= 64) {
+            host_zero_initializer(c, first.type, loc);
             clear_bytes(c, indexed_object(c, first, i, loc), remaining, alignment, loc);
         } else {
             while (i < count)
@@ -246,8 +274,9 @@ static void initialize_array(Frontend *c, Expr first, types::uint64_t count, int
 static void initialize_object(Frontend *c, Expr dest, int nested, source::Location loc)
 {
     types::Parser *p = c->p;
-    if (kind(c, dest.type) == C_ARRAY) {
-        initialize_array(c, array_object(c, dest, 0, loc), c->types[dest.type].extent, nested, loc);
+    CKind dest_kind = kind(c, dest.type);
+    if (dest_kind == C_ARRAY) {
+        initialize_array(c, array_object(c, dest, 0, loc), c->types[dest.type].extent, loc);
         return;
     }
     if (!abi::take(p, "{")) {
@@ -260,15 +289,15 @@ static void initialize_object(Frontend *c, Expr dest, int nested, source::Locati
             receive_record(c, dest, source, loc);
         else
             copy_object(c, dest, source, loc);
-    } else if (empty_braces(c, nested)) {
-        if (kind(c, dest.type) == C_RECORD) {
+    } else if (empty_braces(c, nested || dest_kind == C_RECORD)) {
+        if (dest_kind == C_RECORD) {
             unsigned alignment, size = layout(c, dest.type, &alignment, loc);
             clear_object(c, dest, size, alignment, loc);
             initialize_fixed_heap_fields(c, dest, loc);
         } else {
             initialize_zero(c, dest, loc);
         }
-    } else if (kind(c, dest.type) != C_RECORD) {
+    } else if (dest_kind != C_RECORD) {
         Expr source = heap_kind(kind(c, dest.type)) ? heap_source(c, dest.type, 0) : assignment(c);
         if (heap_kind(kind(c, dest.type))) {
             if (c->function.heap)
@@ -671,7 +700,7 @@ static void heap_initialize(Frontend *c, CType type, types::Value handle,
     unsigned region = c->coverage_region(loc, types::COVERAGE_LINE);
     enter_expression(c);
     if (c->types[type].extent)
-        initialize_array(c, first, count, 0, loc);
+        initialize_array(c, first, count, loc);
     else
         initialize(c, first, 0, loc);
     --c->expression_depth;
