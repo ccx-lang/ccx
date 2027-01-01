@@ -157,7 +157,7 @@ static void test_runtime_module(const types::Target *target, types::Module *modu
                        "  return 0;\n"
                        "}\n");
     text->append("", 1);
-    abi::module_parse_single(path, text->data, target, module, nullptr, nullptr, 0, nullptr);
+    abi::module_parse_single(path, text->buffer.data, target, module, nullptr, nullptr, 0, nullptr);
     /* Mutated objects read the mutation switch under its C name. */
     if (suite->mutate)
         runtime_link_name(module, "ccx.module.ccx.test_runtime.__ccx_test_active", "__ccx_test_active");
@@ -174,7 +174,7 @@ static types::ObjectImage test_runtime(const types::Target *target, types::Modul
     image.bytes = abi::object_image(target, module, code, 0, &image.size);
     abi::code_reset(code);
     abi::ir_free_module(module);
-    abi::host_resize(text.data, 0);
+    text.release();
     return image;
 }
 
@@ -191,15 +191,8 @@ typedef struct {
 static TestNumber test_number(types::uint64_t value)
 {
     TestNumber number;
-    char digits[24];
-    unsigned size = 0, i = 0;
-    do {
-        digits[size++] = (char)('0' + value % 10);
-        value /= 10;
-    } while (value);
-    while (size)
-        number.text[i++] = digits[--size];
-    number.text[i] = 0;
+    struct tb::TextDigits digits;
+    abi::strcpy(number.text, digits.unsigned_decimal(value));
     return number;
 }
 
@@ -223,8 +216,8 @@ static const char *test_text(HostText *text)
 {
     char end = 0;
     text->append(&end, 1);
-    text->size--;
-    return text->data;
+    text->buffer.size--;
+    return text->buffer.data;
 }
 
 static void test_location(HostText *text, const char *format, source::Location loc, const char *extra)
@@ -497,7 +490,7 @@ static int test_stderr_matches(const char *path, const char *expected)
         }
     }
     abi::host_resize(data, 0);
-    abi::host_resize(file.data, 0);
+    file.release();
     return found;
 }
 
@@ -510,7 +503,7 @@ static int test_verdict(const types::TestSuite *suite, const types::TestCase *te
     unsigned value = (unsigned)result->status, code = (value >> 8) & 255;
     TestNumber expected = test_number((unsigned)test->exit_status);
     const char *values[] = {expected.text};
-    reason->size = 0;
+    reason->buffer.size = 0;
     if (result->status == TEST_NOT_STARTED || result->fault) {
         test_literal(reason, result->fault ? result->fault : "the test process could not be created");
         return VERDICT_ERROR;
@@ -536,7 +529,7 @@ static int test_verdict(const types::TestSuite *suite, const types::TestCase *te
         const char *diagnostic[] = {test->expected_stderr};
         test_format(reason, "stderr did not contain %s", diagnostic);
     }
-    return reason->size ? VERDICT_FAIL : VERDICT_PASS;
+    return reason->buffer.size ? VERDICT_FAIL : VERDICT_PASS;
 }
 
 /* Name the captured output files that the test wrote to. */
@@ -551,11 +544,11 @@ static void mention_output(HostText *message, const char *path)
         test_format(&file, "%s%s", values);
         data = abi::host_read_cache(test_text(&file), &size);
         if (data) {
-            values[0] = file.data;
+            values[0] = file.buffer.data;
             test_format(message, "  output: %s\n", values);
             abi::host_resize(data, 0);
         }
-        abi::host_resize(file.data, 0);
+        file.release();
     }
 }
 
@@ -568,8 +561,8 @@ static void test_row(HostText *log, HostText *row, types::uint64_t elapsed, Host
         HostText text = {0};
         const char *shown[] = {values[0], values[2]};
         test_format(&text, "%s\n%s", shown);
-        abi::host_test_message(text.data, text.size);
-        abi::host_resize(text.data, 0);
+        abi::host_test_message(text.buffer.data, text.buffer.size);
+        text.release();
     }
     if (log)
         test_format(log, "%s [%s ms]\n%s", values);
@@ -600,8 +593,8 @@ static int report_test(const types::TestSuite *suite, unsigned i, TestOutcome *r
         result->reach = nullptr;
     }
     release_outcome(result);
-    abi::host_resize(row.data, 0);
-    abi::host_resize(detail.data, 0);
+    row.release();
+    detail.release();
     return verdict;
 }
 
@@ -658,17 +651,17 @@ static int run_tests(const types::TestSuite *suite, const types::TestOptions *op
     }
     abi::host_resize(runs, 0);
     abi::host_resize(ended, 0);
-    abi::host_resize(reason.data, 0);
+    reason.release();
     if (label) {
         HostText summary = {0};
         TestNumber passed = test_number(counts[VERDICT_PASS]), failed = test_number(counts[VERDICT_FAIL]);
         TestNumber errors = test_number(counts[VERDICT_ERROR]);
         const char *values[] = {label, passed.text, failed.text, errors.text};
         test_format(&summary, "%s: %s passed, %s failed, %s errors\n", values);
-        abi::host_test_message(summary.data, summary.size);
+        abi::host_test_message(summary.buffer.data, summary.buffer.size);
         if (log)
-            log->append(summary.data, summary.size);
-        abi::host_resize(summary.data, 0);
+            log->append(summary.buffer.data, summary.buffer.size);
+        summary.release();
     }
     return counts[VERDICT_ERROR] ? 2 : counts[VERDICT_FAIL] ? 1 : 0;
 }

@@ -273,15 +273,9 @@ static void select_scalar(Promotion *p, const types::Function *f, ScalarSlot *sl
 
 static void numbered_name(char *name, const char *prefix, unsigned n)
 {
-    char digits[12];
-    unsigned cursor = sizeof digits;
-    digits[--cursor] = 0;
-    do {
-        digits[--cursor] = (char)('0' + n % 10);
-        n /= 10;
-    } while (n);
+    struct tb::TextDigits digits;
     abi::strcpy(name, prefix);
-    abi::strcat(name, digits + cursor);
+    abi::strcat(name, digits.unsigned_decimal(n));
 }
 
 static void add_scalar_parameters(Promotion *p, types::Function *f)

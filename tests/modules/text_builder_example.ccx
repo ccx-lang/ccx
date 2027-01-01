@@ -1,0 +1,18 @@
+module tests.text_builder_example;
+
+import runtime.text_builder as text;
+
+extern "C" int memcmp(const void *left, const void *right, unsigned long size);
+
+int main(void)
+{
+    const char expected[] = "value=-42, hex=002a";
+    char bytes[sizeof expected - 1];
+    struct text::TextBuilder output = {0};
+    output.data = bytes;
+    output.capacity = sizeof bytes;
+    if (!output.append("value=") || !output.append_signed(-42) ||
+        !output.append(", hex=") || !output.append_hex(42, 4))
+        return 1;
+    return output.size == sizeof bytes && !memcmp(bytes, expected, sizeof bytes) ? 42 : 2;
+}

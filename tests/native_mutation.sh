@@ -199,6 +199,12 @@ for manifest in tests/native/*.build; do
         tests/native/encoding.build) continue ;;
     esac
     whole=$(run_tests "$manifest" --mutate || true)
+    if [ "$manifest" = tests/native/text_builder.build ]; then
+        result=$whole
+        expect_rows '^Baseline: 5 passed, 0 failed, 0 errors$' \
+            '^Mutation score: 90% \(37 killed, 4 survived, 0 uncovered, 0 errors\)$' \
+            '^Mutation sites reached: 37/37$'
+    fi
     split=$(run_tests "$manifest" --mutate --mutation-batch-size="$size" || true)
     whole_rows=$(mutation_rows "$whole" | without_reasons)
     split_rows=$(mutation_rows "$split" | without_reasons)

@@ -11,7 +11,8 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 # Variables of an enclosing make, such as make quality, which runs these tests.
 MAKE_VARIABLES = ("MAKEFLAGS", "MFLAGS", "MAKELEVEL", "MAKEOVERRIDES")
-INTERFACES = ("src/location.ccx", "src/types.ccx", "src/abi.ccx", "targets/riscv64-linux-lp64.target")
+INTERFACES = ("src/location.ccx", "src/types.ccx", "src/abi.ccx", "runtime/text_builder.ccx",
+              "targets/riscv64-linux-lp64.target")
 
 
 class HostViewPartsTest(unittest.TestCase):

@@ -4,7 +4,7 @@ CPPFLAGS ?=
 WARNINGS = -std=c11 -Wall -Wextra -Wpedantic
 # The hosted CCX runtime binds these libc functions through an opaque stream type.
 HOST_LIBC = -fno-builtin-fopen -fno-builtin-fread -fno-builtin-fwrite
-HOST_RUNTIME = build/host.c build/host_platform.c build/bytes.c
+HOST_RUNTIME = build/host.c build/host_platform.c build/bytes.c build/text_builder.c
 ifeq ($(shell uname -s),Darwin)
 HOST_RUNTIME += build/host_darwin.c
 else
@@ -29,8 +29,9 @@ HOST_VIEW_REVISIONS = 747b8f0a460fcbb402876a39cccc1bb824595e5f \
 	04c7481dcb914028ac95e086691cb28d3a671728 132873d9c474ceb7c8096805977f7db380d9252c \
 	6c8eac769aac89308a195814a7deaced2116079b \
 	28b34e9ba2a41cc94f9c77eb1df380dce12c1ca4 \
-	64d1055d8ad5b756deecdcbbdc14d55b62040525
-HOST_MODULE_INTERFACES = src/location.ccx src/types.ccx src/abi.ccx targets/riscv64-linux-lp64.target
+	64d1055d8ad5b756deecdcbbdc14d55b62040525 \
+	66abf000ec40e9c308577823fa096305a1d3a2f4
+HOST_MODULE_INTERFACES = src/location.ccx src/types.ccx src/abi.ccx runtime/text_builder.ccx targets/riscv64-linux-lp64.target
 
 .PHONY: all check check-macos check-rv64-virt check-wasm quality performance coverage-native clean clean-reports
 .PRECIOUS: build/%.c.deps.h

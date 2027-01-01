@@ -4,23 +4,14 @@ typedef void (*AppendAttribute)(void *, const char *);
 
 static void write_unsigned(void *writer, AppendAttribute append, types::uint64_t value)
 {
-    char digits[24];
-    char *end = digits + sizeof digits;
-    *--end = 0;
-    do {
-        *--end = (char)('0' + value % 10);
-        value /= 10;
-    } while (value);
-    append(writer, end);
+    struct tb::TextDigits digits;
+    append(writer, digits.unsigned_decimal(value));
 }
 
 static void write_signed(void *writer, AppendAttribute append, types::uint64_t value)
 {
-    if ((types::int64_t)value < 0) {
-        append(writer, "-");
-        value = 0UL - value;
-    }
-    write_unsigned(writer, append, value);
+    struct tb::TextDigits digits;
+    append(writer, digits.signed_decimal((types::int64_t)value));
 }
 
 static void write_bytes(const types::MetaPool *pool, unsigned id, void *writer, AppendAttribute append,
