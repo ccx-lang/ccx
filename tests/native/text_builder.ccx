@@ -1,0 +1,139 @@
+module tests.text_builder;
+
+import runtime.text_builder as text;
+
+extern "C" void *memcpy(void *dest, const void *source, unsigned long size);
+extern "C" int memcmp(const void *left, const void *right, unsigned long size);
+extern "C" int strcmp(const char *left, const char *right);
+
+static char small[256], large[512];
+static unsigned long allocated;
+static unsigned allocations, releases;
+static int allocation_fails;
+
+static void *resize(void *old, unsigned long size)
+{
+    if (!size) {
+        ++releases;
+        allocated = 0;
+        return nullptr;
+    }
+    ++allocations;
+    if (allocation_fails)
+        return nullptr;
+    assert(size <= sizeof large);
+    char *next = size <= sizeof small ? small : large;
+    if (old && next != old)
+        memcpy(next, old, allocated);
+    allocated = size;
+    return next;
+}
+
+#test
+#mutate[module text, comparison, branch, return]
+void writes_into_a_fixed_buffer(void)
+{
+    char bytes[7] = "-------";
+    struct text::TextBuilder builder = {bytes, 0, 6, 0, nullptr};
+    assert(builder.append_bytes(nullptr, 0));
+    assert(builder.append(""));
+    assert(builder.size == 0);
+    assert(builder.append_bytes("A\0", 2));
+    assert(builder.append("BCDE"));
+    assert(builder.size == 6 && builder.capacity == 6);
+    assert(!builder.append("F"));
+    assert(builder.size == 6);
+    assert(!memcmp(bytes, "A\0BCDE-", sizeof bytes));
+    builder.release();
+    assert(!builder.data && builder.size == 0 && builder.capacity == 0);
+    assert(!memcmp(bytes, "A\0BCDE-", sizeof bytes));
+}
+
+#test
+#mutate[module text, comparison, branch, return]
+void grows_to_the_limit_and_preserves_contents(void)
+{
+    struct text::TextBuilder builder = {nullptr, 0, 0, 260, resize};
+    char input[256];
+    for (unsigned i = 0; i < sizeof input; ++i)
+        input[i] = (char)i;
+    assert(builder.append_bytes(input, sizeof input));
+    assert(allocations == 1 && allocated == 256);
+    assert(builder.append("done"));
+    assert(allocations == 2 && allocated == 260);
+    assert(builder.size == 260 && builder.capacity == 260);
+    assert(!memcmp(builder.data, input, sizeof input));
+    assert(!memcmp(builder.data + 256, "done", 4));
+    assert(!builder.append("!"));
+    assert(allocations == 2 && builder.size == 260);
+    builder.release();
+    builder.release();
+    assert(releases == 1 && !builder.data && builder.size == 0 && builder.capacity == 0);
+}
+
+#test
+#mutate[module text, comparison, branch, return]
+void rejects_a_failed_resize_or_size_overflow(void)
+{
+    struct text::TextBuilder builder = {nullptr, 0, 0, 16, resize};
+    allocation_fails = 1;
+    assert(!builder.append("blocked"));
+    assert(!builder.data && builder.size == 0 && builder.capacity == 0);
+    assert(allocations == 1);
+    allocation_fails = 0;
+    assert(builder.append("ok"));
+    assert(builder.capacity == 16);
+    builder.release();
+
+    struct text::TextBuilder grown = {nullptr, 0, 0, 0, resize};
+    unsigned before = allocations;
+    char input[256] = {0};
+    input[0] = 'A';
+    input[255] = 'B';
+    assert(grown.append_bytes(input, sizeof input));
+    allocation_fails = 1;
+    assert(!grown.append("!"));
+    assert(allocations == before + 2 && grown.size == 256 && grown.capacity == 256);
+    assert(grown.data[0] == 'A' && grown.data[255] == 'B');
+    allocation_fails = 0;
+    assert(grown.append("!"));
+    assert(allocations == before + 3 && grown.size == 257 && grown.capacity == 512);
+    assert(grown.data[0] == 'A' && grown.data[255] == 'B' && grown.data[256] == '!');
+    grown.release();
+
+    char value = 'X';
+    struct text::TextBuilder overflow = {&value, ~0UL, ~0UL, 0, nullptr};
+    assert(!overflow.append_bytes("!", 1));
+    assert(overflow.size == ~0UL && value == 'X');
+}
+
+#test
+#mutate[module text, comparison, branch, return]
+void formats_decimal_and_hexadecimal_without_allocating(void)
+{
+    struct text::TextDigits digits;
+    assert(!strcmp(digits.unsigned_decimal(0), "0"));
+    assert(!strcmp(digits.unsigned_decimal(18446744073709551615ULL), "18446744073709551615"));
+    assert(!strcmp(digits.signed_decimal(0), "0"));
+    assert(!strcmp(digits.signed_decimal(9223372036854775807LL), "9223372036854775807"));
+    assert(!strcmp(digits.signed_decimal(-9223372036854775807LL - 1), "-9223372036854775808"));
+    assert(!strcmp(digits.hexadecimal(0, 0), "0"));
+    assert(!strcmp(digits.hexadecimal(0xab, 4), "00ab"));
+    assert(!strcmp(digits.hexadecimal(0xffffffffffffffffULL, 1), "ffffffffffffffff"));
+    assert(!strcmp(digits.hexadecimal(1, 16), "0000000000000001"));
+    assert(!digits.hexadecimal(1, 17));
+
+    const char expected[] = "0:-42:002a";
+    char bytes[sizeof expected - 1];
+    struct text::TextBuilder builder = {bytes, 0, sizeof bytes, 0, nullptr};
+    assert(builder.append_unsigned(0));
+    assert(builder.append(":"));
+    assert(builder.append_signed(-42));
+    assert(builder.append_bytes(":", 1));
+    assert(builder.append_hex(42, 4));
+    assert(builder.size == sizeof bytes && !memcmp(bytes, expected, sizeof bytes));
+    assert(!builder.append_unsigned(5));
+    assert(!builder.append_signed(-5));
+    assert(!builder.append_hex(1, 17));
+    assert(builder.size == sizeof bytes && allocations == 0);
+}

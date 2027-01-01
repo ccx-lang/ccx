@@ -3,6 +3,7 @@ module ccx.mutate;
 import ccx.location as source;
 import ccx.types as types;
 import ccx.abi as abi;
+import runtime.text_builder as tb;
 
 /* How a candidate changes its operation inside the guarded copy. */
 enum {
@@ -46,19 +47,8 @@ static void text_put(char *out, const char *text)
 
 static void text_number(char *out, types::int64_t value)
 {
-    char digits[24], text[24];
-    types::uint64_t magnitude = value < 0 ? 0 - (types::uint64_t)value : (types::uint64_t)value;
-    unsigned n = 0, i = 0;
-    if (value < 0)
-        text[i++] = '-';
-    do {
-        digits[n++] = (char)('0' + magnitude % 10);
-        magnitude /= 10;
-    } while (magnitude);
-    while (n)
-        text[i++] = digits[--n];
-    text[i] = 0;
-    text_put(out, text);
+    struct tb::TextDigits digits;
+    text_put(out, digits.signed_decimal(value));
 }
 
 static int terminator(types::Kind kind)

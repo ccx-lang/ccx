@@ -15,8 +15,8 @@ typedef struct {
 
 static void mutation_message(MutationSummary *summary, const HostText *message)
 {
-    abi::host_test_message(message->data, message->size);
-    summary->report.append(message->data, message->size);
+    abi::host_test_message(message->buffer.data, message->buffer.size);
+    summary->report.append(message->buffer.data, message->buffer.size);
 }
 
 /* Describe a mutant and, when a test decided its result, which test and why. */
@@ -34,8 +34,8 @@ static void mutation_row(MutationSummary *summary, unsigned result, unsigned num
     if (decider)
         test_format(&row, result == RESULT_KILLED ? " by %s (%s)" : " in %s (%s)", values + 5);
     test_row(&summary->report, &row, elapsed, &detail, 1);
-    abi::host_resize(row.data, 0);
-    abi::host_resize(detail.data, 0);
+    row.release();
+    detail.release();
 }
 
 /* The lower bound of a derived time limit, and how much longer the confirming run may take. */
@@ -294,13 +294,13 @@ static void end_mutant_run(MutantSchedule *s, MutantJob *job)
     }
     run->verdict = test_verdict(s->suite, &s->suite->cases[job->test], &result, &reason);
     if (run->verdict != VERDICT_ERROR && !result.reach[mutant->site]) {
-        reason.size = 0;
+        reason.buffer.size = 0;
         test_literal(&reason, "the mutation site was not reached");
         run->verdict = VERDICT_ERROR;
     }
     run->timeout = result.status == TEST_TIMEOUT;
     run->elapsed = result.elapsed;
-    run->reason = reason.size ? (char *)test_text(&reason) : nullptr;
+    run->reason = reason.buffer.size ? (char *)test_text(&reason) : nullptr;
     run->handle = -1;
     release_outcome(&result);
 }
@@ -464,7 +464,7 @@ static int mutation_score(MutationSummary *result, unsigned minimum)
     test_format(&summary, "Mutation score: %s% (%s killed, %s survived, %s uncovered, %s errors)\n"
                           "Mutation sites reached: %s/%s\n", values);
     mutation_message(result, &summary);
-    abi::host_resize(summary.data, 0);
+    summary.release();
     return result->errors ? 2 : score < minimum ? 1 : 0;
 }
 
@@ -572,8 +572,8 @@ static void prepare_batch(BatchProgram *batch, unsigned index, const char *direc
 
 static void release_batch(BatchProgram *batch)
 {
-    abi::host_resize(batch->folder.data, 0);
-    abi::host_resize(batch->program.data, 0);
+    batch->folder.release();
+    batch->program.release();
     abi::memset(batch, 0, sizeof *batch);
 }
 
@@ -602,7 +602,7 @@ static int run_mutation_batches(const char *directory, const char *manifest, con
     values[0] = built_count.text;
     test_format(&count, "Mutation binaries: %s\n", values);
     mutation_message(&summary, &count);
-    abi::host_resize(count.data, 0);
+    count.release();
     values[0] = directory;
     test_format(&report, "%s/mutation.log", values);
     for (i = 0; i < suite->batch_count && !stopped; ++i) {
@@ -625,20 +625,20 @@ static int run_mutation_batches(const char *directory, const char *manifest, con
             test_literal(&header, "/suite)\n");
         }
         mutation_message(&summary, &header);
-        abi::host_resize(header.data, 0);
+        header.release();
         prepare_batch(&current, i, directory, suite, target, module, code, objects);
         name = test_text(&current.program) + abi::strlen(directory) + 1;
         abi::memset(baseline, 0, suite->count * sizeof *baseline);
         abi::memset(durations, 0, suite->count * sizeof *durations);
         begin = abi::host_monotonic_ns();
-        baseline_status = run_tests(suite, options, current.folder.data, current.program.data, baseline, durations,
+        baseline_status = run_tests(suite, options, current.folder.buffer.data, current.program.buffer.data, baseline, durations,
                                     first ? "Baseline" : nullptr, &summary.report);
         summary.baseline_time += abi::host_monotonic_ns() - begin;
         if (baseline_status && first) {
             HostText message = {0};
             test_literal(&message, "Mutation testing stopped: the baseline run did not pass\n");
             mutation_message(&summary, &message);
-            abi::host_resize(message.data, 0);
+            message.release();
             status = baseline_status;
             stopped = 1;
         } else if (baseline_status) {
@@ -650,7 +650,7 @@ static int run_mutation_batches(const char *directory, const char *manifest, con
             }
         } else {
             begin = abi::host_monotonic_ns();
-            run_mutants(suite, options, current.folder.data, current.program.data, baseline, durations, batch,
+            run_mutants(suite, options, current.folder.buffer.data, current.program.buffer.data, baseline, durations, batch,
                         &summary);
             summary.mutant_time += abi::host_monotonic_ns() - begin;
         }
@@ -660,7 +660,7 @@ static int run_mutation_batches(const char *directory, const char *manifest, con
         first = 0;
         /* Preserve completed rows before the next batch can fail to link. */
         if (!stopped && i + 1 < suite->batch_count)
-            abi::host_write(test_text(&report), summary.report.data, summary.report.size, 0);
+            abi::host_write(test_text(&report), summary.report.buffer.data, summary.report.buffer.size, 0);
     }
     abi::host_resize(baseline, 0);
     abi::host_resize(durations, 0);
@@ -683,9 +683,9 @@ static int run_mutation_batches(const char *directory, const char *manifest, con
     test_format(&summary.report, "Time: baseline %s ms, mutants %s ms with %s jobs, %s runs started ahead "
                                  "and not needed; %s runs retried after the derived timeout, %s of them "
                                  "finished\n", values);
-    abi::host_write(test_text(&report), summary.report.data, summary.report.size, 0);
-    abi::host_resize(report.data, 0);
-    abi::host_resize(summary.report.data, 0);
+    abi::host_write(test_text(&report), summary.report.buffer.data, summary.report.buffer.size, 0);
+    report.release();
+    summary.report.release();
     return status;
 }
 

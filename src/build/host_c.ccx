@@ -1,39 +1,29 @@
 module ccx.build;
 
 typedef struct HostText {
-    char *data;
-    types::size_t size, capacity;
+    struct tb::TextBuilder buffer;
 } HostText;
 
 impl HostText {
     void append(const char *bytes, types::size_t size)
     {
-        if (!size)
-            return;
-        if (size > 18446744073709551615UL - self->size)
+        if (!self->buffer.resize)
+            self->buffer.resize = abi::host_resize;
+        if (!self->buffer.append_bytes(bytes, size))
             abi::fail((source::Location){0}, "host C output exceeds size limit", nullptr);
-        if (self->size + size > self->capacity) {
-            types::size_t capacity = self->capacity <= 18446744073709551615UL / 2
-                                     ? 2 * self->capacity : self->capacity;
-            if (capacity < self->size + size)
-                capacity = self->size + size;
-            self->data = abi::host_resize(self->data, capacity);
-            self->capacity = capacity;
-        }
-        abi::memcpy(self->data + self->size, bytes, size);
-        self->size += size;
     }
 
     void decimal(types::uint64_t value)
     {
-        char digits[20];
-        unsigned size = 0;
-        do {
-            digits[size++] = (char)('0' + value % 10);
-            value /= 10;
-        } while (value);
-        while (size)
-            self->append(digits + --size, 1);
+        if (!self->buffer.resize)
+            self->buffer.resize = abi::host_resize;
+        if (!self->buffer.append_unsigned(value))
+            abi::fail((source::Location){0}, "host C output exceeds size limit", nullptr);
+    }
+
+    void release(void)
+    {
+        self->buffer.release();
     }
 
     void quoted(const char *path, source::Location loc)
@@ -152,7 +142,7 @@ static void host_prototype(HostText *text, const types::SourceModule *unit, cons
     abi::next(&signature);
     host_range(&declaration, unit, target, origin, &signature, edit->body, 0);
     declaration.append("", 1);
-    abi::projected_c_parser_init(&tokens, origin->path, declaration.data);
+    abi::projected_c_parser_init(&tokens, origin->path, declaration.buffer.data);
     /* Clang coverage uses physical source lines, even after a #line directive. */
     while (tokens.token_size) {
         text->append(tokens.token_start, tokens.token_size);
@@ -160,7 +150,7 @@ static void host_prototype(HostText *text, const types::SourceModule *unit, cons
         abi::next(&tokens);
     }
     text->append("; ", 2);
-    abi::host_resize(declaration.data, 0);
+    declaration.release();
 }
 
 static const char *host_token_spelling(const char *token)
@@ -310,14 +300,14 @@ impl ModuleBuild {
             header = abi::host_resize(nullptr, abi::strlen(output) + sizeof suffix);
             abi::strcpy(header, output);
             abi::strcat(header, suffix);
-            abi::host_write(header, declarations.data, declarations.size, 0);
-            abi::host_resize(declarations.data, 0);
+            abi::host_write(header, declarations.buffer.data, declarations.buffer.size, 0);
+            declarations.release();
             slash = abi::strrchr(header, '/');
             include = slash ? slash + 1 : header;
         }
         host_view(&text, entry ? entry : self->order[0], self->target, include, 0);
-        abi::host_write(output, text.data, text.size, 0);
-        abi::host_resize(text.data, 0);
+        abi::host_write(output, text.buffer.data, text.buffer.size, 0);
+        text.release();
         abi::host_resize(header, 0);
     }
 }
@@ -424,11 +414,9 @@ static void name_object_locals(types::Module *view)
         types::Global *global = &view->globals[i];
         if (generated_global(global)) {
             char name[sizeof "ccx.local.0000"] = "ccx.local.0000";
-            unsigned at = sizeof name - 1, n = count++;
-            do {
-                name[--at] = (char)('0' + n % 10);
-                n /= 10;
-            } while (n);
+            struct tb::TextDigits digits;
+            const char *number = digits.unsigned_decimal(count++);
+            abi::strcpy(name + sizeof name - 1 - abi::strlen(number), number);
             abi::strcpy(global->name, name);
         }
     }
@@ -518,11 +506,11 @@ impl BuildStats {
         stat_capacity(&report, "prototypes", self->frontend.prototypes);
         stat_capacity(&report, "functions", self->frontend.functions);
         stat_capacity(&report, "globals", self->frontend.globals);
-        report.append(self->passes.data, self->passes.size);
-        report.append(self->modules.data, self->modules.size);
-        abi::host_write(path, report.data, report.size, 0);
-        abi::host_resize(report.data, 0);
-        abi::host_resize(self->passes.data, 0);
-        abi::host_resize(self->modules.data, 0);
+        report.append(self->passes.buffer.data, self->passes.buffer.size);
+        report.append(self->modules.buffer.data, self->modules.buffer.size);
+        abi::host_write(path, report.buffer.data, report.buffer.size, 0);
+        report.release();
+        self->passes.release();
+        self->modules.release();
     }
 }

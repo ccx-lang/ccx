@@ -811,6 +811,7 @@ static void host_preamble(Text *text, const types::Target *target)
 extern "C" void ir_write_host_c(const types::Module *m, const types::Target *target, const char *path)
 {
     Text text = {0};
+    text.buffer.resize = abi::host_resize;
     HostIR writer = {&text, m, target, nullptr};
     host_preamble(&text, target);
     host_abi_layouts(&writer);
@@ -843,6 +844,6 @@ extern "C" void ir_write_host_c(const types::Module *m, const types::Target *tar
             host_body(&writer, m->functions[i], i);
             host_wrapper(&writer, m->functions[i], i);
         }
-    abi::host_write(path, text.data, text.size, 0);
-    abi::host_resize(text.data, 0);
+    abi::host_write(path, text.buffer.data, text.buffer.size, 0);
+    text.buffer.release();
 }

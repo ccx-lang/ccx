@@ -1,0 +1,137 @@
+module runtime.text_builder;
+
+extern "C" void *memcpy(void *dest, const void *source, unsigned long size);
+extern "C" unsigned long strlen(const char *text);
+
+/* The returned string borrows this record until the next conversion. */
+export struct TextDigits {
+    char bytes[24];
+};
+
+static char *decimal_digits(char *end, unsigned long long value)
+{
+    *--end = 0;
+    do {
+        *--end = (char)('0' + value % 10);
+        value /= 10;
+    } while (value);
+    return end;
+}
+
+impl TextDigits {
+    const char *unsigned_decimal(unsigned long long value)
+    {
+        return decimal_digits(self->bytes + sizeof self->bytes, value);
+    }
+
+    const char *signed_decimal(long long value)
+    {
+        unsigned long long magnitude = (unsigned long long)value;
+        if (value < 0)
+            magnitude = 0ULL - magnitude;
+        char *start = decimal_digits(self->bytes + sizeof self->bytes, magnitude);
+        if (value < 0)
+            *--start = '-';
+        return start;
+    }
+
+    /* Lowercase digits without a prefix. Width is a minimum from 0 to 16. */
+    const char *hexadecimal(unsigned long long value, unsigned width)
+    {
+        if (width > 16)
+            return nullptr;
+        static const char hex_digits[] = "0123456789abcdef";
+        char *end = self->bytes + sizeof self->bytes;
+        *--end = 0;
+        do {
+            *--end = hex_digits[value & 15];
+            value >>= 4;
+            if (width)
+                --width;
+        } while (value || width);
+        return end;
+    }
+}
+
+/* Initialize with an empty buffer and a realloc-style callback, or with borrowed
+   storage and a null callback. A zero limit permits growth up to ULONG_MAX.
+   A zero-sized resize releases owned storage. A failed resize preserves the old
+   allocation. A builder with owned storage has one owner. Appended input bytes
+   borrow separate storage for the duration of the call. Appends return zero on
+   overflow, a capacity or size limit, or allocation failure, leaving the builder
+   intact. The stored bytes do not include an implicit string terminator. */
+export struct TextBuilder {
+    char *data;
+    unsigned long size, capacity, limit;
+    void *(*resize)(void *old, unsigned long size);
+};
+
+impl TextBuilder {
+    int append_bytes(const void *bytes, unsigned long size)
+    {
+        if (!size)
+            return 1;
+        unsigned long limit = self->limit ? self->limit : ~0UL;
+        if (size > limit - self->size)
+            return 0;
+        unsigned long needed = self->size + size;
+        if (needed > self->capacity) {
+            if (!self->resize)
+                return 0;
+            unsigned long capacity = self->capacity;
+            if (!capacity)
+                capacity = 256;
+            else if (capacity > limit - capacity)
+                capacity = limit;
+            else
+                capacity *= 2;
+            if (capacity > limit)
+                capacity = limit;
+            if (capacity < needed)
+                capacity = needed;
+            char *data = self->resize(self->data, capacity);
+            if (!data)
+                return 0;
+            self->data = data;
+            self->capacity = capacity;
+        }
+        memcpy(self->data + self->size, bytes, size);
+        self->size = needed;
+        return 1;
+    }
+
+    int append(const char *text)
+    {
+        return self->append_bytes(text, strlen(text));
+    }
+
+    int append_unsigned(unsigned long long value)
+    {
+        struct TextDigits digits;
+        const char *start = digits.unsigned_decimal(value);
+        return self->append_bytes(start, (unsigned long)(digits.bytes + sizeof digits.bytes - 1 - start));
+    }
+
+    int append_signed(long long value)
+    {
+        struct TextDigits digits;
+        const char *start = digits.signed_decimal(value);
+        return self->append_bytes(start, (unsigned long)(digits.bytes + sizeof digits.bytes - 1 - start));
+    }
+
+    int append_hex(unsigned long long value, unsigned width)
+    {
+        struct TextDigits digits;
+        const char *start = digits.hexadecimal(value, width);
+        return start && self->append_bytes(start, (unsigned long)(digits.bytes + sizeof digits.bytes - 1 - start));
+    }
+
+    void release(void)
+    {
+        if (self->resize && self->data)
+            self->resize(self->data, 0);
+        self->data = nullptr;
+        self->size = 0;
+        self->capacity = 0;
+    }
+}
