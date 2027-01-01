@@ -57,8 +57,8 @@ impl TextDigits {
    storage and a null callback. A zero limit permits growth up to ULONG_MAX.
    A zero-sized resize releases owned storage. A failed resize preserves the old
    allocation. A builder with owned storage has one owner. Appended input bytes
-   borrow separate storage for the duration of the call. Appends return zero on
-   overflow, a capacity or size limit, or allocation failure, leaving the builder
+   borrow separate storage for the duration of the call. Appends return false on
+   overflow, a capacity or size limit, invalid width, or allocation failure, leaving the builder
    intact. The stored bytes do not include an implicit string terminator. */
 export struct TextBuilder {
     char *data;
@@ -67,17 +67,17 @@ export struct TextBuilder {
 };
 
 impl TextBuilder {
-    int append_bytes(const void *bytes, unsigned long size)
+    bool append_bytes(const void *bytes, unsigned long size)
     {
         if (!size)
-            return 1;
+            return true;
         unsigned long limit = self->limit ? self->limit : ~0UL;
         if (size > limit - self->size)
-            return 0;
+            return false;
         unsigned long needed = self->size + size;
         if (needed > self->capacity) {
             if (!self->resize)
-                return 0;
+                return false;
             unsigned long capacity = self->capacity;
             if (!capacity)
                 capacity = 256;
@@ -91,35 +91,36 @@ impl TextBuilder {
                 capacity = needed;
             char *data = self->resize(self->data, capacity);
             if (!data)
-                return 0;
+                return false;
             self->data = data;
             self->capacity = capacity;
         }
         memcpy(self->data + self->size, bytes, size);
         self->size = needed;
-        return 1;
+        return true;
     }
 
-    int append(const char *text)
+    /* text points to a NUL-terminated string. */
+    bool append(const char *text)
     {
         return self->append_bytes(text, strlen(text));
     }
 
-    int append_unsigned(unsigned long long value)
+    bool append_unsigned(unsigned long long value)
     {
         struct TextDigits digits;
         const char *start = digits.unsigned_decimal(value);
         return self->append_bytes(start, (unsigned long)(digits.bytes + sizeof digits.bytes - 1 - start));
     }
 
-    int append_signed(long long value)
+    bool append_signed(long long value)
     {
         struct TextDigits digits;
         const char *start = digits.signed_decimal(value);
         return self->append_bytes(start, (unsigned long)(digits.bytes + sizeof digits.bytes - 1 - start));
     }
 
-    int append_hex(unsigned long long value, unsigned width)
+    bool append_hex(unsigned long long value, unsigned width)
     {
         struct TextDigits digits;
         const char *start = digits.hexadecimal(value, width);

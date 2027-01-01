@@ -137,3 +137,33 @@ void formats_decimal_and_hexadecimal_without_allocating(void)
     assert(!builder.append_hex(1, 17));
     assert(builder.size == sizeof bytes && allocations == 0);
 }
+
+#test
+#mutate[module text, comparison, branch, return]
+void fits_a_large_append_and_reuses_a_released_builder(void)
+{
+    char input[301];
+    for (unsigned i = 0; i < sizeof input; ++i)
+        input[i] = (char)i;
+    struct text::TextBuilder builder = {0};
+    builder.limit = 305;
+    builder.resize = resize;
+    assert(builder.append_bytes(input, sizeof input - 1));
+    assert(allocated == sizeof input - 1 && builder.capacity == allocated);
+    assert(!memcmp(builder.data, input, sizeof input - 1));
+    assert(builder.append_bytes(nullptr, 0));
+    assert(!builder.append_hex(1, 17) && allocations == 1);
+    builder.release();
+    assert(builder.append("again"));
+    assert(builder.size == 5 && !memcmp(builder.data, "again", 5));
+    assert(!builder.append_bytes(input, sizeof input) && builder.size == 5);
+    builder.release();
+
+    char bytes[8] = "-------";
+    struct text::TextBuilder fixed = {0};
+    fixed.data = bytes;
+    fixed.capacity = sizeof bytes;
+    fixed.limit = 4;
+    assert(fixed.append("1234") && !fixed.append("5"));
+    assert(fixed.size == 4 && bytes[4] == '-');
+}

@@ -201,7 +201,7 @@ for manifest in tests/native/*.build; do
     whole=$(run_tests "$manifest" --mutate || true)
     if [ "$manifest" = tests/native/text_builder.build ]; then
         result=$whole
-        expect_rows '^Baseline: 4 passed, 0 failed, 0 errors$' \
+        expect_rows '^Baseline: 5 passed, 0 failed, 0 errors$' \
             '^Mutation score: 90% \(37 killed, 4 survived, 0 uncovered, 0 errors\)$' \
             '^Mutation sites reached: 37/37$'
     fi
