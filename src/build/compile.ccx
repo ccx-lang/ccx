@@ -1,10 +1,10 @@
 module ccx.build;
 
 impl ModuleBuild {
-    unsigned emit_objects(const types::Module *ir,
+    unsigned emit_objects(types::Module *ir,
                           const types::ModuleOwnership *owners, types::Code *code,
-                          BuildImages *objects, const types::ModuleCache *cache, BuildStats *stats,
-                          types::MetaMap *source_map) const
+                          BuildImages *objects, types::ModuleCache *cache, BuildStats *stats,
+                          types::MetaMap *source_map)
     {
         types::Module *view = abi::host_resize(nullptr, sizeof *view);
         types::IRSymbolIndex index = {0};
@@ -317,9 +317,9 @@ static int check_source_usage(const Manifest *manifest, const types::SourceModul
     return rejected;
 }
 
-static unsigned compile_modules(const Manifest *m, const types::Target *t, types::Module *ir, types::Code *code,
+static unsigned compile_modules(Manifest *m, const types::Target *t, types::Module *ir, types::Code *code,
                                 BuildImages *objects, types::BuildFormat format, const char *output,
-                                const types::ModuleCache *cache, BuildStats *stats, types::Coverage *coverage,
+                                types::ModuleCache *cache, BuildStats *stats, types::Coverage *coverage,
                                 types::Optimization optimization, types::TestSuite *tests)
 {
     types::SourceModule *entry = nullptr;
@@ -412,7 +412,7 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
     if (objects->maps || cache->profile_samples || cache->alignment_requests)
         abi::ir_meta_register_source_keys(ir);
     if (stats->enabled) {
-        const types::IRProfile profile = {record_ir_pass, &stats->passes, record_ir_analysis, abi::host_monotonic_ns};
+        types::IRProfile profile = {record_ir_pass, &stats->passes, record_ir_analysis, abi::host_monotonic_ns};
         stats->source_analysis = abi::host_monotonic_ns() - begin;
         abi::ir_prepare_source_profiled(ir, t, prepare, &owners, &profile);
     } else {

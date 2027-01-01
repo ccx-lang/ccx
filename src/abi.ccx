@@ -13,7 +13,7 @@ export extern "C" void host_failure_status(int status);
    program has START_TIMEOUT_MS to write its first record there and TIMEOUT_MS from then on;
    without one TIMEOUT_MS counts from the start of the process. Returns a handle below
    types::MAX_TEST_JOBS, or -1 when the process could not be created. */
-export extern "C" int host_start_test(char **arguments, char **environment, unsigned start_timeout_ms,
+export extern "C" int host_start_test(char **arguments, const char *const *environment, unsigned start_timeout_ms,
                                        unsigned timeout_ms, const char *outcome_path, const char *output_path,
                                        const char *error_path);
 /* Wait for any started test to end and return its handle with its wait status, -1 when waiting
@@ -93,7 +93,7 @@ export extern "C" types::MetaPool *ir_meta_module_pool(types::Module *module);
 export extern "C" void ir_meta_mark_cold_block(types::Module *module, types::Block *block);
 export extern "C" unsigned ir_meta_new_anchor(types::MetaPool *pool, types::MetaEntity entity, source::Location loc);
 export extern "C" unsigned ir_meta_origin_node(const types::MetaPool *pool, unsigned owner);
-export extern "C" void ir_inline_origins_project(const types::Module *source, types::Module *image, unsigned first);
+export extern "C" void ir_inline_origins_project(types::Module *source, types::Module *image, unsigned first);
 export extern "C" void ir_inline_origins_write(const types::Module *image, types::SourceModule *unit);
 export extern "C" int ir_inline_origins_valid(const unsigned char *data, types::size_t size,
                                                 const unsigned char *body, types::size_t body_size);
@@ -109,7 +109,7 @@ export extern "C" void ir_meta_read_profile(types::Module *m, const char *path, 
 export extern "C" void ir_meta_load_profile(types::Module *m, types::MetaBuffer *samples,
                                            const char *path, const char *target, int align);
 /* Bind the table once after the final IR rewrite. Sample strings belong to m->attributes. */
-export extern "C" void ir_meta_use_profile(types::Module *m, const types::MetaBuffer *samples, int align);
+export extern "C" void ir_meta_use_profile(types::Module *m, types::MetaBuffer *samples, int align);
 export extern "C" int ir_meta_visit_profile(types::MetaPool *pool, const types::MetaBuffer *samples,
                                            const char *path, void *context,
                                            void (*visit)(void *, const unsigned char *, unsigned, unsigned, types::uint64_t));
@@ -147,7 +147,7 @@ export extern "C" int ir_meta_bind_loop(types::MetaPool *pool, types::Block *hea
 export extern "C" void ir_meta_detach_loop(types::MetaPool *pool, unsigned owner);
 export extern "C" unsigned ir_meta_loop_count(const types::MetaPool *pool, unsigned owner, types::LoopTransform kind);
 export extern "C" void ir_meta_count_loop_transform(types::MetaPool *pool, types::Block *header, types::LoopTransform kind);
-export extern "C" int ir_meta_locate(const types::Module *module, unsigned id, types::MetaLocation *location);
+export extern "C" int ir_meta_locate(types::Module *module, unsigned id, types::MetaLocation *location);
 export extern "C" unsigned ir_meta_source_construct(types::MetaPool *pool, const char *kind, unsigned parent,
                                                     source::Location loc);
 export extern "C" void ir_meta_attach_source(types::MetaPool *pool, unsigned owner, unsigned node, source::Location loc);
@@ -179,7 +179,7 @@ export extern "C" void ir_write_attachments(const types::MetaTextOutput *text, u
                                             void *writer, void (*append)(void *, const char *));
 export extern "C" int ir_function(const types::Module *m, const char *name);
 /* Build a fresh index. Release entries with host_resize. */
-export extern "C" void ir_index_symbols(types::IRSymbolIndex *index, const types::Module *m);
+export extern "C" void ir_index_symbols(types::IRSymbolIndex *index, types::Module *m);
 /* Index appended symbols. Keep the indexed prefixes intact while entries are retained. */
 export extern "C" void ir_extend_symbol_index(types::IRSymbolIndex *index);
 /* Entries last until the index is extended or released. IDs are one-based, with zero for a miss. */
@@ -188,21 +188,23 @@ export extern "C" int ir_global(const types::Module *m, const char *name);
 /* Operand indices beyond the inline prefix are valid only for calls. */
 export extern "C" const types::Value *ir_argument(const types::Operation *op, unsigned index);
 export extern "C" types::Value *ir_argument_ref(types::Operation *op, unsigned index);
+export extern "C" const types::OperationInputs *ir_read_operation_inputs(types::OperationInputs *storage,
+                                                  const types::Function *f, const types::Operation *op);
 export extern "C" void ir_operation_inputs(types::OperationInputs *inputs, const types::Function *f,
                                             types::Operation *op);
 export extern "C" void ir_parse(types::Module *m, types::Parser *p);
 export extern "C" void ir_reserve_definitions(types::Function *f, unsigned count, source::Location loc);
 export extern "C" void ir_validate(types::Module *m);
 export extern "C" void ir_process(types::Module *m, const types::Target *target,
-                    const types::IRPass *passes, unsigned count);
+                    types::IRPass *passes, unsigned count);
 export extern "C" void ir_process_profiled(types::Module *m, const types::Target *target,
-                   const types::IRPass *passes, unsigned count, const types::IRProfile *profile);
+                   types::IRPass *passes, unsigned count, types::IRProfile *profile);
 export extern "C" void ir_prepare(types::Module *m, const types::Target *target, types::Optimization strategy);
 export extern "C" void ir_prepare_source(types::Module *m, const types::Target *target, types::Optimization strategy,
                                           const types::ModuleOwnership *owners);
 export extern "C" void ir_prepare_source_profiled(types::Module *m, const types::Target *target,
-                 types::Optimization strategy, const types::ModuleOwnership *owners, const types::IRProfile *profile);
-export extern "C" void inline_export_image(const types::Module *m, const types::Target *target,
+                 types::Optimization strategy, const types::ModuleOwnership *owners, types::IRProfile *profile);
+export extern "C" void inline_export_image(types::Module *m, const types::Target *target,
                                              types::SourceModule *unit, const types::uint16_t *ids, unsigned count, unsigned first);
 export extern "C" int ir_value(const types::Function *f, const char *name);
 export extern "C" int memcmp(const void *a, const void *b, types::size_t size);
@@ -269,7 +271,7 @@ export extern "C" int code_loop_alignment_preserves_relocations(const types::Tar
 export extern "C" int code_address_addend_fits(types::uint64_t address, types::int64_t addend);
 export extern "C" void compile_elf_alignment_plan(types::Code *code, types::Module *module,
                                   const types::Target *target, types::MetaMap *map, unsigned **heads);
-export extern "C" int code_apply_loop_alignment(types::Code *code, const types::Module *module,
+export extern "C" int code_apply_loop_alignment(types::Code *code, types::Module *module,
                                   const types::Target *target, types::MetaMap *map, unsigned *heads);
 /* Use distinct map objects for instruction ranges. Both refer to module->attributes.
    code and the module's emitted offsets describe the last generated version. */
@@ -299,7 +301,7 @@ export extern "C" void elf_link_images(const types::Target *target, types::Modul
 export extern "C" void elf_link_alignment_files(const char *output, const types::Target *target, types::Module *symbols,
                                          types::Code *code, const char *const *paths, unsigned count);
 export extern "C" unsigned char *elf_link_aligned_image(const types::Target *target, types::Module *symbols,
-                      types::Code *code, const types::ObjectImage *images, const types::ElfObjectAlternative *alternatives,
+                      types::Code *code, types::ObjectImage *images, types::ElfObjectAlternative *alternatives,
                       unsigned count, types::size_t *size, types::LinkedText *text, int *aligned);
 export extern "C" unsigned char *elf_bare_image(const types::Target *target, types::Module *symbols, types::Code *code,
                                  const types::ObjectImage *images, unsigned count, const types::ElfOptions *options,
@@ -373,12 +375,12 @@ export extern "C" int c_character_constant(types::Parser *p, int signed_char);
 export extern "C" unsigned c_literal_byte(const unsigned char **input, const unsigned char *end, source::Location loc);
 export extern "C" types::uint64_t c_number(types::Parser *p, unsigned long_size, int *is_unsigned, int *is_long);
 export extern "C" void c_parse_modules(types::Module *m, const types::Target *t, types::SourceModule *const *order, unsigned count,
-                     const types::SourceModule *entry, types::ModuleOwnership *owners, const types::ModuleCache *cache,
+                     const types::SourceModule *entry, types::ModuleOwnership *owners, types::ModuleCache *cache,
                      int host_c, types::Coverage *coverage, types::TestSuite *tests, types::FrontendUsage *usage);
 export extern "C" void coverage_begin(types::Coverage *coverage, const types::Target *target);
 export extern "C" void coverage_executable(const char *output, const char *map, const types::Target *target,
                      types::Module *module, types::Code *code, types::Coverage *coverage, const char *source_path, int debug_symbols);
-export extern "C" int module_cache_read(const types::ModuleCache *cache, const types::Target *target, types::SourceModule *unit,
+export extern "C" int module_cache_read(types::ModuleCache *cache, const types::Target *target, types::SourceModule *unit,
                     const types::SourceModule *entry);
 export extern "C" void c_parser_init(types::Parser *p, const char *path, const types::CSource *source);
 export extern "C" void module_parser_init(types::Parser *p, const char *path, const types::CSource *source);

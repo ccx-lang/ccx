@@ -31,7 +31,10 @@ static void array_to_pointer(Frontend *c, Expr *e)
 {
     if (e->lvalue == HEAP_ELEMENT)
         abi::fail(e->value.loc, "heap array element cannot decay to a pointer", nullptr);
+    CType projected = c->host_c ? projected_type(*e) : e->type;
     e->type = pointer(c, array_element(c, e->type));
+    if (c->host_c)
+        *e = with_projected_type(*e, pointer(c, array_element(c, projected)));
     e->lvalue = 0;
 }
 
@@ -173,16 +176,19 @@ static types::Value load(Frontend *c, Expr e, source::Location loc)
     else if (kind(c, e.type) == C_SHORT || kind(c, e.type) == C_USHORT)
         abi::strcpy(op->name, kind(c, e.type) == C_SHORT ? "i16s" : "i16u");
     op->args[0] = e.value;
-    if (!(e.flags & BORROW_SLOT))
+    if (!(e.flags & BORROW_SLOT) && !c->function.heap)
         return c->result(op, t);
     types::Value result = c->result(op, t);
-    release_borrow(c, e.flags, loc);
+    if (c->function.heap && kind(c, e.type) == C_POINTER)
+        heap_project(c, result, e.value);
+    if (e.flags & BORROW_SLOT)
+        release_borrow(c, e.flags, loc);
     return result;
 }
 
 static void store(Frontend *c, Expr dest, types::Value value, source::Location loc)
 {
-    if (dest.lvalue == HEAP_ELEMENT && c->function.heap)
+    if (c->function.heap && (dest.lvalue == HEAP_ELEMENT || (dest.flags & EXPR_THROUGH_POINTER)))
         heap_use(c, dest, HEAP_REQUIRE_MUTABLE, loc);
     types::Operation *op = c->append(loc, types::STORE);
     layout(c, dest.type, &op->alignment, loc);
@@ -216,7 +222,7 @@ static Expr field_object(Frontend *c, Expr parent, const Member *m, source::Loca
         t = qualification(c, t, c->types[t].qualified | c->types[parent.type].qualified);
     Expr result = {t, pointer_add(c, parent.value, integer(loc, m->offset), loc),
                    parent.lvalue, 0, parent.borrow_root, parent.flags & ~EXPR_VALUE_FLAGS};
-    if (parent.lvalue == HEAP_ELEMENT && c->function.heap)
+    if (c->function.heap)
         heap_project(c, result.value, parent.value);
     return result;
 }
@@ -230,8 +236,12 @@ static Expr indexed_object(Frontend *c, Expr element, unsigned i, source::Locati
 
 static Expr array_object(Frontend *c, Expr parent, unsigned i, source::Location loc)
 {
-    Expr first = {array_element(c, parent.type), parent.value, parent.lvalue, 0, 0, 0};
-    return indexed_object(c, first, i, loc);
+    Expr first = {array_element(c, parent.type), parent.value, parent.lvalue, 0, 0,
+                  parent.flags & EXPR_THROUGH_POINTER};
+    Expr result = indexed_object(c, first, i, loc);
+    if (c->function.heap)
+        heap_project(c, result.value, parent.value);
+    return result;
 }
 
 static int integer_type(Frontend *c, CType t)
@@ -280,18 +290,26 @@ static CType common_pointer(Frontend *c, CType left, CType right, int relational
         (!relational || (kind(c, a) != C_VOID && kind(c, a) != C_FUNCTION)))
         return pointer(c, qualification(c, plain_a, qualified));
     if (!relational && (kind(c, a) == C_VOID || kind(c, b) == C_VOID) &&
-        kind(c, a) != C_FUNCTION && kind(c, b) != C_FUNCTION)
+        kind(c, a) != C_FUNCTION && kind(c, b) != C_FUNCTION) {
+        qualified = c->types[array_base_element(c, a)].qualified |
+                    c->types[array_base_element(c, b)].qualified;
         return pointer(c, qualification(c, scalar(c, C_VOID), qualified));
+    }
+    if (!relational || (kind(c, a) != C_VOID && kind(c, b) != C_VOID &&
+                        kind(c, a) != C_FUNCTION && kind(c, b) != C_FUNCTION)) {
+        if (pointer_qualification_conversion(c, left, right) == 1)
+            return qualification(c, left, 0);
+        if (pointer_qualification_conversion(c, right, left) == 1)
+            return qualification(c, right, 0);
+    }
+    check_function_pointer_const(c, left, right, loc);
     fail_operand_types(c, loc, "incompatible pointer operands", left, right, nullptr);
 }
 
 static int pointer_assignable(Frontend *c, CType dest, CType from, source::Location loc)
 {
-    CType a = pointed(c, from, loc), b = pointed(c, dest, loc);
-    return !(c->types[a].qualified & ~c->types[b].qualified) &&
-           (qualification(c, a, 0) == qualification(c, b, 0) ||
-            (kind(c, a) == C_VOID && kind(c, b) != C_FUNCTION) ||
-            (kind(c, b) == C_VOID && kind(c, a) != C_FUNCTION));
+    (void)loc;
+    return pointer_qualification_conversion(c, dest, from) == 1;
 }
 
 static types::Value heap_condition(Frontend *c, Expr owner, source::Location loc);
@@ -301,8 +319,11 @@ static types::Value convert(Frontend *c, Expr expr, CType dest, source::Location
     expr = decay(c, expr);
     CType from = qualification(c, expr.type, 0);
     dest = qualification(c, dest, 0);
-    if (from == dest)
+    if (from == dest) {
+        if (c->host_c && kind(c, dest) == C_POINTER)
+            check_projected_conversion(c, dest, projected_type(expr));
         return load(c, expr, loc);
+    }
     if (kind(c, dest) == C_BOOL && heap_kind(kind(c, from)))
         return heap_condition(c, expr, loc);
     if (kind(c, dest) == C_BOOL)
@@ -340,13 +361,23 @@ static types::Value convert(Frontend *c, Expr expr, CType dest, source::Location
         return v;
     }
     if (kind(c, dest) == C_POINTER && kind(c, from) == C_POINTER &&
-        pointer_assignable(c, dest, from, loc))
+        pointer_assignable(c, dest, from, loc)) {
+        if (c->host_c)
+            check_projected_conversion(c, dest, projected_type(expr));
         return load(c, expr, loc);
+    }
     if (kind(c, dest) == C_POINTER && null_constant(c, expr))
         return expr.value;
     if (kind(c, dest) == C_POINTER && kind(c, from) == C_POINTER) {
-        int discarded = c->types[pointed(c, from, loc)].qualified &
-                        ~c->types[pointed(c, dest, loc)].qualified;
+        check_function_pointer_const(c, dest, from, loc);
+        if ((expr.flags & EXPR_READONLY_FIELD) && pointer_qualification_conversion(c, dest, from) < 0)
+            fail_readonly_conversion(c, expr, dest, loc);
+        CType source_target = pointed(c, from, loc), dest_target = pointed(c, dest, loc);
+        if (kind(c, source_target) == C_VOID || kind(c, dest_target) == C_VOID) {
+            source_target = array_base_element(c, source_target);
+            dest_target = array_base_element(c, dest_target);
+        }
+        int discarded = c->types[source_target].qualified & ~c->types[dest_target].qualified;
         if (discarded & QUAL_CONST)
             abi::fail(loc, "discarded const qualifier", nullptr);
         if (discarded & QUAL_VOLATILE)
@@ -355,9 +386,14 @@ static types::Value convert(Frontend *c, Expr expr, CType dest, source::Location
     fail_conversion_types(c, loc, dest, from);
 }
 
+static void set_coverage_form(Expr *expr, int flags)
+{
+    expr->coverage_form = (expr->coverage_form & ~EXPR_COVERAGE_MASK) | flags;
+}
+
 static Expr coverage_form(Expr expr, int flags)
 {
-    expr.coverage_form = flags;
+    set_coverage_form(&expr, flags);
     return expr;
 }
 
@@ -399,7 +435,7 @@ static int coverage_division(const types::Operation *op, types::int64_t a, types
 static int fold_scalar_operands(const types::Operation *op, types::int64_t lhs, types::int64_t rhs,
                                 types::int64_t *answer)
 {
-    types::Operation folded = *op;
+    types::Operation folded = *(types::Operation *)op;
     folded.args[0].name[0] = folded.args[1].name[0] = 0;
     folded.args[0].data.integer = lhs;
     folded.args[1].data.integer = rhs;
@@ -638,7 +674,7 @@ static types::Value call_argument(Frontend *c, Expr actual, CType type, source::
     if (qualification(c, actual.type, 0) != qualification(c, type, 0) || !actual.value.name[0])
         abi::fail(loc, "by-value argument requires a compatible structure", nullptr);
     if (actual.lvalue == HEAP_ELEMENT || actual.lvalue == HEAP_VIEW || volatile_object(c, actual.type)) {
-        Expr temp = temporary_aggregate(c, qualification(c, type, 0), loc);
+        Expr temp = temporary_aggregate(c, type, loc);
         copy_object(c, temp, actual, loc);
         return temp.value;
     }
@@ -660,8 +696,11 @@ static Expr call(Frontend *c, const Prototype *sig, const char *symbol, const Ex
     types::Byval layout = {0};
     Expr dest;
     types::Type t;
-    if (receiver)
+    if (receiver) {
+        if (c->function.heap && heap_tracking(c) && writable_pointer_target(c, sig->args[0]))
+            heap_use(c, *receiver, HEAP_REQUIRE_MUTABLE, loc);
         args[a++] = convert(c, *receiver, sig->args[0], loc);
+    }
     abi::expect(p, "(");
     if (!abi::take(p, ")")) {
         do {
@@ -692,7 +731,15 @@ static Expr call(Frontend *c, const Prototype *sig, const char *symbol, const Ex
                     ++c->control.argument_borrows[borrowed[a] - 1];
                 args[a] = view.value;
             } else {
+                source::Location argument_loc = p->loc;
                 actual = assignment(c);
+                if (parameter_kind == C_RECORD)
+                    check_readonly_copy(c, actual, parameter, argument_loc);
+                if (c->function.heap && heap_tracking(c) &&
+                    (writable_pointer_target(c, parameter) ||
+                     (parameter_kind == C_RECORD && !(c->types[parameter].qualified & QUAL_CONST) &&
+                      contains_writable_pointer(c, parameter))))
+                    heap_use(c, actual, HEAP_REQUIRE_MUTABLE, argument_loc);
                 args[a] = call_argument(c, actual, parameter, loc);
             }
             a++;

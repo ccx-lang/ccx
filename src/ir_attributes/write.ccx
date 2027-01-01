@@ -343,7 +343,7 @@ static unsigned profile_lower_bound(const types::MetaPool *pool, const types::Me
     return first;
 }
 
-static ProfileSample *profile_sample(const types::MetaPool *pool, const types::MetaBuffer *samples,
+static ProfileSample *profile_sample(const types::MetaPool *pool, types::MetaBuffer *samples,
                                      const ProfileSample *key)
 {
     ProfileSample *rows = samples->data;
@@ -400,7 +400,7 @@ static void read_profile_samples(types::MetaPool *pool, types::MetaBuffer *sampl
     abi::host_resize(contents, 0);
 }
 
-static void bind_profile_blocks(types::Module *m, const types::MetaBuffer *samples, int align)
+static void bind_profile_blocks(types::Module *m, types::MetaBuffer *samples, int align)
 {
     types::MetaPool *pool = m->attributes;
     for (unsigned i = 0; i < m->count; ++i) {
@@ -439,7 +439,7 @@ extern "C" void ir_meta_load_profile(types::Module *m, types::MetaBuffer *sample
     read_profile_samples(module_pool(m), samples, path, target, align);
 }
 
-extern "C" void ir_meta_use_profile(types::Module *m, const types::MetaBuffer *samples, int align)
+extern "C" void ir_meta_use_profile(types::Module *m, types::MetaBuffer *samples, int align)
 {
     source::Location loc = {0};
     types::MetaPool *pool = m->attributes;

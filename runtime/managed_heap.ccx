@@ -153,10 +153,12 @@ static int grow(struct Table *table)
     return 1;
 }
 
-static struct Slot *lookup(const struct Table *table, Handle handle)
+/* Lookup only checks allocation metadata. Owning operations may update the
+   returned slot when they pass a writable table. */
+static const struct Slot *lookup(const struct Table *table, Handle handle)
 {
     unsigned id = (unsigned)handle;
-    struct Slot *slot;
+    const struct Slot *slot;
 
     if (!id || id > table->used)
         return nullptr;
@@ -248,10 +250,11 @@ export Result allocate_fields(struct Table *table, Size count, unsigned stride,
     return allocate_storage(table, count, stride, nullptr, fields, out, clear);
 }
 
-/* The compiler uses at() only while it holds or borrows an owning reference. */
+/* Resolving a slot leaves the handle table unchanged. The compiler checks
+   access to the returned element against the type of the held or borrowed reference. */
 export void *at(const struct Table *table, Handle handle, Size index)
 {
-    struct Slot *slot = lookup(table, handle);
+    const struct Slot *slot = lookup(table, handle);
 
     if (!slot || index >= slot->count)
         return nullptr;
@@ -260,13 +263,13 @@ export void *at(const struct Table *table, Handle handle, Size index)
 
 export Size length(const struct Table *table, Handle handle)
 {
-    struct Slot *slot = lookup(table, handle);
+    const struct Slot *slot = lookup(table, handle);
     return slot ? slot->count : 0;
 }
 
 export Size stride(const struct Table *table, Handle handle)
 {
-    struct Slot *slot = lookup(table, handle);
+    const struct Slot *slot = lookup(table, handle);
     return slot ? slot->extent.stride : 0;
 }
 
@@ -354,7 +357,7 @@ static void shrink_tail(struct Table *table)
 
 export RetainResult retain(struct Table *table, Handle handle)
 {
-    struct Slot *slot = lookup(table, handle);
+    struct Slot *slot = (struct Slot *)lookup(table, handle);
     if (!slot)
         return UNAVAILABLE;
     if (slot->strong == ~0u)
@@ -432,7 +435,7 @@ static void destroy_fields(struct Table *table, unsigned id, struct Slot *slot)
                 Handle handle = *owner;
                 if (!handle)
                     continue;
-                struct Slot *child = lookup(table, handle);
+                struct Slot *child = (struct Slot *)lookup(table, handle);
                 if (!child)
                     unreachable();
                 if (!take_owner(child, owner))
@@ -477,7 +480,7 @@ export int release(struct Table *table, Handle *owner)
 
     if (!handle)
         return 1;
-    slot = lookup(table, handle);
+    slot = (struct Slot *)lookup(table, handle);
     if (!slot)
         return 0;
     if (take_owner(slot, owner)) {

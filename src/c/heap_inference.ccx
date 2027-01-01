@@ -195,14 +195,8 @@ static void heap_use(Frontend *c, Expr source, int effect, source::Location loc)
     state->uses[state->use_count++] = (HeapUse){origin, c->function.id, effect, loc};
 }
 
-static void heap_infer_binding(Frontend *c, Expr dest, Expr source, int field, source::Location loc)
+static void heap_connect_sources(Frontend *c, unsigned destination, unsigned origin)
 {
-    if (!heap_tracking(c) || heap_readonly(c, dest.type))
-        return;
-    heap_use(c, source, field ? HEAP_REQUIRE_MUTABLE : HEAP_MUTABLE_BINDING, loc);
-    if (field)
-        return;
-    unsigned destination = heap_slot_source(c, dest, 0), origin = heap_origin(c, source.value);
     if (!origin || origin == destination)
         return;
     HeapInference *state = c->function.heap;
@@ -211,6 +205,24 @@ static void heap_infer_binding(Frontend *c, Expr dest, Expr source, int field, s
         state->edges = abi::host_resize(state->edges, state->edge_capacity * sizeof *state->edges);
     }
     state->edges[state->edge_count++] = (HeapSourceEdge){destination, origin};
+}
+
+static void heap_join_source(Frontend *c, Expr dest, Expr source)
+{
+    if (heap_tracking(c)) {
+        unsigned destination = heap_slot_source(c, dest, 0);
+        heap_connect_sources(c, destination, heap_origin(c, source.value));
+    }
+}
+
+static void heap_infer_binding(Frontend *c, Expr dest, Expr source, int field, source::Location loc)
+{
+    if (!heap_tracking(c) || heap_readonly(c, dest.type))
+        return;
+    heap_use(c, source, field ? HEAP_REQUIRE_MUTABLE : HEAP_MUTABLE_BINDING, loc);
+    /* A later assignment can give an earlier read a source through a backedge. */
+    if (!field)
+        heap_join_source(c, dest, source);
 }
 
 static void heap_infer_span(Frontend *c, CType type, Expr source, source::Location loc)
@@ -244,7 +256,7 @@ static unsigned heap_call_argument(Frontend *c, unsigned call, unsigned callee, 
 
 static void heap_call_result(Frontend *c, unsigned call, Expr result)
 {
-    if (heap_inferred_parameter(c, result.type)) {
+    if (heap_inferred_parameter(c, result.type) || writable_pointer_target(c, result.type)) {
         HeapInference *state = c->function.heap;
         unsigned origin = heap_new_source(state, 0);
         state->calls[call - 1].result = origin;
@@ -436,6 +448,21 @@ static void heap_finish_inference(Frontend *c)
     state->edge_count = 0;
     state->use_count = 0;
     state->call_count = 0;
+}
+
+static void heap_infer_pointer_binding(Frontend *c, Expr dest, Expr source, int nested, source::Location loc)
+{
+    if (!heap_tracking(c))
+        return;
+    if (kind(c, dest.type) == C_RECORD) {
+        if (!(c->types[dest.type].qualified & QUAL_CONST) && contains_writable_pointer(c, dest.type))
+            heap_use(c, source, HEAP_REQUIRE_MUTABLE, loc);
+    } else if (writable_pointer_target(c, dest.type)) {
+        unsigned root = local_object(c, dest);
+        int field = nested || (dest.flags & EXPR_THROUGH_POINTER) || !root ||
+                    c->locals[root - 1].object.type != dest.type;
+        heap_infer_binding(c, dest, source, field, loc);
+    }
 }
 
 static void heap_free_inference(Frontend *c)

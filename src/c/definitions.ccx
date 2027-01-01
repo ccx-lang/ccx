@@ -210,8 +210,11 @@ static int static_address(Frontend *c, CType type, const types::Global *object,
         unsigned align, size = layout(c, pointed(c, from, loc), &align, index_loc);
         addend = signed_bits(index.low * size);
     }
-    if (!pointer_assignable(c, type, from, loc))
+    if (!pointer_assignable(c, type, from, loc)) {
+        check_function_pointer_const(c, type, from, loc);
         abi::fail(loc, "incompatible static pointer initializer", symbol);
+    }
+    check_projected_conversion(c, type, from);
     usage_reference(c, symbol);
     abi::ir_data_relocation(c->module, loc, object->name, (unsigned)(bytes - object->initial), symbol, addend);
     return 1;

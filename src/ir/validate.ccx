@@ -67,7 +67,7 @@ static void validate_blocks(const types::Function *f, const char *pass)
     }
 }
 
-static types::IRSymbol *symbol_entry(const types::IRSymbolIndex *symbols, const char *name)
+static types::IRSymbol *symbol_entry(types::IRSymbolIndex *symbols, const char *name)
 {
     const types::Module *m = symbols->module;
     unsigned hash = 2166136261U;
@@ -114,7 +114,7 @@ extern "C" void ir_extend_symbol_index(types::IRSymbolIndex *symbols)
     symbols->globals = m->global_count;
 }
 
-extern "C" void ir_index_symbols(types::IRSymbolIndex *symbols, const types::Module *m)
+extern "C" void ir_index_symbols(types::IRSymbolIndex *symbols, types::Module *m)
 {
     *symbols = (types::IRSymbolIndex){0};
     symbols->module = m;
@@ -123,7 +123,8 @@ extern "C" void ir_index_symbols(types::IRSymbolIndex *symbols, const types::Mod
 
 extern "C" const types::IRSymbol *ir_find_symbol(const types::IRSymbolIndex *symbols, const char *name)
 {
-    return symbol_entry(symbols, name);
+    /* Looking up a symbol leaves the index and entries unmodified. */
+    return symbol_entry((types::IRSymbolIndex *)symbols, name);
 }
 
 static void check_managed_load(const types::Function *f, const types::Operation *op, const char *pass)
@@ -197,7 +198,7 @@ static void validate(const types::IRSymbolIndex *symbols, types::Function *f, De
                 if (!op->size || !op->alignment || (op->alignment & (op->alignment - 1)))
                     invalid_ir(pass, op->loc, "invalid stack object size or alignment", nullptr);
             } else if (op->kind == types::ADDRESS) {
-                const types::IRSymbol *symbol = symbol_entry(symbols, op->name);
+                const types::IRSymbol *symbol = ir_find_symbol(symbols, op->name);
                 int object = (int)symbol->object - 1;
                 int function = (int)symbol->function - 1;
                 if (object < 0 && function < 0)
@@ -233,7 +234,7 @@ static void validate(const types::IRSymbolIndex *symbols, types::Function *f, De
                 }
                 check_value(f, names, &dom, b, i, &op->args[0], input, pass);
             } else if (ir_machine_kind(op->kind) == types::CALL) {
-                int id = (int)symbol_entry(symbols, op->name)->function - 1;
+                int id = (int)ir_find_symbol(symbols, op->name)->function - 1;
                 const types::Function *callee;
                 if (id < 0)
                     invalid_ir(pass, op->loc, "undefined function", op->name);

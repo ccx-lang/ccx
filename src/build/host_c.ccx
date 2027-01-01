@@ -235,7 +235,7 @@ static void host_range(HostText *text, const types::SourceModule *unit, const ty
     text->append(start, (types::size_t)(end - start));
 }
 
-static void host_view(HostText *text, const types::SourceModule *unit, const types::Target *target,
+static void host_view(HostText *text, types::SourceModule *unit, const types::Target *target,
                       const char *include)
 {
     types::Parser first = unit->body;
@@ -265,7 +265,7 @@ static void host_view(HostText *text, const types::SourceModule *unit, const typ
 }
 
 impl ModuleBuild {
-    void write_host_views(const types::SourceModule *entry, const char *output) const
+    void write_host_views(types::SourceModule *entry, const char *output)
     {
         HostText text = {0};
         char *header = nullptr;
@@ -279,7 +279,7 @@ impl ModuleBuild {
                 abi::fail((source::Location){0}, "host C output requires an entry module for imported interfaces",
                           nullptr);
             for (i = 0; i < self->count; ++i) {
-                const types::SourceModule *unit = self->order[i];
+                types::SourceModule *unit = self->order[i];
                 if (unit == entry)
                     continue;
                 if (unit->defines_symbols)
@@ -320,7 +320,7 @@ static int generated_global(const types::Global *global)
                                 !abi::strncmp(global->name, "ccx.static.", 11));
 }
 
-static void insert_function(types::Module *view, const types::Function *function, int declared)
+static void insert_function(types::Module *view, types::Function *function, int declared)
 {
     unsigned at = view->count;
     types::Function *copy = abi::ir_append_function(view, function->loc);
@@ -333,7 +333,7 @@ static void insert_function(types::Module *view, const types::Function *function
     view->functions[at] = copy;
 }
 
-static void insert_global(types::Module *view, const types::Global *global, int declared)
+static void insert_global(types::Module *view, types::Global *global, int declared)
 {
     unsigned at = view->global_count++;
     while (at && abi::strcmp(global->name, view->globals[at - 1].name) < 0) {
@@ -344,10 +344,10 @@ static void insert_global(types::Module *view, const types::Global *global, int 
     view->globals[at].declared = declared;
 }
 
-static int object_view(types::Module *view, const types::IRSymbolIndex *index,
+static int object_view(types::Module *view, types::IRSymbolIndex *index,
                        const types::ModuleOwnership *owners, unsigned unit)
 {
-    const types::Module *ir = index->module;
+    types::Module *ir = index->module;
     ObjectSymbols symbols = {0};
     unsigned i;
     int has_definitions = 0;

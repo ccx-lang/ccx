@@ -560,8 +560,16 @@ static void statement_body(Frontend *c)
                 v = heap_return(c, result, type, loc);
             else if (managed_record(c, type))
                 v = managed_record_return(c, result, type, loc);
-            else
+            else {
+                if (kind(c, type) == C_RECORD) {
+                    check_readonly_copy(c, result, type, loc);
+                    if (!(c->types[type].qualified & QUAL_CONST) && contains_writable_pointer(c, type))
+                        heap_use(c, result, HEAP_REQUIRE_MUTABLE, loc);
+                } else if (writable_pointer_target(c, type)) {
+                    heap_use(c, result, HEAP_RETURN_SOURCE, loc);
+                }
                 v = call_argument(c, result, type, loc);
+            }
         }
         abi::expect(p, ";");
         if (c->block < 0)

@@ -286,6 +286,7 @@ void rejects_an_overaligned_frame_slot(void)
 
 #test
 #mutate[resolve_exports, comparison, branch]
+#mutate[local_function_symbol, arithmetic, comparison, branch]
 void resolves_public_and_private_exports_without_touching_extra_slots(void)
 {
     static types::Module module;
@@ -301,7 +302,19 @@ void resolves_public_and_private_exports_without_touching_extra_slots(void)
     private.count = 2;
     private.matches[0] = 2;
     private.matches[1] = 1;
-    abi::strcpy(private.names[1], "ccx.wasm.local.0000.0000");
+    char name[types::NAME_SIZE];
+    local_name(name, 1, local_function_symbol(2047));
+    assert(!abi::strcmp(name, "ccx.wasm.local.0001.07ff"));
+    local_name(name, 1, LOCAL_GLOBAL_BASE);
+    assert(!abi::strcmp(name, "ccx.wasm.local.0001.0800"));
+    local_name(name, 1, LOCAL_GLOBAL_BASE + types::MAX_GLOBALS - 1);
+    assert(!abi::strcmp(name, "ccx.wasm.local.0001.197f"));
+    local_name(name, 1, local_function_symbol(2048));
+    assert(!abi::strcmp(name, "ccx.wasm.local.0001.1980"));
+    local_name(name, 1, local_function_symbol(types::MAX_FUNCS - 1));
+    assert(!abi::strcmp(name, "ccx.wasm.local.0001.1a7f"));
+    local_name(private.names[1], 0, local_function_symbol(0));
+    assert(!abi::strcmp(private.names[1], "ccx.wasm.local.0000.0000"));
     resolve_exports(resolved, &private, &module);
     assert(!abi::strcmp(resolved[0].symbol, "shared"));
     assert(!abi::strcmp(resolved[1].symbol, private.names[1]));

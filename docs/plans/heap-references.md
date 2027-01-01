@@ -10,16 +10,7 @@
 
 ## 语法一览
 
-这里集中列出已确定的写法，细节和依据见后面各节。「来源」为「补充」的由主管提出，实现中发现更简单的做法时可以调整，其余由维护者确定。
-
-受管引用的现行规则见[受管堆与借用](../reference/language.md#受管堆与借用)。以下写法待实现。
-
-**形参与 `const`**
-
-| 写法 | 含义 | 来源 | Issue |
-| --- | --- | --- | --- |
-| `p->next->value = 1`，`p` 是 `const T *` | 报错，裸指针字段规则相同 | 维护者 | [#218](https://github.com/ccx-lang/ccx/issues/218) |
-| `T *const p` | 与 C 相同，只限制指针变量本身 | 补充 | [#218](https://github.com/ccx-lang/ccx/issues/218) |
+堆引用和只读指针字段的写法见[语言参考](../reference/language.md#受管堆与借用)。
 
 ## 目标
 
@@ -37,29 +28,4 @@
 
 ## `const` 向下传递
 
-受管引用的只读传播见[受管堆设计](../design/managed-heap.md#堆形参与只读引用)。裸指针字段的后续规则由 [#218](https://github.com/ccx-lang/ccx/issues/218) 实现。
-
-经只读结构体路径读取的裸指针字段（包括数组中的指针字段）只能用来读取其目标。只读指针不能传给 `T *` 形参。
-
-从未写 `const` 的堆形参经裸指针字段取得的指针，也计入该形参的两项推断结论。以 `node.item` 为例，写入 `node.item->value`、把 `node.item` 传给 `T *` 形参、把它存入局部指针变量以外的非 `const T *` 位置，或对来自 `node` 的局部指针变量取地址，都要求 `node` 可修改。返回 `node.item` 时结果跟随实参。这些用法随 [#218](https://github.com/ccx-lang/ccx/issues/218) 一起实现。
-
-```c
-struct Item { struct Item *next; int value; };
-void update(struct Item *item);
-
-void read_next(const struct Item *p)
-{
-    p->next->value = 1;              // 报错
-    struct Item *q = p->next;        // 报错
-    const struct Item *r = p->next;  // 合法
-    update(r);                      // 报错
-}
-```
-
-带可修改指针字段的结构体从只读路径按值复制、传参或返回时，接收方须带 `const`。`T *const p` 仍只限制指针变量，`T *const *q` 和 `span const IntPtr` 同理。传播发生在经只读路径读取结构体字段时。
-
-多级指针转换须从内到外各层都加 `const`。`T **` 可以转为 `const T *const *`，不能转为 `const T **`，否则能借它把只读指针存进可修改的位置。裸指针仍可显式转换去掉 `const`，用于和 C 库配合。经 `void *` 中转多级指针或经联合体读写指针的转换沿用 C 的规则。裸指针形参按其声明检查，不做堆形参的推断。
-
-**现状。** `p` 为 `const struct Item *` 时，`p->value = 1` 报错，`p->next->value = 1` 和 `struct Item *q = p->next;` 仍能编译。
-
-裸指针的规则会让现有代码报错。[#218](https://github.com/ccx-lang/ccx/issues/218) 先统计编译器、运行时、测试和示例中的数量，再决定怎样迁移。
+结构体字段的只读传播和多级指针的转换规则见[语言参考](../reference/language.md#受管堆与借用)。含可修改指针的结构体按值传递或返回时，顶层 `const` 属于函数类型和 ABI 标识。函数声明与定义的 `const` 必须一致，函数指针的隐式转换同样要求一致。堆形参的来源与推断契约见[受管堆设计](../design/managed-heap.md#堆形参与只读引用)。

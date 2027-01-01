@@ -847,10 +847,10 @@ static int plan_bound_loop(BoundLoop *plan, const types::Function *f, const type
             /* In the cleaned CFG, escaping values must be available even on
                the zero-trip exit from the header. Pass them through that exit. */
             for (unsigned i = block->first; i < block->end; ++i) {
-                types::OperationInputs inputs;
-                abi::ir_operation_inputs(&inputs, f, &f->op[i]);
-                for (unsigned j = 0; j < inputs.count; ++j) {
-                    const types::Value *value = inputs.values[j];
+                types::OperationInputs storage;
+                const types::OperationInputs *inputs = abi::ir_read_operation_inputs(&storage, f, &f->op[i]);
+                for (unsigned j = 0; j < inputs->count; ++j) {
+                    const types::Value *value = inputs->values[j];
                     if (!value->name[0])
                         continue;
                     unsigned id = (unsigned)abi::ir_value(f, value->name);

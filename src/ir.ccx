@@ -287,6 +287,15 @@ extern "C" void ir_operation_inputs(types::OperationInputs *inputs, const types:
             inputs->values[inputs->count++] = &op->payload.edges[e].args[i];
 }
 
+/* The gatherer records operand addresses without writing through them.
+   Expose the list through a const view so the input operation stays read-only. */
+extern "C" const types::OperationInputs *ir_read_operation_inputs(types::OperationInputs *storage,
+                                                const types::Function *f, const types::Operation *op)
+{
+    ir_operation_inputs(storage, f, (types::Operation *)op);
+    return storage;
+}
+
 extern "C" unsigned ir_define_fresh(types::Function *f, source::Location loc, const char *id,
                                     types::Type t, int block, int order)
 {
@@ -429,7 +438,7 @@ extern "C" void ir_copy_edge(types::OperandPool *pool, types::Edge *out, const t
         args = (types::Value *)take_operands(pool, source->argc * sizeof *args);
         abi::memcpy(args, source->args, source->argc * sizeof *args);
     }
-    *out = *source;
+    *out = *(types::Edge *)source;
     out->args = args;
 }
 

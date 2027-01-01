@@ -111,7 +111,7 @@ typedef struct {
 /* How many mutants ahead of its chain a run may start. */
 enum { MUTANT_LOOKAHEAD = 64 };
 
-static MutantRun *mutant_run(const MutantVerdict *verdict, unsigned test)
+static MutantRun *mutant_run(MutantVerdict *verdict, unsigned test)
 {
     MutantRun *run = verdict->runs;
     while (run && run->test != test)
@@ -190,6 +190,12 @@ static void resolve_chain(MutantSchedule *s, unsigned *head)
     }
 }
 
+static const MutantRun *read_mutant_run(const MutantVerdict *verdict, unsigned test)
+{
+    /* Traversing the run list leaves the verdict and its runs untouched. */
+    return mutant_run((MutantVerdict *)verdict, test);
+}
+
 /* Find the first run of the chain at HEAD that has not started, assuming that each run in
    progress decides its mutant without changing which test runs first. Returns how many mutants
    ahead of HEAD the run lies, or -1 when there is none within the lookahead. */
@@ -207,7 +213,7 @@ static int next_mutant_run(const MutantSchedule *s, unsigned head, unsigned *mut
             const MutantRun *run;
             if (j < 0)
                 continue;
-            run = mutant_run(&s->verdicts[current], (unsigned)j);
+            run = read_mutant_run(&s->verdicts[current], (unsigned)j);
             if (!run) {
                 *mutant = current;
                 *test = (unsigned)j;
@@ -548,7 +554,7 @@ typedef struct {
 
 /* Link the program of mutation batch INDEX into its folder, a subdirectory when there are several
    batches. */
-static void prepare_batch(BatchProgram *batch, unsigned index, const char *directory, const types::TestSuite *suite,
+static void prepare_batch(BatchProgram *batch, unsigned index, const char *directory, types::TestSuite *suite,
                           const types::Target *target, types::Module *module, types::Code *code,
                           types::ObjectImage objects[2])
 {
@@ -573,7 +579,7 @@ static void release_batch(BatchProgram *batch)
 
 static int run_mutation_batches(const char *directory, const char *manifest, const char *target_path,
                                 const types::Target *target, types::Module *module, types::Code *code,
-                                const types::TestSuite *suite, const types::TestOptions *options,
+                                types::TestSuite *suite, const types::TestOptions *options,
                                 types::ObjectImage objects[2])
 {
     unsigned char **baseline = abi::host_resize(nullptr, suite->count * sizeof *baseline);

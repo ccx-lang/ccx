@@ -558,7 +558,7 @@ static long test_signal_mask(unsigned long *saved, int block)
 /* Runs in the forked child: start a process group for the test and its descendants, take input
    from /dev/null and send output to the files the parent opened, then execute the program. */
 #attr[noreturn]
-static void exec_test(char **arguments, char **environment, long output, long errors,
+static void exec_test(char **arguments, const char *const *environment, long output, long errors,
                       unsigned long *signal_mask)
 {
     const char *file = arguments[0], *end = file;
@@ -579,7 +579,7 @@ static void exec_test(char **arguments, char **environment, long output, long er
     } else {
         const char *dirs = "/usr/bin:/bin";
         size_t length = strlen(file);
-        for (char **entry = environment; *entry; ++entry)
+        for (const char *const *entry = environment; *entry; ++entry)
             if (!strncmp(*entry, "PATH=", 5)) {
                 dirs = *entry + 5;
                 break;
@@ -632,7 +632,7 @@ static void close_test_output(long fd, const char *path)
 /* Returns the handle of the started test, or -1 when it could not be started. The paths stay in
    use until host_wait_test returns the handle. The output files are closed on exec, so each test
    keeps only its own. */
-extern "C" int host_start_test(char **arguments, char **environment, unsigned start_timeout_ms,
+extern "C" int host_start_test(char **arguments, const char *const *environment, unsigned start_timeout_ms,
                                unsigned timeout_ms, const char *outcome_path, const char *output_path,
                                const char *error_path)
 {

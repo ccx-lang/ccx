@@ -225,10 +225,10 @@ static unsigned select_stack_slots(const types::Function *f, unsigned *locations
         for (unsigned i = block->first; i < block->end; ++i) {
             while (check < f->check_count && f->checks[check].before == i)
                 mark_stack_use(f, last, &f->checks[check++].value, b, i + 1);
-            types::OperationInputs inputs;
-            abi::ir_operation_inputs(&inputs, f, &f->op[i]);
-            for (unsigned a = 0; a < inputs.count; ++a)
-                mark_stack_use(f, last, inputs.values[a], b, i + 1);
+            types::OperationInputs storage;
+            const types::OperationInputs *inputs = abi::ir_read_operation_inputs(&storage, f, &f->op[i]);
+            for (unsigned a = 0; a < inputs->count; ++a)
+                mark_stack_use(f, last, inputs->values[a], b, i + 1);
         }
     }
 
@@ -316,18 +316,18 @@ static int measure_intervals(const types::Function *f, const types::Target *targ
         for (unsigned e = 0; e < live->count; ++e)
             live->successors[e] = term->payload.edges[e].block - 1;
         for (unsigned i = block->first; i < block->end; ++i) {
-            types::Operation *op = &f->op[i];
-            types::OperationInputs inputs;
+            const types::Operation *op = &f->op[i];
+            types::OperationInputs storage;
             int copy_result = op->return_layout.size && !abi::code_byval_indirect(target, op->return_layout);
-            abi::ir_operation_inputs(&inputs, f, op);
-            for (unsigned a = 0; a < inputs.count; ++a) {
-                if (!inputs.values[a]->name[0])
+            const types::OperationInputs *inputs = abi::ir_read_operation_inputs(&storage, f, op);
+            for (unsigned a = 0; a < inputs->count; ++a) {
+                if (!inputs->values[a]->name[0])
                     continue;
-                unsigned id = (unsigned)inputs.values[a]->data.definition - 1;
+                unsigned id = (unsigned)inputs->values[a]->data.definition - 1;
                 if (stack_object(f, id))
                     continue;
                 /* The caller copies a register return through this address after the call. */
-                int after_call = copy_result && inputs.values[a] == &op->payload.call.destination;
+                int after_call = copy_result && inputs->values[a] == &op->payload.call.destination;
                 ++intervals[id].uses;
                 extend_interval(&intervals[id], 4 * i + (after_call ? 3 : 1));
                 if (after_call || (live->last_call && defined_before_call(&f->def[id], b, live->last_call)))

@@ -378,7 +378,7 @@ void enumerates_call_and_control_operands_in_use_order(void)
 {
     types::OperationInputs inputs;
     validate(model);
-    const types::Function *main = function("main");
+    types::Function *main = function("main");
     types::Operation *op = &main->op[12];
     abi::ir_operation_inputs(&inputs, main, op);
     assert(inputs.count == 5 && inputs.values[0] == &op->payload.call.destination);
@@ -396,7 +396,7 @@ void enumerates_call_and_control_operands_in_use_order(void)
     assert(inputs.count == 2 && inputs.values[0] == &op->payload.edges[0].args[0]);
     assert(inputs.values[1] == &op->payload.edges[0].args[1]);
 
-    const types::Function *helper = function("helper");
+    types::Function *helper = function("helper");
     abi::ir_operation_inputs(&inputs, helper, &helper->op[0]);
     assert(inputs.count == 0);
     abi::ir_free_module(&module);
@@ -404,7 +404,7 @@ void enumerates_call_and_control_operands_in_use_order(void)
     check_module("func @same(%cond: i32, %callee: ptr, %dest: ptr) -> i32 {\nentry:\n"
                  "  icall byval(16, 8) %dest, %callee(i32 7)\n"
                  "  cbr i32 %cond, done(41), done(42)\ndone(%value: i32):\n  ret %value\n}\n");
-    const types::Function *same = function("same");
+    types::Function *same = function("same");
     op = &same->op[0];
     abi::ir_operation_inputs(&inputs, same, op);
     assert(inputs.count == 3 && inputs.values[0] == &op->payload.call.callee);
@@ -680,7 +680,7 @@ static void exchange_parameters(types::Module *ir, const types::Target *machine,
 void rebinds_named_operands_after_definition_table_changes(void)
 {
     static_assert(sizeof(types::ValueData) == sizeof(types::int64_t));
-    const types::IRPass pass = {"exchange-parameters", exchange_parameters, nullptr};
+    types::IRPass pass = {"exchange-parameters", exchange_parameters, nullptr};
     parse("ir 1\ntarget riscv64-linux-lp64\n"
           "func @test(%cond: i32, %rhs: i64) -> i64 {\nentry:\n"
           "  cbr i32 %cond, join(%rhs), join(-9223372036854775808)\n"
@@ -705,7 +705,7 @@ static void rename_operand_to_missing_value(types::Module *ir, const types::Targ
 #mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
 void rejects_undefined_name_despite_a_previously_bound_operand(void)
 {
-    const types::IRPass pass = {"rename operand", rename_operand_to_missing_value, nullptr};
+    types::IRPass pass = {"rename operand", rename_operand_to_missing_value, nullptr};
     parse("ir 1\ntarget riscv64-linux-lp64\n"
           "func @test(%original: i32) -> i32 {\nentry:\n  ret %original\n}\n");
     abi::ir_process(&module, &target, &pass, 1);
@@ -739,7 +739,7 @@ void runs_passes_in_order(void)
                               {"third", edit_return, &edits[2]}};
     parse("ir 1\ntarget riscv64-linux-lp64\nfunc @main() -> i32 {\nentry:\n  ret 40\n}\n");
     types::uint64_t window[] = {abi::host_monotonic_ns(), 0};
-    const types::IRProfile profile = {record_validation, window, nullptr, abi::host_monotonic_ns};
+    types::IRProfile profile = {record_validation, window, nullptr, abi::host_monotonic_ns};
     abi::ir_process_profiled(&module, &target, passes, 2, &profile);
     assert(window[1] == 3);
     assert(module.functions[0]->op[0].args[0].data.integer == 42);
@@ -753,7 +753,7 @@ void runs_passes_in_order(void)
 #mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
 void rejects_invalid_ir_after_pass(void)
 {
-    const types::IRPass pass = {"break-return", break_return, 0};
+    types::IRPass pass = {"break-return", break_return, 0};
     parse("ir 1\ntarget riscv64-linux-lp64\nfunc @main() -> i32 {\nentry:\n  ret 40\n}\n");
     abi::ir_process(&module, &target, &pass, 1);
 }
@@ -764,7 +764,7 @@ void rejects_invalid_ir_after_pass(void)
 void rejects_invalid_ir_before_passes(void)
 {
     ReturnEdit edit = {2147483648, 0};
-    const types::IRPass pass = {"repair", edit_return, &edit};
+    types::IRPass pass = {"repair", edit_return, &edit};
     parse("ir 1\ntarget riscv64-linux-lp64\nfunc @main() -> i32 {\nentry:\n  ret 2147483648\n}\n");
     abi::ir_process(&module, &target, &pass, 1);
 }
@@ -785,7 +785,7 @@ static void rename_symbols(types::Module *m, const types::Target *machine, void 
 #mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
 void resolves_renamed_functions_and_data_after_a_pass(void)
 {
-    const types::IRPass pass = {"rename-symbols", rename_symbols, nullptr};
+    types::IRPass pass = {"rename-symbols", rename_symbols, nullptr};
     parse("ir 1\ntarget riscv64-linux-lp64\n"
           "global @original_data data 8, 8;\nreloc @original_data, 0, @original_function;\n"
           "extern @original_function(%loc: ptr) -> i32;\nfunc @caller() -> i32 {\nentry:\n"
@@ -1033,7 +1033,7 @@ static void check_copied_operands(const types::Function *f)
 {
     types::Function owner = {0};
     types::OperandPool *pool = &owner.operand_pool;
-    types::Operation copy = f->op[0];
+    types::Operation copy = *(types::Operation *)&f->op[0];
     abi::ir_copy_operands(pool, &copy);
     assert(!copy.payload.call.arg_layout && copy.payload.call.tail != f->op[0].payload.call.tail);
     assert(pool->used == (types::MAX_ARGS - types::IR_INLINE_ARGS) * sizeof(types::Value));
@@ -1041,7 +1041,7 @@ static void check_copied_operands(const types::Function *f)
         assert(abi::ir_argument(&copy, a)->data.integer == 10 + a);
 
     const types::Operation *indirect = &f->op[1];
-    copy = *indirect;
+    copy = *(types::Operation *)indirect;
     abi::ir_copy_operands(pool, &copy);
     assert(copy.payload.call.arg_layout[30].narrow == types::ARG_I16U);
     assert(copy.payload.call.arg_layout[31].byval.size == 8);
@@ -1052,7 +1052,7 @@ static void check_copied_operands(const types::Function *f)
     assert(abi::ir_argument(&copy, 30)->data.integer == 456 && abi::ir_argument(indirect, 30)->data.integer == 123);
     assert(indirect->payload.call.arg_layout[31].byval.size == 8);
 
-    copy = f->op[2];
+    copy = *(types::Operation *)&f->op[2];
     abi::ir_copy_operands(pool, &copy);
     for (unsigned e = 0; e < 2; ++e) {
         assert(copy.payload.edges[e].args != f->op[2].payload.edges[e].args);
@@ -1111,7 +1111,7 @@ void preserves_wide_call_and_branch_operands_in_compact_storage(void)
     put("):\n  ret %a31\n}\n");
 
     validate(large);
-    const types::Function *f = function("dispatch");
+    types::Function *f = function("dispatch");
     types::OperationInputs inputs;
     abi::ir_operation_inputs(&inputs, f, &f->op[0]);
     assert(inputs.count == types::MAX_ARGS && inputs.values[1] == &f->op[0].args[1]);
@@ -1448,7 +1448,7 @@ static void move_definition_outside_function(types::Module *ir, const types::Tar
 #mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
 void rejects_reachable_use_of_definition_moved_outside_blocks(void)
 {
-    const types::IRPass pass = {"move definition", move_definition_outside_function, nullptr};
+    types::IRPass pass = {"move definition", move_definition_outside_function, nullptr};
     parse("ir 1\ntarget riscv64-linux-lp64\nfunc @moved_definition() -> i32 {\nentry:\n"
           "  %value = add.wrap.i32 40, 2\n  br use\nuse:\n  ret %value\n}\n");
     abi::ir_process(&module, &target, &pass, 1);
@@ -1507,7 +1507,7 @@ void grows_and_rebuilds_indexed_definition_names(void)
     indexed_names_body("second");
     put("  ret %value39\n}\n");
     parse(large);
-    const types::IRPass pass = {"exchange parameters", exchange_indexed_parameters, nullptr};
+    types::IRPass pass = {"exchange parameters", exchange_indexed_parameters, nullptr};
     abi::ir_process(&module, &target, &pass, 1);
     const types::Function *first = function("first"), *second = function("second");
     assert(first->op[39].args[0].data.definition == 2 && first->op[39].args[1].data.definition == 1);
@@ -1567,7 +1567,7 @@ static void duplicate_block(types::Module *m, const types::Target *target, void 
 void rejects_duplicate_block_from_pass(void)
 {
     parse("ir 1\ntarget riscv64-linux-lp64\nfunc @branch() -> void {\nentry:\n  br done\nleft:\n  ret\ndone:\n  ret\n}\n");
-    const types::IRPass pass = {"duplicate block", duplicate_block, 0};
+    types::IRPass pass = {"duplicate block", duplicate_block, 0};
     abi::ir_process(&module, 0, &pass, 1);
 }
 

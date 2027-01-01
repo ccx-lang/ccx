@@ -380,17 +380,28 @@ reject 'IR data layout does not match target' --emit=exe --wasm-export=sum=sum "
 if [ "$mode" = '--compile-only' ]; then
     exit 0
 fi
+function_limit=$(awk '$1 == "capacity" && $2 == "functions" { print $4; exit }' "$tmp/large.stats")
+global_limit=$(awk '$1 == "capacity" && $2 == "globals" { print $4; exit }' "$tmp/large.stats")
+test "$function_limit" -ge 4
+test "$global_limit" -gt 0
+
 {
     sed -n '1,3p' tests/wasm/memory_encoding.ir
-    awk 'BEGIN { for (i = 0; i < 2048; ++i) printf "extern @f%d() -> i32;\n", i }'
+    awk -v limit="$function_limit" 'BEGIN { for (i = 0; i < limit; ++i) printf "extern @f%d() -> i32;\n", i }'
 } > "$tmp/function-limit.o"
 reject 'too many linked WebAssembly functions' --target=wasm32-none --emit=exe \
     --wasm-export=offset=offset "$tmp/function-limit.o" "$tmp/provider.o"
+# Each object defines two functions, bringing the linked total to the limit.
+helper_index=$((function_limit - 4))
 {
     sed -n '1,3p' tests/wasm/memory_encoding.ir
-    awk 'BEGIN { for (i = 0; i < 1408; ++i) printf "extern @f%d() -> i32;\n", i }'
+    awk -v count="$helper_index" 'BEGIN { for (i = 0; i < count; ++i) printf "extern @f%d() -> i32;\n", i }'
     printf 'local func @helper() -> i32 { entry: ret 20 }\n'
-    awk 'BEGIN { for (i = 1408; i < 2044; ++i) printf "extern @f%d() -> i32;\n", i }'
+    # If high function IDs were left unshifted, the helper would collide with cell.
+    awk -v count="$((helper_index - 2048))" 'BEGIN {
+        for (i = 0; i < count; ++i)
+            printf "extern global @g%d bss 4, 4;\n", i
+    }'
     cat <<'IR'
 local global @cell data 4, 4 = {22};
 func @high() -> i32 {
@@ -422,7 +433,7 @@ IR
     "$tmp/private-high.o" "$tmp/private-other.o" -o "$output/function-limit-linked.wasm"
 {
     sed -n '1,3p' tests/wasm/memory_encoding.ir
-    awk 'BEGIN { for (i = 0; i < 4480; ++i) printf "extern global @g%d bss 4, 4;\n", i }'
+    awk -v limit="$global_limit" 'BEGIN { for (i = 0; i < limit; ++i) printf "extern global @g%d bss 4, 4;\n", i }'
 } > "$tmp/global-limit.o"
 reject 'too many linked WebAssembly data symbols' --target=wasm32-none --emit=exe \
     --wasm-export=offset=offset "$tmp/global-limit.o" "$tmp/provider.o"

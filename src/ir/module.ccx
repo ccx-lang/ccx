@@ -108,8 +108,8 @@ static void validate_data_relocations(const types::IRSymbolIndex *symbols, const
     unsigned width = m->layout & types::LAYOUT_POINTER32 ? 4 : 8;
     for (i = 0; i < m->relocation_count; ++i) {
         const types::DataRelocation *reloc = &m->relocations[i];
-        int object = (int)symbol_entry(symbols, reloc->object)->object - 1;
-        const types::IRSymbol *symbol = symbol_entry(symbols, reloc->symbol);
+        int object = (int)ir_find_symbol(symbols, reloc->object)->object - 1;
+        const types::IRSymbol *symbol = ir_find_symbol(symbols, reloc->symbol);
         int data = (int)symbol->object - 1;
         int function = (int)symbol->function - 1;
         const types::Global *g;
@@ -160,7 +160,7 @@ extern "C" void ir_validate(types::Module *m)
     validate_module(m, nullptr);
 }
 
-static void validate_step(types::Module *m, const char *pass, const types::IRProfile *profile)
+static void validate_step(types::Module *m, const char *pass, types::IRProfile *profile)
 {
     types::uint64_t begin = profile ? profile->clock() : 0;
     validate_module(m, pass);
@@ -169,7 +169,7 @@ static void validate_step(types::Module *m, const char *pass, const types::IRPro
 }
 
 extern "C" void ir_process_profiled(types::Module *m, const types::Target *target,
-                 const types::IRPass *passes, unsigned count, const types::IRProfile *profile)
+                 types::IRPass *passes, unsigned count, types::IRProfile *profile)
 {
     unsigned i;
     validate_step(m, nullptr, profile);
@@ -181,7 +181,7 @@ extern "C" void ir_process_profiled(types::Module *m, const types::Target *targe
 }
 
 extern "C" void ir_process(types::Module *m, const types::Target *target,
-                            const types::IRPass *passes, unsigned count)
+                            types::IRPass *passes, unsigned count)
 {
     ir_process_profiled(m, target, passes, count, nullptr);
 }

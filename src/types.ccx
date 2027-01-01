@@ -29,7 +29,7 @@ export enum {
     MAX_ARGS = 32,
     MAX_BYVAL = 4096,
     MAX_INPUTS = 1408,
-    MAX_FUNCS = 2048,
+    MAX_FUNCS = 2304,
     MAX_GLOBALS = 4480,
     MAX_GLOBAL_SIZE = (32 * 1024 * 1024),
     MAX_INITIALIZED_DATA = (2 * 1024 * 1024),
@@ -588,7 +588,7 @@ export typedef struct {
 } IRSymbol;
 
 export typedef struct {
-    const Module *module;
+    Module *module;
     IRSymbol *entries;
     unsigned mask, functions, globals;
 } IRSymbolIndex;
@@ -734,7 +734,7 @@ export typedef struct {
 export typedef struct {
     const char *directory, *meta_map, *output, *statistics, *profile_input;
     MetaPool *profile_pool; /* Borrowed from the build IR until object emission finishes. */
-    const MetaBuffer *profile_samples, *alignment_requests;
+    MetaBuffer *profile_samples, *alignment_requests;
     const char *alignment_input;
     unsigned char compiler[DIGEST_SIZE], target[DIGEST_SIZE];
     ObjectFormat format;
@@ -927,7 +927,7 @@ export enum { MAX_TEST_JOBS = 64 };
 
 export typedef struct {
     const char *target_path, *filter, *runner, *coverage_map;
-    char **environment;
+    const char *const *environment;
     /* A test program has START_TIMEOUT_MS to start the test and TIMEOUT_MS to run it. */
     unsigned start_timeout_ms, timeout_ms, min_score, batch_size;
     /* A mutant run of a test may take this many times its baseline duration; 0 keeps timeout_ms. */

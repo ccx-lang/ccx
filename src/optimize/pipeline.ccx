@@ -156,7 +156,7 @@ static const PassSchedule basic_schedule = {
 typedef struct {
     const PassSchedule *schedule;
     const types::ModuleOwnership *owners;
-    const types::IRProfile *profile;
+    types::IRProfile *profile;
 } Pipeline;
 
 static void run_function_passes(unsigned index, PassState *state, const Pipeline *pipeline,
@@ -222,17 +222,17 @@ static unsigned inline_module_calls(PassState *state, const Pipeline *pipeline, 
     return changed;
 }
 
-static void record_function_passes(const Pipeline *pipeline, const types::uint64_t *timings,
+static void record_function_passes(Pipeline *pipeline, const types::uint64_t *timings,
                                    const char *scope, unsigned runs)
 {
-    const types::IRProfile *profile = pipeline->profile;
+    types::IRProfile *profile = pipeline->profile;
     const PassSchedule *schedule = pipeline->schedule;
     if (runs)
         for (unsigned i = 0; i < schedule->count; ++i)
             profile->record(profile->state, scope, schedule->passes[i].name, runs, timings[i]);
 }
 
-static void record_loop_phases(const types::IRProfile *profile, const LoopProfile *loops, const char *scope)
+static void record_loop_phases(types::IRProfile *profile, const LoopProfile *loops, const char *scope)
 {
     static const char *const names[LOOP_PHASES] = {
         "normalize", "unroll", "hoist_heap_views", "reduce_addresses", "version_bounds", "cleanup"
@@ -244,9 +244,9 @@ static void record_loop_phases(const types::IRProfile *profile, const LoopProfil
 
 static void run_passes(types::Module *module, const types::Target *target, void *context)
 {
-    const Pipeline *pipeline = (const Pipeline *)context;
+    Pipeline *pipeline = (Pipeline *)context;
     const PassSchedule *schedule = pipeline->schedule;
-    const types::IRProfile *profile = pipeline->profile;
+    types::IRProfile *profile = pipeline->profile;
     types::uint64_t samples[sizeof basic_passes / sizeof basic_passes[0]];
     types::uint64_t *timings = profile ? samples : nullptr;
     PassState state;
@@ -318,7 +318,7 @@ static void run_passes(types::Module *module, const types::Target *target, void 
 }
 
 extern "C" void ir_prepare_source_profiled(types::Module *module, const types::Target *target,
-                 types::Optimization strategy, const types::ModuleOwnership *owners, const types::IRProfile *profile)
+                 types::Optimization strategy, const types::ModuleOwnership *owners, types::IRProfile *profile)
 {
     const PassSchedule *schedule = &validation_schedule;
     if (strategy == types::OPT_BASIC)
