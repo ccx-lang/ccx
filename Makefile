@@ -93,6 +93,7 @@ check: ccx build/unit
 	$(PYTHON) tests/tools/performance_build_test.py
 	$(PYTHON) tests/tools/performance_records_test.py
 	$(PYTHON) tests/tools/performance_gate_test.py
+	$(PYTHON) tests/tools/host_imported_methods_test.py ./ccx
 	sh tests/check.sh ./ccx
 	sh tests/installed_targets.sh ./ccx
 	sh tests/macho.sh ./ccx

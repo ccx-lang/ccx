@@ -1,0 +1,222 @@
+module ccx.c;
+
+static void host_c_identifier(char *out, const char *prefix, const char *symbol)
+{
+    abi::strcpy(out, prefix);
+    out += abi::strlen(prefix);
+    for (; *symbol; ++symbol) {
+        if (*symbol == '.' || *symbol == '_') {
+            *out++ = '_';
+            *out++ = *symbol == '.' ? 'd' : 'u';
+        } else {
+            *out++ = *symbol;
+        }
+    }
+    *out = 0;
+}
+
+static void host_method_name(char *out, const char *symbol)
+{
+    const char prefix[] = "__ccx_m_";
+    host_c_identifier(out, prefix, symbol + sizeof prefix - 1);
+}
+
+static int host_namespaced_tag(const Record *record)
+{
+    return record->owner && record->owner->host_namespaced_tags;
+}
+
+static const char *host_local_tag(const Record *record)
+{
+    return abi::strrchr(record->name, '.') + 1;
+}
+
+/* When a layout is exported after its declaration, both references and
+   synthesized receivers still need the name of the final public C tag. */
+static void host_edit_tag(Frontend *c, types::HostEdit *edit, unsigned record)
+{
+    edit->record = record + 1;
+    edit->tag_offset = (unsigned)abi::strlen(edit->text);
+    abi::strcat(edit->text, host_local_tag(c->records.items[record]));
+}
+
+static void host_record_reference(Frontend *c, unsigned record, const char *start, int imported)
+{
+    const Record *layout = c->records.items[record];
+    const char *tag = host_local_tag(layout);
+    if (!abi::strncmp(start, "__ccx_m_", 8) || !abi::strncmp(tag, "__ccx_m_", 8))
+        return;
+    if (imported) {
+        if (!host_namespaced_tag(layout))
+            return;
+        types::Parser name = *c->p;
+        name.cursor = start;
+        abi::next(&name);
+        host_edit(c, start, start + name.token_size);
+        abi::next(&name);
+        host_edit(c, name.token_start, name.token_start + name.token_size);
+        abi::expect(&name, "::");
+        start = name.token_start;
+    }
+    types::HostEdit *edit = host_edit(c, start, start + abi::strlen(tag));
+    edit->flags = types::HOST_EDIT_TAG_REFERENCE;
+    host_edit_tag(c, edit, record);
+}
+
+static types::HostEdit *host_ordinary_declaration(Frontend *c, const char *start, const char *end,
+                                                 int internal, int declared)
+{
+    const char *storage_end = declared ? start + sizeof "extern" - 1 : start;
+    types::HostEdit *edit = host_edit(c, start, storage_end);
+    edit->flags = types::HOST_EDIT_ORDINARY;
+    edit->dependency_end = end;
+    if (!internal)
+        abi::strcpy(edit->text, "static ");
+    return edit;
+}
+
+static const char *skip_function_body(types::Parser *p, const char *name, const char *diagnostic);
+
+static void host_file_function(Frontend *c, const char *start, const char *name, int internal,
+                               int declared, unsigned id, int external_linkage)
+{
+    int body = !is(c, ";");
+    if (external_linkage) {
+        if (body)
+            c->unit->defines_non_method_symbols = 1;
+        return;
+    }
+    const char *end = c->p->token_start + 1;
+    if (body) {
+        types::Parser scan = *c->p;
+        end = skip_function_body(&scan, name, "unterminated function body");
+    }
+    types::HostEdit *edit = host_ordinary_declaration(c, start, end, internal, declared);
+    edit->function = id + 1;
+    if (body)
+        edit->flags |= types::HOST_EDIT_DEFINITION;
+}
+
+static types::HostEdit *host_dependency_edit(Frontend *c, const char *start, const char *end)
+{
+    types::HostEdit *edit = host_edit(c, start, start);
+    edit->flags = types::HOST_EDIT_DEPENDENCY_ONLY;
+    edit->dependency_end = end;
+    return edit;
+}
+
+static void host_enumerator_value(Frontend *c, const char *start, const char *delimiter, types::int64_t value)
+{
+    types::Parser token = *c->p;
+    const char *end = start;
+    token.cursor = start;
+    abi::next(&token);
+    while (token.token_start < delimiter) {
+        end = token.token_start + token.token_size;
+        abi::next(&token);
+    }
+    types::HostEdit *edit = host_dependency_edit(c, start, end);
+    char *out = edit->text;
+    if (value < 0) {
+        *out++ = '-';
+        value = -value;
+    }
+    decimal(out, (unsigned)value);
+}
+
+static void host_object_declaration(Frontend *c, const char *start, const char *base,
+                                    const char *base_end, const char *end,
+                                    int internal, int declared, int definition)
+{
+    types::Parser type = *c->p;
+    const char *keep = nullptr, *keep_end = nullptr;
+    /* An object can introduce a tag that a public method or layout still uses. */
+    type.cursor = base;
+    abi::next(&type);
+    while (type.token_start < base_end && abi::strcmp(type.text, "struct") &&
+           abi::strcmp(type.text, "union") && abi::strcmp(type.text, "enum"))
+        abi::next(&type);
+    if (type.token_start < base_end) {
+        int enumeration = !abi::strcmp(type.text, "enum");
+        const char *keyword = type.token_start;
+        abi::next(&type);
+        int named = abi::strcmp(type.text, "{") != 0;
+        if (enumeration || named) {
+            if (named) {
+                keep_end = type.token_start + type.token_size;
+                abi::next(&type);
+                if (abi::take(&type, "::")) {
+                    keep_end = type.token_start + type.token_size;
+                    abi::next(&type);
+                }
+            }
+            if (!abi::strcmp(type.text, "{")) {
+                unsigned depth = 1;
+                while (depth) {
+                    abi::next(&type);
+                    if (!abi::strcmp(type.text, "{"))
+                        ++depth;
+                    else if (!abi::strcmp(type.text, "}"))
+                        --depth;
+                }
+                keep_end = type.token_start + type.token_size;
+                keep = keyword;
+            } else if (!enumeration) {
+                keep = keyword;
+            }
+        }
+    }
+    types::HostEdit *edit = host_ordinary_declaration(c, start, keep == start ? nullptr : keep ? keep : end,
+                                                      internal, declared);
+    if (definition)
+        edit->flags |= types::HOST_EDIT_DEFINITION;
+    if (keep) {
+        edit = host_dependency_edit(c, keep_end, end);
+        abi::strcpy(edit->text, ";");
+    }
+}
+
+static void host_finish_method_edits(const Frontend *c, types::SourceModule *unit)
+{
+    int public_methods = 0, private_definitions = 0;
+    for (unsigned i = 0; i < unit->host_edit_count; ++i) {
+        types::HostEdit *edit = &unit->host_edits[i];
+        int internal = !edit->function || c->module->functions[edit->function - 1]->internal;
+        if (edit->flags & types::HOST_EDIT_ORDINARY) {
+            if (!internal) {
+                if (edit->flags & types::HOST_EDIT_DEFINITION)
+                    unit->defines_non_method_symbols = 1;
+                edit->flags |= types::HOST_EDIT_SKIP;
+            } else if (edit->flags & types::HOST_EDIT_DEFINITION) {
+                private_definitions = 1;
+            }
+        } else if (edit->function) {
+            if (internal)
+                edit->flags |= types::HOST_EDIT_PRIVATE_PROTOTYPE;
+            else
+                public_methods = 1;
+        }
+    }
+    unit->host_namespaced_tags = public_methods && !unit->defines_non_method_symbols;
+    if (!unit->host_namespaced_tags && private_definitions)
+        unit->defines_non_method_symbols = 1;
+    for (unsigned i = 0; i < unit->host_edit_count; ++i) {
+        types::HostEdit *edit = &unit->host_edits[i];
+        if (!unit->host_namespaced_tags &&
+            (edit->flags & (types::HOST_EDIT_ORDINARY | types::HOST_EDIT_DEPENDENCY_ONLY)))
+            edit->flags |= types::HOST_EDIT_SKIP;
+        if (edit->record) {
+            const Record *record = c->records.items[edit->record - 1];
+            if (host_namespaced_tag(record)) {
+                char *tag = edit->text + edit->tag_offset;
+                char suffix[sizeof edit->text];
+                abi::strcpy(suffix, tag + abi::strlen(host_local_tag(record)));
+                host_c_identifier(tag, "__ccx_m_tag_", record->name);
+                abi::strcat(tag, suffix);
+                unit->host_method_edits = 1;
+            } else if (edit->flags & types::HOST_EDIT_TAG_REFERENCE) {
+                edit->flags |= types::HOST_EDIT_SKIP;
+            }
+        }
+    }
+}

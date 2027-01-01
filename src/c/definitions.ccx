@@ -375,7 +375,7 @@ static void global_declaration(Frontend *c, const char *id, const char *local_na
     c->reference_origin = origin;
 }
 
-static void file_object(Frontend *c, const char *id, CType type, int external, int internal,
+static int file_object(Frontend *c, const char *id, CType type, int external, int internal,
                         int c_abi, unsigned first_reference, source::Location loc)
 {
     char symbol[types::NAME_SIZE];
@@ -391,11 +391,13 @@ static void file_object(Frontend *c, const char *id, CType type, int external, i
         c->module->globals[previous].internal = 0;
     if (!c_abi)
         internal = !c->exporting && (previous < 0 || !c->global_exports[previous]);
-    if (!external || is(c, "="))
-        c->unit->defines_symbols = 1;
+    if (c->host_c && !internal &&
+        (!external || is(c, "=") || (previous >= 0 && !c->module->globals[previous].declared)))
+        c->unit->defines_non_method_symbols = 1;
     global_declaration(c, symbol, nullptr, type, external, internal, first_reference, loc);
     if (c->exporting && !c_abi)
         c->global_exports[find_global(c, symbol)] = c->unit;
+    return internal;
 }
 
 typedef struct {
@@ -410,7 +412,7 @@ typedef struct {
 } MethodSource;
 
 static void host_impl_signature(Frontend *c, const ImplMethod *method, const MethodSource *source,
-                                const char *tag)
+                                unsigned record)
 {
     const types::Function *f = c->module->functions[method->id];
     const char *body = method->body.token_start;
@@ -447,7 +449,7 @@ static void host_impl_signature(Frontend *c, const ImplMethod *method, const Met
     edit = host_edit(c, source->parameters.token_start + 1,
                      method->decl.type.argc == 1 ? parameters.token_start : source->parameters.token_start + 1);
     abi::strcpy(edit->text, readonly ? "const struct " : "struct ");
-    abi::strcat(edit->text, tag);
+    host_edit_tag(c, edit, record);
     abi::strcat(edit->text, method->decl.type.argc == 1 ? " *self" : " *self, ");
     if (readonly)
         host_edit(c, source->qualifiers, source->qualifiers + sizeof "const" - 1);
@@ -471,19 +473,21 @@ static int impl_header(Frontend *c)
     return !abi::strcmp(look.text, "{");
 }
 
-static void skip_method_body(Frontend *c, const char *name)
+static const char *skip_function_body(types::Parser *p, const char *name, const char *diagnostic)
 {
-    types::Parser *p = c->p;
     unsigned depth = 1;
     source::Location loc = p->loc;
     abi::expect(p, "{");
-    while (depth) {
+    for (;;) {
         if (!p->text[0])
-            abi::fail(loc, "unterminated method body", name);
-        if (is(c, "{"))
+            abi::fail(loc, diagnostic, name);
+        if (!abi::strcmp(p->text, "{"))
             ++depth;
-        else if (is(c, "}"))
-            --depth;
+        else if (!abi::strcmp(p->text, "}") && !--depth) {
+            const char *end = p->token_start + 1;
+            abi::next(p);
+            return end;
+        }
         abi::next(p);
     }
 }
@@ -545,13 +549,14 @@ static void impl_block(Frontend *c)
             types::HostEdit *prototype = host_edit(c, start, start);
             prototype->signature = source.signature.token_start;
             prototype->body = p->token_start;
-            host_impl_signature(c, method, &source, local_tag);
+            prototype->function = method->id + 1;
+            host_impl_signature(c, method, &source, (unsigned)index);
         }
-        skip_method_body(c, id_text);
+        skip_function_body(p, id_text, "unterminated method body");
     }
     if (c->host_c) {
         c->unit->host_method_edits = 1;
-        host_edit(c, start, header_end);
+        host_edit(c, start, header_end)->dependency_end = p->token_start + 1;
         host_edit(c, p->token_start, p->token_start + 1);
     }
     abi::next(p);
@@ -561,8 +566,6 @@ static void impl_block(Frontend *c)
         definition(c, method->id, &method->decl, method->origin, c->module->functions[method->id]->loc);
     }
     c->p = p;
-    if (count)
-        c->unit->defines_symbols = 1;
     abi::host_resize(methods, 0);
 }
 
@@ -730,7 +733,7 @@ static void test_definition(Frontend *c)
     abi::memset(&decl, 0, sizeof decl);
     decl.type.result = scalar(c, C_VOID);
     id = (unsigned)add_function(c, loc, test->symbol, &decl.type);
-    c->unit->defines_symbols = 1;
+    c->unit->defines_non_method_symbols = 1;
     definition(c, id, &decl, usage_definition(c, test->symbol, types::DEF_FUNCTION, first_reference, loc), loc);
 }
 
@@ -778,6 +781,29 @@ static FunctionAttributes function_attributes(Frontend *c)
     return attributes;
 }
 
+static void file_objects(Frontend *c, char id_text[types::NAME_SIZE], CType base, CType type,
+                         int declared, int internal, int c_abi, unsigned first_reference,
+                         source::Location loc, const char *declaration_start,
+                         const char *base_start, const char *base_end)
+{
+    int has_definition = !declared || (c->host_c && is(c, "="));
+    int private_objects = file_object(c, id_text, type, declared, internal, c_abi, first_reference, loc);
+    while (abi::take(c->p, ",")) {
+        first_reference = usage_mark(c);
+        type = declarator(c, base, id_text, 1);
+        if (ordinary(c, id_text))
+            abi::fail(loc, "declaration conflicts with a typedef name", id_text);
+        check_method_symbol_prefix(id_text, loc);
+        if (c->host_c && is(c, "="))
+            has_definition = 1;
+        private_objects &= file_object(c, id_text, type, declared, internal, c_abi, first_reference, loc);
+    }
+    if (c->host_c && private_objects)
+        host_object_declaration(c, declaration_start, base_start, base_end, c->p->token_start + 1,
+                                internal, declared, has_definition);
+    abi::expect(c->p, ";");
+}
+
 static void external(Frontend *c)
 {
     Declarator decl;
@@ -787,7 +813,7 @@ static void external(Frontend *c)
     CType base, type;
     unsigned first_reference;
     FunctionAttributes attributes = function_attributes(c);
-    const char *declaration_start;
+    const char *declaration_start, *base_start, *base_end;
     c->exporting = abi::take(c->p, "export");
     declaration_start = c->p->token_start;
     if (attributes != FUNCTION_ATTRIBUTES_NONE &&
@@ -826,7 +852,9 @@ static void external(Frontend *c)
     if (abi::static_assert_keyword(c->p->text)) {
         if (c->exporting)
             abi::fail(loc, "static assertion cannot be exported", nullptr);
-        static_assertion(c);
+        const char *end = static_assertion(c);
+        if (c->host_c)
+            host_dependency_edit(c, declaration_start, end);
         return;
     }
     while (is(c, "static") || is(c, "extern") || is(c, "typedef")) {
@@ -847,7 +875,10 @@ static void external(Frontend *c)
     }
     if (internal + declared + alias > 1 || (c->exporting && internal))
         abi::fail(loc, "conflicting storage classes", nullptr);
+    base_start = c->p->token_start;
     base = base_type(c, 1);
+    base_end = c->p->token_start;
+    int explicit_static = internal;
     if (kind(c, base) == C_SPAN)
         abi::fail(loc, "span can only be a local or a parameter", nullptr);
     if (heap_kind(kind(c, base)) && (alias || c_abi))
@@ -907,16 +938,8 @@ static void external(Frontend *c)
                 abi::fail(loc, "heap owner must be an automatic local", nullptr);
             if (attributes != FUNCTION_ATTRIBUTES_NONE)
                 abi::fail(loc, "#attr requires a function declaration", id_text);
-            file_object(c, id_text, type, declared, internal, c_abi, first_reference, loc);
-            while (abi::take(c->p, ",")) {
-                first_reference = usage_mark(c);
-                type = declarator(c, base, id_text, 1);
-                if (ordinary(c, id_text))
-                    abi::fail(loc, "declaration conflicts with a typedef name", id_text);
-                check_method_symbol_prefix(id_text, loc);
-                file_object(c, id_text, type, declared, internal, c_abi, first_reference, loc);
-            }
-            abi::expect(c->p, ";");
+            file_objects(c, id_text, base, type, declared, internal, c_abi, first_reference, loc,
+                         declaration_start, base_start, base_end);
             return;
         }
         check_test_declaration(c, id_text, loc);
@@ -966,8 +989,9 @@ static void external(Frontend *c)
             foreign_name(c, c->unit, id_text)->explicit_no_return = 1;
         f->no_return = 1;
     }
-    if (!abi::take(c->p, ";")) {
-        c->unit->defines_symbols = 1;
+    if (c->host_c)
+        host_file_function(c, declaration_start, id_text, explicit_static, declared, (unsigned)id,
+                           c_abi || method_record >= 0);
+    if (!abi::take(c->p, ";"))
         definition(c, (unsigned)id, &decl, usage_definition(c, symbol, types::DEF_FUNCTION, first_reference, loc), loc);
-    }
 }

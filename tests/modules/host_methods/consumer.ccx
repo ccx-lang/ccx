@@ -1,0 +1,25 @@
+module tests.host_methods.consumer;
+import tests.host_methods.first as first;
+import runtime.text_builder as second;
+
+static const int step[2] = {2, 5};
+
+static int add(int value)
+{
+    return value + step[0];
+}
+
+extern "C" int imported_methods(void)
+{
+    const struct first::Counter empty = {0};
+    const struct first /* Counts in the first module. */
+        ::Counter original = {16, {0}};
+    const struct second::Counter other = {10, 9, {1}};
+    struct first::Span span = {0};
+    struct second::TextBuilder builder = {3};
+    if (sizeof(span.pad) != 2 || builder.append_unsigned(4) != 7)
+        return 1;
+    if (empty.get() != 0 || original.next(4).twice() != 42)
+        return 1;
+    return add(original.get() + (&other)->get());
+}

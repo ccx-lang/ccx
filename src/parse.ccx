@@ -18,7 +18,7 @@ static const int64_t max_i64 = 9223372036854775807L;
 static const int64_t min_i64 = -9223372036854775807L - 1;
 static const unsigned max_u32 = 4294967295U;
 enum { max_i32 = 2147483647 };
-enum { c_tokens = 1, module_tokens = 2 };
+enum { c_tokens = 1, module_tokens = 2, projected_c_tokens = 3 };
 
 /* Single-character punctuation by byte. Non-ASCII masks are zero. Quotes are literals. */
 static const uint64_t module_punctuation[4] = {
@@ -168,8 +168,12 @@ extern "C" void next(Parser *p)
         p->text[1] = 0;
         return;
     }
-    if (size >= sizeof p->text)
-        abi::fail(p->loc, "token exceeds length limit", nullptr);
+    if (size >= sizeof p->text) {
+        if (p->c_mode != projected_c_tokens)
+            abi::fail(p->loc, "token exceeds length limit", nullptr);
+        /* Projection reads token spans. Generated names can exceed the source limit. */
+        size = sizeof p->text - 1;
+    }
     abi::memcpy(p->text, start, size);
     p->text[size] = '\0';
 }
@@ -197,6 +201,11 @@ extern "C" void parser_init(Parser *p, const char *path, const char *source)
 extern "C" void c_parser_init(Parser *p, const char *path, const CSource *source)
 {
     init(p, path, source->text, source, c_tokens);
+}
+
+extern "C" void projected_c_parser_init(Parser *p, const char *path, const char *source)
+{
+    init(p, path, source, nullptr, projected_c_tokens);
 }
 
 extern "C" void module_parser_init(Parser *p, const char *path, const CSource *source)

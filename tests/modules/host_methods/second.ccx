@@ -1,0 +1,28 @@
+module runtime.text_builder;
+
+const int step[2] = {2, 3};
+extern int add(int value);
+
+int add(int value)
+{
+    return value + step[1];
+}
+
+struct Hidden { int extra; };
+struct Counter { int left, right; struct Hidden hidden; };
+
+impl Counter {
+    int get(void) const { return add(self->left + self->right + self->hidden.extra); }
+}
+
+export struct Box { struct Counter counter; };
+export struct Counter;
+
+export struct TextBuilder { unsigned length; };
+impl TextBuilder {
+    unsigned append_unsigned(unsigned value)
+    {
+        self->length += value;
+        return self->length;
+    }
+}

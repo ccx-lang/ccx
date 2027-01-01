@@ -478,7 +478,7 @@ static Expr constant_expression(Frontend *c)
     return evaluate_constant(c, 0);
 }
 
-static void static_assertion(Frontend *c)
+static const char *static_assertion(Frontend *c)
 {
     types::Parser *p = c->p;
     source::Location loc = p->loc;
@@ -496,6 +496,7 @@ static void static_assertion(Frontend *c)
     }
     closing = p->token_start;
     abi::expect(p, ")");
+    const char *semicolon = p->token_start;
     abi::expect(p, ";");
     if (!check.value.data.integer)
         abi::fail(loc, "static assertion failed", (const char *)message);
@@ -503,4 +504,5 @@ static void static_assertion(Frontend *c)
         abi::host_resize(message, 0);
     else if (c->host_c)
         abi::strcpy(host_edit(c, closing, closing)->text, ", \"\"");
+    return semicolon + 1;
 }

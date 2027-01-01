@@ -1161,6 +1161,10 @@ def run(args, report):
         directory = report / f"host-c-{name}"
         directory.mkdir()
         host_impl(clang, compiler, directory, env)
+        command([sys.executable, "tests/tools/host_imported_methods_test.py", compiler,
+                 "--cc", clang, "--instrumented", "--native-target", "riscv64-linux-lp64",
+                 "--native-runner", *runner],
+                directory / "imported-methods.log", env)
     print("Checking CCX native coverage profiles", flush=True)
     for name, compiler in compilers:
         native_coverage(compiler, report / f"native-coverage-{name}", env, runner, name == "hosted")

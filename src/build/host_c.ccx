@@ -96,16 +96,28 @@ static void host_line(HostText *text, const char *path, unsigned line, source::L
     text->quoted(path, loc);
 }
 
-static void host_sort_edits(types::HostEdit *edits, types::HostEdit *scratch, unsigned count)
+static int host_edit_precedes(const types::HostEdit *a, const types::HostEdit *b, int dependency)
+{
+    if (a->start != b->start)
+        return a->start < b->start;
+    if (dependency) {
+        unsigned mask = types::HOST_EDIT_ORDINARY | types::HOST_EDIT_DEPENDENCY_ONLY;
+        int skip_a = (a->flags & mask) != 0, skip_b = (b->flags & mask) != 0;
+        if (skip_a != skip_b)
+            return skip_a;
+    }
+    return a->order < b->order;
+}
+
+static void host_sort_edits(types::HostEdit *edits, types::HostEdit *scratch, unsigned count, int dependency)
 {
     unsigned middle = count / 2, left = 0, right = middle, i;
     if (count < 2)
         return;
-    host_sort_edits(edits, scratch, middle);
-    host_sort_edits(edits + middle, scratch, count - middle);
+    host_sort_edits(edits, scratch, middle, dependency);
+    host_sort_edits(edits + middle, scratch, count - middle, dependency);
     for (i = 0; i < count; ++i) {
-        if (right == count || (left < middle && (edits[left].start < edits[right].start ||
-            (edits[left].start == edits[right].start && edits[left].order < edits[right].order))))
+        if (right == count || (left < middle && host_edit_precedes(&edits[left], &edits[right], dependency)))
             scratch[i] = edits[left++];
         else
             scratch[i] = edits[right++];
@@ -128,22 +140,21 @@ static unsigned host_edit_at(const types::SourceModule *unit, const char *positi
 
 /* ORIGIN is the parser at the start of the module file or part that holds the range. */
 static void host_range(HostText *text, const types::SourceModule *unit, const types::Target *target,
-                       const types::Parser *origin, types::Parser *first, const char *end);
+                       const types::Parser *origin, types::Parser *first, const char *end,
+                       int dependency);
 
 static void host_prototype(HostText *text, const types::SourceModule *unit, const types::Target *target,
                            const types::Parser *origin, const types::HostEdit *edit)
 {
     HostText declaration = {0};
-    types::CSource projected = {0};
     types::Parser signature = *origin, tokens;
     signature.cursor = edit->signature;
     abi::next(&signature);
-    host_range(&declaration, unit, target, origin, &signature, edit->body);
+    host_range(&declaration, unit, target, origin, &signature, edit->body, 0);
     declaration.append("", 1);
-    projected.text = declaration.data;
-    abi::c_parser_init(&tokens, origin->path, &projected);
+    abi::projected_c_parser_init(&tokens, origin->path, declaration.data);
     /* Clang coverage uses physical source lines, even after a #line directive. */
-    while (tokens.text[0]) {
+    while (tokens.token_size) {
         text->append(tokens.token_start, tokens.token_size);
         text->append(" ", 1);
         abi::next(&tokens);
@@ -173,7 +184,8 @@ static const char *host_token_spelling(const char *token)
 }
 
 static void host_range(HostText *text, const types::SourceModule *unit, const types::Target *target,
-                       const types::Parser *origin, types::Parser *first, const char *end)
+                       const types::Parser *origin, types::Parser *first, const char *end,
+                       int dependency)
 {
     const char *start = first->token_start;
     unsigned at = host_edit_at(unit, start), braces = 0;
@@ -182,18 +194,27 @@ static void host_range(HostText *text, const types::SourceModule *unit, const ty
         if (at < unit->host_edit_count) {
             const types::HostEdit *edit = &unit->host_edits[at];
             if (edit->start < end && edit->start <= first->token_start) {
+                ++at;
+                if ((edit->flags & types::HOST_EDIT_SKIP) ||
+                    (!dependency && (edit->flags & types::HOST_EDIT_DEPENDENCY_ONLY)))
+                    continue;
                 const char *cursor;
                 text->append(start, (types::size_t)(edit->start - start));
                 start = edit->end;
+                if (dependency && edit->dependency_end) {
+                    start = edit->dependency_end;
+                    at = host_edit_at(unit, start);
+                }
                 if (edit->signature) {
-                    host_prototype(text, unit, target, origin, edit);
+                    if (!dependency || !(edit->flags & types::HOST_EDIT_PRIVATE_PROTOTYPE))
+                        host_prototype(text, unit, target, origin, edit);
                 } else {
-                    text->append(edit->text, abi::strlen(edit->text));
-                    for (cursor = edit->start; cursor < edit->end; ++cursor)
+                    if (!dependency || !(edit->flags & types::HOST_EDIT_ORDINARY))
+                        text->append(edit->text, abi::strlen(edit->text));
+                    for (cursor = edit->start; cursor < start; ++cursor)
                         if (*cursor == '\n')
                             text->append("\n", 1);
                 }
-                ++at;
                 continue;
             }
         }
@@ -236,7 +257,7 @@ static void host_range(HostText *text, const types::SourceModule *unit, const ty
 }
 
 static void host_view(HostText *text, types::SourceModule *unit, const types::Target *target,
-                      const char *include)
+                      const char *include, int dependency)
 {
     types::Parser first = unit->body;
     unsigned line = first.loc.line, padding;
@@ -244,7 +265,7 @@ static void host_view(HostText *text, types::SourceModule *unit, const types::Ta
         abi::fail(unit->host_error_loc, unit->host_error, nullptr);
     if (unit->host_edit_count) {
         types::HostEdit *scratch = abi::host_resize(nullptr, unit->host_edit_count * sizeof *scratch);
-        host_sort_edits(unit->host_edits, scratch, unit->host_edit_count);
+        host_sort_edits(unit->host_edits, scratch, unit->host_edit_count, dependency);
         abi::host_resize(scratch, 0);
     }
     if (include) {
@@ -254,12 +275,12 @@ static void host_view(HostText *text, types::SourceModule *unit, const types::Ta
     for (padding = include ? 3 : 2; padding < line; ++padding)
         text->append("\n", 1);
     host_line(text, unit->path, line, first.loc);
-    host_range(text, unit, target, &unit->body, &first, unit->text + abi::strlen(unit->text));
+    host_range(text, unit, target, &unit->body, &first, unit->text + abi::strlen(unit->text), dependency);
     for (const types::SourceModule *part = unit->next_part; part; part = part->next_part) {
         types::Parser rest = part->body;
         text->append("\n", 1);
         host_line(text, part->path, rest.loc.line, rest.loc);
-        host_range(text, unit, target, &part->body, &rest, part->text + abi::strlen(part->text));
+        host_range(text, unit, target, &part->body, &rest, part->text + abi::strlen(part->text), dependency);
     }
     text->append("\n", 1);
 }
@@ -282,9 +303,9 @@ impl ModuleBuild {
                 types::SourceModule *unit = self->order[i];
                 if (unit == entry)
                     continue;
-                if (unit->defines_symbols)
+                if (unit->defines_non_method_symbols)
                     abi::fail(unit->body.loc, "host C imports require declaration interfaces", unit->name);
-                host_view(&declarations, unit, self->target, nullptr);
+                host_view(&declarations, unit, self->target, nullptr, 1);
             }
             header = abi::host_resize(nullptr, abi::strlen(output) + sizeof suffix);
             abi::strcpy(header, output);
@@ -294,7 +315,7 @@ impl ModuleBuild {
             slash = abi::strrchr(header, '/');
             include = slash ? slash + 1 : header;
         }
-        host_view(&text, entry ? entry : self->order[0], self->target, include);
+        host_view(&text, entry ? entry : self->order[0], self->target, include, 0);
         abi::host_write(output, text.data, text.size, 0);
         abi::host_resize(text.data, 0);
         abi::host_resize(header, 0);

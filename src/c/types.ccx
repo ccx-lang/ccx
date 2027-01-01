@@ -379,22 +379,7 @@ static void host_view_error(Frontend *c, source::Location loc, const char *messa
     }
 }
 
-static void host_method_name(char *out, const char *symbol)
-{
-    const char prefix[] = "__ccx_m_";
-    abi::strcpy(out, prefix);
-    out += sizeof prefix - 1;
-    symbol += sizeof prefix - 1;
-    for (; *symbol; ++symbol) {
-        if (*symbol == '.' || *symbol == '_') {
-            *out++ = '_';
-            *out++ = *symbol == '.' ? 'd' : 'u';
-        } else {
-            *out++ = *symbol;
-        }
-    }
-    *out = 0;
-}
+static void host_record_reference(Frontend *c, unsigned record, const char *start, int imported);
 
 static types::Type abi_type(Frontend *c, CType t, types::Byval *byval, source::Location loc)
 {
@@ -474,7 +459,7 @@ static int add_function(Frontend *c, source::Location loc, const char *symbol, c
 
 static CType base_type(Frontend *c, int file_scope);
 static Expr constant_expression(Frontend *c);
-static void static_assertion(Frontend *c);
+static const char *static_assertion(Frontend *c);
 static int unsigned_type(Frontend *c, CType t);
 static CType promoted(Frontend *c, CType a, CType b);
 static Expr rvalue(CType type, types::Value value);
@@ -894,6 +879,8 @@ static Enumeration *append_enum(Frontend *c, const char *name)
     return entry;
 }
 
+static void host_enumerator_value(Frontend *c, const char *start, const char *delimiter, types::int64_t value);
+
 static CType enum_type(Frontend *c, int file_scope)
 {
     types::Parser *p = c->p;
@@ -928,7 +915,9 @@ static CType enum_type(Frontend *c, int file_scope)
             scoped_symbol(symbol, c->unit, id, loc);
             if (find_global(c, symbol) >= 0 || find_function(c, symbol) >= 0)
                 abi::fail(loc, "enumerator conflicts with an ordinary identifier", id);
+            const char *initializer = nullptr;
             if (abi::take(p, "=")) {
+                initializer = p->token_start;
                 Expr e = constant_expression(c);
                 n = e.value.data.integer;
                 if (n < 0 && unsigned_type(c, e.type))
@@ -936,6 +925,8 @@ static CType enum_type(Frontend *c, int file_scope)
             }
             if (n < (-2147483647 - 1) || n > 2147483647)
                 abi::fail(loc, "enumerator is outside the range of int", id);
+            if (c->host_c && initializer)
+                host_enumerator_value(c, initializer, p->token_start, n);
             enumerator = local(c, id, rvalue(scalar(c, C_INT), integer(loc, n++)), 0, 0, loc);
             export_name(c, enumerator);
             if (!abi::take(p, ",") || is(c, "}"))
@@ -1024,6 +1015,7 @@ static CType base_type(Frontend *c, int file_scope)
         int index;
         if (!is_union)
             abi::expect(p, "struct");
+        const char *tag_start = p->token_start;
         if (!is(c, "{")) {
             check_test_name(c, p->text, p->loc);
             imported = read_name(c, p, id);
@@ -1041,6 +1033,8 @@ static CType base_type(Frontend *c, int file_scope)
         } else if (c->records.items[index]->is_union != is_union) {
             abi::fail(p->loc, "tag already names a different record kind", tag);
         }
+        if (c->host_c && tag[0])
+            host_record_reference(c, (unsigned)index, tag_start, imported != nullptr);
         if (abi::take(p, "{")) {
             if (imported)
                 abi::fail(loc, "cannot define an imported structure", tag);
