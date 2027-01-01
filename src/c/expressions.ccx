@@ -163,7 +163,7 @@ static Expr increment(Frontend *c, Expr dest, int subtract, int postfix, source:
     return coverage_form(postfix ? old : rvalue(dest.type, updated), COVERAGE_EFFECT);
 }
 
-static void host_method_call(Frontend *c, const Record *r, unsigned id, const char *start,
+static void host_method_call(Frontend *c, unsigned record, unsigned id, const char *start,
                              const char *access, int arrow, int temporary)
 {
     types::HostEdit *edit = host_edit(c, start, start);
@@ -174,7 +174,7 @@ static void host_method_call(Frontend *c, const Record *r, unsigned id, const ch
     host_method_name(edit->text, c->module->functions[id]->name);
     if (temporary) {
         abi::strcat(edit->text, "((struct ");
-        abi::strcat(edit->text, abi::strrchr(r->name, '.') + 1);
+        host_edit_tag(c, edit, record);
         abi::strcat(edit->text, "[1]){");
     } else {
         abi::strcat(edit->text, arrow ? "((" : "(&(");
@@ -579,7 +579,7 @@ static Expr postfix_tail(Frontend *c, Expr base, const char *start, source::Loca
             if (!is(c, "("))
                 abi::fail(loc, "method must be called", id);
             if (c->host_c)
-                host_method_call(c, r, (unsigned)m->method, start, access, arrow,
+                host_method_call(c, c->types[base.type].ref, (unsigned)m->method, start, access, arrow,
                                  base.lvalue != LVALUE);
             base = call_fn(c, (unsigned)m->method, &receiver, loc);
         } else {

@@ -1,0 +1,21 @@
+module tests.host_methods.consumer;
+import tests.host_methods.first as first;
+import tests.host_methods.second as second;
+
+static const int step[2] = {2, 5};
+
+static int add(int value)
+{
+    return value + step[0];
+}
+
+extern "C" int imported_methods(void)
+{
+    const struct first::Counter empty = {0};
+    const struct first /* Counts in the first module. */
+        ::Counter original = {16, {0}};
+    const struct second::Counter other = {10, 9, {1}};
+    if (empty.get() != 0 || original.next(4).twice() != 42)
+        return 1;
+    return add(original.get() + (&other)->get());
+}

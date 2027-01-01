@@ -1,0 +1,137 @@
+#!/usr/bin/env python3
+"""Build imported methods through the compiler's host C recipes."""
+
+import argparse
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+
+
+ROOT = Path(__file__).resolve().parents[2]
+FIXTURES = ROOT / "tests/modules/host_methods"
+MODULES = {"c": "first", "ir": "second", "target": "consumer"}
+TARGET = ROOT / "targets/riscv64-linux-lp64.target"
+ENTRY = "tests.host_methods."
+
+
+def run(args, directory, *, expected=0, env=None):
+    result = subprocess.run(args, cwd=directory, env=env, text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False)
+    if result.returncode != expected:
+        raise AssertionError(f"{args}: exit {result.returncode}, expected {expected}\n{result.stdout}")
+    return result.stdout
+
+
+def prepare(directory):
+    shutil.copyfile(ROOT / "Makefile", directory / "Makefile")
+    (directory / "tools").mkdir()
+    (directory / "src").mkdir()
+    for name, module in MODULES.items():
+        shutil.copyfile(FIXTURES / f"{module}.ccx", directory / f"src/{name}.ccx")
+        imports = MODULES if name == "target" else {name: module}
+        sources = "".join(f"module {ENTRY}{dependency} src/{stem}.ccx\n"
+                          for stem, dependency in imports.items())
+        (directory / f"tools/{name}.ccx").write_text(f"target {TARGET}\n{sources}entry {ENTRY}{module}\n")
+        if name == "target":
+            (directory / "native.ccx").write_text(f"target {TARGET}\n{sources}"
+                                                  f"module {ENTRY}native_main {FIXTURES}/native_main.ccx\n"
+                                                  f"entry {ENTRY}native_main\nlink {ENTRY}consumer\n")
+    (directory / "driver.c").write_text("int imported_methods(void);\n"
+                                        "int main(void) { return imported_methods(); }\n")
+
+
+def host_build(compiler, cc, directory, sources, flags=(), driver="driver.c"):
+    env = os.environ.copy()
+    for key in ("MAKEFLAGS", "MFLAGS", "GNUMAKEFLAGS"):
+        env.pop(key, None)
+    run(["make", "ccx", f"CC={cc}", f"CFLAGS={' '.join(flags)}", f"HOST_VIEW_CCX={compiler}",
+         f"HOST_VIEWS={' '.join(sources)}", "HOST_MODULE_INTERFACES=src/c.ccx src/ir.ccx",
+         f"SOURCES={' '.join(sources)} {driver}"], directory, env=env)
+
+
+def check(compiler, cc, native_target, runner, directory, instrumented):
+    prepare(directory)
+    sources = [f"build/{name}.c" for name in MODULES]
+    host_build(compiler, cc, directory, sources, ["-O1", "-Werror"])
+    run(["./ccx"], directory, expected=42)
+    consumer = (directory / "build/target.c").read_text()
+    if "/* Counts in the first module. */" not in consumer:
+        raise AssertionError(f"host C output dropped a comment in a qualified type\n{consumer}")
+    header = (directory / "build/target.c.deps.h").read_text()
+    if "return " in header or "_dHidden_u4_uread" in header:
+        raise AssertionError(f"dependency header emitted a method body or private method\n{header}")
+    if re.search(r"\b(add|step|bias)\b|\} state", header):
+        raise AssertionError(f"dependency header emitted a private function or object\n{header}")
+    for module in ("first", "second"):
+        record = f"ccx.module.{ENTRY}{module}.Counter"
+        tag = record.replace("_", "_u").replace(".", "_d")
+        for name in (f"__ccx_m_tag_{tag}", f"__ccx_m_{len(record)}_u{tag}_u3_uget"):
+            if name not in header:
+                raise AssertionError(f"dependency header is missing {name}\n{header}")
+
+    if native_target:
+        target = ROOT / f"targets/{native_target}.target"
+        run([compiler, "build", "native.ccx", f"--target-file={target}", "-o", "native"], directory)
+        run([*runner, "./native"], directory, expected=42)
+    if not instrumented:
+        return
+
+    # Match the compiler gate's instrumentation and drive the same host C sources.
+    (directory / "ccx").unlink()
+    host_build(compiler, cc, directory, sources,
+               ["-O1", "-g", "-fprofile-instr-generate", "-fcoverage-mapping"])
+    profile = directory / "coverage.profraw"
+    run(["./ccx"], directory, expected=42, env={**os.environ, "LLVM_PROFILE_FILE": str(profile)})
+    if not profile.stat().st_size:
+        raise AssertionError("coverage build did not write a profile")
+
+    (directory / "ccx").unlink()
+    (directory / "fuzz.c").write_text("#include <stddef.h>\n#include <stdlib.h>\n"
+                                      "int imported_methods(void);\n"
+                                      "int LLVMFuzzerTestOneInput(const unsigned char *data, size_t size) {\n"
+                                      "    (void)data; (void)size;\n"
+                                      "    if (imported_methods() != 42) abort();\n"
+                                      "    return 0;\n}\n")
+    host_build(compiler, cc, directory, sources,
+               ["-O1", "-g", "-fsanitize=fuzzer,address,undefined", "-fno-sanitize-recover=all"], driver="fuzz.c")
+    run(["./ccx", "-runs=1"], directory)
+
+
+def check_unsupported(compiler, directory):
+    provider = directory / "src/c.ccx"
+    original = provider.read_text()
+    command = [compiler, "build", "tools/target.ccx", "--emit=host-c", "-o", "unsupported.c"]
+    for definition in ("export int helper(void) { return 0; }", "export const int exported_step = 2;"):
+        provider.write_text(f"{original}\n{definition}\n")
+        diagnostic = run(command, directory, expected=1)
+        if "host C imports require declaration interfaces" not in diagnostic:
+            raise AssertionError(diagnostic)
+    provider.write_text(f"module {ENTRY}first;\n"
+                        "export struct Counter { int value; int get(void) const; };\n")
+    diagnostic = run([compiler, "build", "tools/c.ccx", "--emit=host-c", "-o", "legacy.c"],
+                     directory, expected=1)
+    if "host C output requires impl method definitions" not in diagnostic:
+        raise AssertionError(diagnostic)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("compiler", type=Path)
+    parser.add_argument("--cc", default=os.environ.get("CCX_TEST_CLANG", "clang"))
+    parser.add_argument("--native-target")
+    parser.add_argument("--native-runner", nargs="*", default=[])
+    parser.add_argument("--instrumented", action="store_true")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="ccx-host-methods-") as temporary:
+        compiler = args.compiler.resolve()
+        directory = Path(temporary)
+        check(compiler, args.cc, args.native_target, args.native_runner, directory, args.instrumented)
+        check_unsupported(compiler, directory)
+    print("PASS imported methods in separately linked host C projections")
+
+
+if __name__ == "__main__":
+    main()

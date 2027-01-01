@@ -379,22 +379,7 @@ static void host_view_error(Frontend *c, source::Location loc, const char *messa
     }
 }
 
-static void host_method_name(char *out, const char *symbol)
-{
-    const char prefix[] = "__ccx_m_";
-    abi::strcpy(out, prefix);
-    out += sizeof prefix - 1;
-    symbol += sizeof prefix - 1;
-    for (; *symbol; ++symbol) {
-        if (*symbol == '.' || *symbol == '_') {
-            *out++ = '_';
-            *out++ = *symbol == '.' ? 'd' : 'u';
-        } else {
-            *out++ = *symbol;
-        }
-    }
-    *out = 0;
-}
+static void host_record_reference(Frontend *c, unsigned record, const char *start, int imported);
 
 static types::Type abi_type(Frontend *c, CType t, types::Byval *byval, source::Location loc)
 {
@@ -1024,6 +1009,7 @@ static CType base_type(Frontend *c, int file_scope)
         int index;
         if (!is_union)
             abi::expect(p, "struct");
+        const char *tag_start = p->token_start;
         if (!is(c, "{")) {
             check_test_name(c, p->text, p->loc);
             imported = read_name(c, p, id);
@@ -1041,6 +1027,8 @@ static CType base_type(Frontend *c, int file_scope)
         } else if (c->records.items[index]->is_union != is_union) {
             abi::fail(p->loc, "tag already names a different record kind", tag);
         }
+        if (c->host_c && tag[0])
+            host_record_reference(c, (unsigned)index, tag_start, imported != nullptr);
         if (abi::take(p, "{")) {
             if (imported)
                 abi::fail(loc, "cannot define an imported structure", tag);

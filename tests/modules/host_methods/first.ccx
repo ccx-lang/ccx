@@ -1,0 +1,32 @@
+module tests.host_methods.first;
+
+static const int step[2] = {1, 2}, bias = 1;
+static struct State { int extra; } state = {0};
+
+static int add(int value)
+{
+    return value ? value + step[1] - bias + state.extra : 0;
+}
+
+export struct Counter { int value; struct State state; };
+
+struct Hidden { int value; };
+impl Hidden {
+    int read(void) const { return self->value; }
+}
+
+impl Counter {
+    int twice(void) const { return self->get() * 2; }
+
+    int get(void) const
+    {
+        const struct Hidden value = {self->value};
+        return add(value.read());
+    }
+
+    struct Counter next(int increment) const
+    {
+        struct Counter result = {self->value + increment, {0}};
+        return result;
+    }
+}

@@ -30,7 +30,7 @@ export enum {
     MAX_BYVAL = 4096,
     MAX_INPUTS = 1408,
     MAX_FUNCS = 2304,
-    MAX_GLOBALS = 4480,
+    MAX_GLOBALS = 4608,
     MAX_GLOBAL_SIZE = (32 * 1024 * 1024),
     MAX_INITIALIZED_DATA = (2 * 1024 * 1024),
     MAX_BLOCKS = 256,
@@ -765,11 +765,21 @@ export typedef struct {
     char alias[NAME_SIZE];
 } SourceImport;
 
+export enum HostEditFlag {
+    HOST_EDIT_TAG_REFERENCE = 1,
+    HOST_EDIT_SKIP = 2,
+    HOST_EDIT_PRIVATE_PROTOTYPE = 4,
+    HOST_EDIT_ORDINARY = 8,
+    HOST_EDIT_DEFINITION = 16,
+    HOST_EDIT_DEPENDENCY_ONLY = 32
+};
+
 export typedef struct {
     const char *start, *end;
-    const char *signature, *body;
+    const char *signature, *body, *dependency_end;
     int order;
-    char text[3 * NAME_SIZE + 32];
+    unsigned flags, function, record, tag_offset;
+    char text[4 * NAME_SIZE + 32];
 } HostEdit;
 
 export enum DefinitionFlag {
@@ -822,7 +832,8 @@ export struct SourceModule {
     ElfReloc elf_relocs[MAX_ELF_RELOC_KINDS];
     unsigned import_count, build_index;
     ModuleKind kind;
-    int visit, defines_symbols, test_root, test_module, host_method_edits;
+    int visit, defines_non_method_symbols, test_root, test_module;
+    int host_method_edits, host_namespaced_tags;
     unsigned char interface_digest[DIGEST_SIZE], cache_key[DIGEST_SIZE];
     unsigned char *artifact, *interface_data;
     size_t interface_size, object_size;
