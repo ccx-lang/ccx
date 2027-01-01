@@ -208,10 +208,10 @@ class Workspace:
         self.names[compiler] = name
         return compiler, build.export_tree(tree, self.cache)
 
-    def named(self, compiler, action, *args):
+    def named(self, compiler, action, *args, **kwargs):
         """Run ACTION, prefixing a build error with the revision of COMPILER."""
         try:
-            return action(*args)
+            return action(*args, **kwargs)
         except BuildError as error:
             raise BuildError(f"{self.names.get(compiler, compiler)}: {error}") from error
 
@@ -219,9 +219,16 @@ class Workspace:
         return self.named(compiler, build.build_layouts, compiler, compiler_root, self.root, self.target, seed,
                           LAYOUTS, directory)
 
+    def migrated_frozen_source(self, tree, patch, digest):
+        return build.migrated_frozen_source(tree, patch, digest, self.cache)
+
+    def preflight(self, compiler, compiler_root, source_root, level, directory):
+        self.named(compiler, build.build_program, compiler, compiler_root, source_root, self.target,
+                   level, directory, timeout=TIMEOUT_SECONDS)
+
     def text_bytes(self, compiler, compiler_root, source_root, directory):
         return self.named(compiler, build.program_text_bytes, compiler, compiler_root, source_root, self.target,
-                          directory)
+                          directory, timeout=TIMEOUT_SECONDS)
 
     def reference(self, compiler, compiler_root, directory):
         return self.named(compiler, build_reference, compiler, self.root, compiler_root, self.target,
@@ -251,7 +258,7 @@ class Workspace:
                     raise
                 wall = time.monotonic_ns() - start
         if process.returncode:
-            raise BuildError(f"{self.names.get(compiler, compiler)}: -{level} build of the frozen compiler failed, "
+            raise BuildError(f"{self.names.get(compiler, compiler)}: -{level} build of migrated frozen source failed, "
                              f"see {directory / 'compile.log'}")
         return {"cpu_ns": cpu, "wall_ns": wall}
 
@@ -861,6 +868,14 @@ def gate(args, workspace, measure, run, report, log):
     report["attempts"] = earlier_attempts(workspace.cache, run, base_tree, candidate_tree)
     kept = report["samples"] = {"compile": [], "warmup": [], "main": [], "remeasure": [], "rerun": [], "confirm": []}
 
+    try:
+        patch = (workspace.root / build.FROZEN_PATCH).read_bytes()
+    except OSError as error:
+        raise BuildError(f"cannot read {build.FROZEN_PATCH}: {error}. Update {build.FROZEN_PATCH}") from error
+    digest = hashlib.sha256(patch).hexdigest()
+    report["frozen"]["patch_sha256"] = digest
+    frozen_root = workspace.migrated_frozen_source(frozen_tree, patch, digest)
+
     history_groups = defaultdict(list)
     if not skip_history:
         for name, rev in workspace.history(names).items():
@@ -871,16 +886,26 @@ def gate(args, workspace, measure, run, report, log):
     log("building compilers")
     sides = {"base": workspace.compiler(base), "candidate": workspace.compiler(candidate)}
     frozen = workspace.compiler(FROZEN_REVISION)
-    history_sides = {rev: workspace.compiler(rev) for rev in history_groups}
+    input_compilers = {**sides, "frozen": frozen}
     report["digests"] = {"compilers": {label: file_sha256(compiler) for label, (compiler, _) in
-                                       {**sides, "frozen": frozen}.items()}}
+                                       input_compilers.items()}}
 
-    log("measuring the compiler's own text")
-    size_directory = run / "size"
-    base_root = sides["base"][1]
-    base_bytes = workspace.text_bytes(*sides["base"], base_root, size_directory / "base")
-    candidate_bytes = workspace.text_bytes(*sides["candidate"], base_root, size_directory / "candidate")
-    report["size"] = {"base_bytes": base_bytes, "candidate_bytes": candidate_bytes, "status": None}
+    log("checking migrated frozen source")
+    size = {"status": None}
+    for label, compiler in input_compilers.items():
+        for level in LEVELS:
+            directory = run / "preflight" / label / level
+            try:
+                if label in sides and level == "O1":
+                    size[f"{label}_bytes"] = workspace.text_bytes(*compiler, frozen_root, directory)
+                else:
+                    workspace.preflight(*compiler, frozen_root, level, directory)
+            except (BuildError, OSError) as error:
+                raise BuildError(f"{label} -{level}: migrated frozen source failed: {error}. "
+                                 f"Update {build.FROZEN_PATCH}") from error
+    report["size"] = size
+    base_bytes, candidate_bytes = size["base_bytes"], size["candidate_bytes"]
+    history_sides = {rev: workspace.compiler(rev) for rev in history_groups}
 
     rng = random.Random(workspace.new_seed())
     compilers = {base_tree: sides["base"], candidate_tree: sides["candidate"], frozen_tree: frozen}
@@ -896,7 +921,7 @@ def gate(args, workspace, measure, run, report, log):
 
     def timed_compile(levels):
         try:
-            return measure_compile(workspace, compilers, frozen[1], run / "compile", rng, log, machine, measure_args,
+            return measure_compile(workspace, compilers, frozen_root, run / "compile", rng, log, machine, measure_args,
                                    pace, levels, kept["compile"], jobs)
         except HostBusy as error:
             raise HostBusy(f"{error}. {advice()}") from error

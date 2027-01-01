@@ -1,0 +1,693 @@
+diff --git a/runtime/host_platform.ccx b/runtime/host_platform.ccx
+index ec4a25d..e4443fd 100644
+--- a/runtime/host_platform.ccx
++++ b/runtime/host_platform.ccx
+@@ -222,7 +222,7 @@ static void close_test_output(HostStream *stream, const char *path)
+ 
+ /* Returns the handle of the started test, or -1 when it could not be started. The paths stay in
+    use until host_wait_test returns the handle. */
+-extern "C" int host_start_test(char **arguments, char **environment, unsigned start_timeout_ms,
++extern "C" int host_start_test(char **arguments, const char *const *environment, unsigned start_timeout_ms,
+                                unsigned timeout_ms, const char *outcome_path, const char *output_path,
+                                const char *error_path)
+ {
+diff --git a/runtime/linux.ccx b/runtime/linux.ccx
+index 85b477f..36cfff9 100644
+--- a/runtime/linux.ccx
++++ b/runtime/linux.ccx
+@@ -494,7 +494,7 @@ static long test_signal_mask(unsigned long *saved, int block)
+ /* Runs in the forked child: start a process group for the test and its descendants, take input
+    from /dev/null and send output to the files the parent opened, then execute the program. */
+ #attr[noreturn]
+-static void exec_test(char **arguments, char **environment, long output, long errors,
++static void exec_test(char **arguments, const char *const *environment, long output, long errors,
+                       unsigned long *signal_mask)
+ {
+     const char *file = arguments[0], *end = file;
+@@ -515,7 +515,7 @@ static void exec_test(char **arguments, char **environment, long output, long er
+     } else {
+         const char *dirs = "/usr/bin:/bin";
+         size_t length = strlen(file);
+-        for (char **entry = environment; *entry; ++entry)
++        for (const char *const *entry = environment; *entry; ++entry)
+             if (!strncmp(*entry, "PATH=", 5)) {
+                 dirs = *entry + 5;
+                 break;
+@@ -568,7 +568,7 @@ static void close_test_output(long fd, const char *path)
+ /* Returns the handle of the started test, or -1 when it could not be started. The paths stay in
+    use until host_wait_test returns the handle. The output files are closed on exec, so each test
+    keeps only its own. */
+-extern "C" int host_start_test(char **arguments, char **environment, unsigned start_timeout_ms,
++extern "C" int host_start_test(char **arguments, const char *const *environment, unsigned start_timeout_ms,
+                                unsigned timeout_ms, const char *outcome_path, const char *output_path,
+                                const char *error_path)
+ {
+diff --git a/src/abi.ccx b/src/abi.ccx
+index 4a31178..36cc230 100644
+--- a/src/abi.ccx
++++ b/src/abi.ccx
+@@ -13,7 +13,7 @@ export extern "C" void host_failure_status(int status);
+    program has START_TIMEOUT_MS to write its first record there and TIMEOUT_MS from then on;
+    without one TIMEOUT_MS counts from the start of the process. Returns a handle below
+    types::MAX_TEST_JOBS, or -1 when the process could not be created. */
+-export extern "C" int host_start_test(char **arguments, char **environment, unsigned start_timeout_ms,
++export extern "C" int host_start_test(char **arguments, const char *const *environment, unsigned start_timeout_ms,
+                                        unsigned timeout_ms, const char *outcome_path, const char *output_path,
+                                        const char *error_path);
+ /* Wait for any started test to end and return its handle with its wait status, -1 when waiting
+diff --git a/src/build.ccx b/src/build.ccx
+index ff306d6..b00f7e2 100644
+--- a/src/build.ccx
++++ b/src/build.ccx
+@@ -172,7 +172,7 @@ impl Manifest {
+         self->wasm_exports[self->wasm_export_count++] = (types::WasmExport){value, symbol, loc};
+     }
+ 
+-    types::SourceModule *find_module(const char *id) const
++    types::SourceModule *find_module(const char *id)
+     {
+         unsigned i;
+         for (i = 0; i < self->module_count; ++i)
+@@ -378,7 +378,7 @@ static int import_config(types::Parser *p, const types::Target *target)
+ 
+ /* Resolves an import to a manifest module or a target module. A manifest cannot supply a target module
+    either, so single-file compilation suggests a manifest only for source modules. */
+-static types::SourceModule *import_module(const Manifest *m, const types::Target *target,
++static types::SourceModule *import_module(Manifest *m, const types::Target *target,
+                                           types::SourceModule *builtins, const char *id, source::Location loc)
+ {
+     types::SourceModule *found = m->find_module(id);
+@@ -395,7 +395,7 @@ static types::SourceModule *import_module(const Manifest *m, const types::Target
+     return found;
+ }
+ 
+-static void read_module(const Manifest *m, const types::Target *target, types::SourceModule *unit,
++static void read_module(Manifest *m, const types::Target *target, types::SourceModule *unit,
+                         types::SourceModule *builtins, const types::SourceModule *parent)
+ {
+     types::CSource source = {0};
+@@ -450,7 +450,7 @@ static void read_module(const Manifest *m, const types::Target *target, types::S
+ }
+ 
+ typedef struct ModuleBuild {
+-    const Manifest *manifest;
++    Manifest *manifest;
+     const types::Target *target;
+     types::SourceModule builtins[2];
+     types::SourceModule *order[types::MAX_INPUTS];
+@@ -468,7 +468,7 @@ impl ModuleBuild {
+         unit->visit = 1;
+         read_module(self->manifest, self->target, unit, self->builtins, nullptr);
+         for (i = 0; i < unit->import_count; ++i) {
+-            const types::SourceImport *import = &unit->imports[i];
++            types::SourceImport *import = &unit->imports[i];
+             self->visit(import->module, import->loc, test_import);
+         }
+         if (unit->test_root && unit->test_path) {
+@@ -479,7 +479,7 @@ impl ModuleBuild {
+             unit->test_source = test;
+             read_module(self->manifest, self->target, test, self->builtins, unit);
+             for (i = 0; i < test->import_count; ++i) {
+-                const types::SourceImport *import = &test->imports[i];
++                types::SourceImport *import = &test->imports[i];
+                 self->visit(import->module, import->loc, import);
+             }
+         }
+@@ -723,7 +723,7 @@ static void host_range(HostText *text, const types::SourceModule *unit, const ty
+     text->append(start, (types::size_t)(end - start));
+ }
+ 
+-static void host_view(HostText *text, const types::SourceModule *unit, const types::Target *target,
++static void host_view(HostText *text, types::SourceModule *unit, const types::Target *target,
+                       const char *include)
+ {
+     types::Parser first = unit->body;
+@@ -747,7 +747,7 @@ static void host_view(HostText *text, const types::SourceModule *unit, const typ
+ }
+ 
+ impl ModuleBuild {
+-    void write_host_views(const types::SourceModule *entry, const char *output) const
++    void write_host_views(types::SourceModule *entry, const char *output)
+     {
+         HostText text = {0};
+         char *header = nullptr;
+@@ -761,7 +761,7 @@ impl ModuleBuild {
+                 abi::fail((source::Location){0}, "host C output requires an entry module for imported interfaces",
+                           nullptr);
+             for (i = 0; i < self->count; ++i) {
+-                const types::SourceModule *unit = self->order[i];
++                types::SourceModule *unit = self->order[i];
+                 if (unit == entry)
+                     continue;
+                 if (unit->defines_symbols)
+@@ -806,7 +806,7 @@ static void insert_function(types::Module *view, const types::Function *function
+ {
+     unsigned at = view->count;
+     types::Function *copy = abi::ir_append_function(view, function->loc);
+-    *copy = *function;
++    *copy = *(types::Function *)function;
+     copy->declared = declared;
+     while (at && abi::strcmp(function->name, view->functions[at - 1]->name) < 0) {
+         view->functions[at] = view->functions[at - 1];
+@@ -822,7 +822,7 @@ static void insert_global(types::Module *view, const types::Global *global, int
+         view->globals[at] = view->globals[at - 1];
+         --at;
+     }
+-    view->globals[at] = *global;
++    view->globals[at] = *(types::Global *)global;
+     view->globals[at].declared = declared;
+ }
+ 
+@@ -835,7 +835,7 @@ static int object_view(types::Module *view, const types::IRSymbolIndex *index,
+     int has_definitions = 0;
+     view->count = view->global_count = view->relocation_count = view->coverage_storage = 0;
+     /* The shallow function copies still refer to anchors in the source module. */
+-    view->attributes = ir->attributes;
++    view->attributes = (types::MetaPool *)ir->attributes;
+     for (i = 0; i < ir->count; ++i) {
+         const types::Function *function = ir->functions[i];
+         unsigned j;
+@@ -872,7 +872,7 @@ static int object_view(types::Module *view, const types::IRSymbolIndex *index,
+     /* Keep synthesized globals in the order they were created in this module. */
+     for (i = 0; i < ir->global_count; ++i)
+         if (symbols.globals[i] && generated_global(&ir->globals[i]))
+-            view->globals[view->global_count++] = ir->globals[i];
++            view->globals[view->global_count++] = *(types::Global *)&ir->globals[i];
+     if (ir->coverage_storage)
+         view->coverage_storage = 1 + (unsigned)abi::ir_global(view, ir->globals[ir->coverage_storage - 1].name);
+     return 1;
+@@ -1573,9 +1573,9 @@ static void module_key(const types::ModuleCache *cache, types::SourceModule *mod
+         digest_string(&digest, module->path);
+     }
+     if (cache->profile_samples)
+-        digest_module_feedback(&digest, cache->profile_pool, cache->profile_samples, module->path, "ccx-profile-1");
++        digest_module_feedback(&digest, (types::MetaPool *)cache->profile_pool, cache->profile_samples, module->path, "ccx-profile-1");
+     if (cache->alignment_requests)
+-        module->alignment.requested = digest_module_feedback(&digest, cache->profile_pool, cache->alignment_requests,
++        module->alignment.requested = digest_module_feedback(&digest, (types::MetaPool *)cache->profile_pool, cache->alignment_requests,
+                                                               module->path, "ccx-loop-align-1");
+     digest_string(&digest, module->name);
+     digest_number(&digest, module == entry);
+@@ -1927,7 +1927,7 @@ impl ModuleBuild {
+             types::MetaMapBlock *block = objects->maps ? &objects->maps[count] : nullptr;
+             types::ElfObjectAlternative *alternative = objects->alternatives ? &objects->alternatives[count] : nullptr;
+             types::MetaMapBlock *aligned = objects->aligned_maps ? &objects->aligned_maps[count] : nullptr;
+-            types::SourceModule *module = self->order[unit];
++            types::SourceModule *module = (types::SourceModule *)self->order[unit];
+             if (module->artifact) {
+                 if (module->object_size) {
+                     object->path = module->path;
+@@ -1963,7 +1963,7 @@ impl ModuleBuild {
+                         }
+                         int requested = module->alignment.requested;
+                         if (alternative && !cache->directory)
+-                            requested = abi::ir_meta_visit_profile(cache->profile_pool, cache->alignment_requests,
++                            requested = abi::ir_meta_visit_profile((types::MetaPool *)cache->profile_pool, cache->alignment_requests,
+                                                                    module->path, nullptr, nullptr);
+                         if (requested)
+                             abi::compile_elf_alignment_plan(code, view, self->target, map, &heads);
+@@ -2216,7 +2216,7 @@ static int check_source_usage(const Manifest *manifest, const types::SourceModul
+     return rejected;
+ }
+ 
+-static unsigned compile_modules(const Manifest *m, const types::Target *t, types::Module *ir, types::Code *code,
++static unsigned compile_modules(Manifest *m, const types::Target *t, types::Module *ir, types::Code *code,
+                                 BuildImages *objects, types::BuildFormat format, const char *output,
+                                 const types::ModuleCache *cache, BuildStats *stats, types::Coverage *coverage,
+                                 types::Optimization optimization, types::TestSuite *tests)
+@@ -2362,21 +2362,21 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
+     abi::host_resize(source_map.ranges.data, 0);
+     abi::host_resize(loop_ranges.data, 0);
+     for (i = 0; i < m->module_count; ++i) {
+-        types::SourceModule *test = m->modules[i].test_source;
++        types::SourceModule *test = (types::SourceModule *)m->modules[i].test_source;
+         if (test) {
+             abi::host_resize(test->text, 0);
+             abi::host_resize(test->imports, 0);
+             abi::host_resize(test, 0);
+         }
+         if (!m->modules[i].artifact) {
+-            abi::host_resize(m->modules[i].inline_data, 0);
+-            abi::host_resize(m->modules[i].inline_origin_data, 0);
++            abi::host_resize((void *)m->modules[i].inline_data, 0);
++            abi::host_resize((void *)m->modules[i].inline_origin_data, 0);
+         }
+-        abi::host_resize(m->modules[i].text, 0);
+-        abi::host_resize(m->modules[i].imports, 0);
+-        abi::host_resize(m->modules[i].host_edits, 0);
+-        abi::host_resize(m->modules[i].usage.definitions, 0);
+-        abi::host_resize(m->modules[i].usage.references, 0);
++        abi::host_resize((void *)m->modules[i].text, 0);
++        abi::host_resize((void *)m->modules[i].imports, 0);
++        abi::host_resize((void *)m->modules[i].host_edits, 0);
++        abi::host_resize((void *)m->modules[i].usage.definitions, 0);
++        abi::host_resize((void *)m->modules[i].usage.references, 0);
+     }
+     return object_count;
+ }
+@@ -3169,7 +3169,7 @@ static int start_test(TestRun *run, const types::TestSuite *suite, const types::
+         *arguments++ = variant.text;
+     *arguments++ = run->result.path;
+     *arguments = nullptr;
+-    handle = abi::host_start_test(argv, options->environment, options->start_timeout_ms, timeout_ms,
++    handle = abi::host_start_test(argv, (const char *const *)options->environment, options->start_timeout_ms, timeout_ms,
+                                   run->result.path, run->output, run->errors);
+     if (handle < 0)
+         finish_test(run, suite, TEST_NOT_STARTED, 0);
+@@ -3508,7 +3508,7 @@ enum { MUTANT_LOOKAHEAD = 64 };
+ 
+ static MutantRun *mutant_run(const MutantVerdict *verdict, unsigned test)
+ {
+-    MutantRun *run = verdict->runs;
++    MutantRun *run = (MutantRun *)verdict->runs;
+     while (run && run->test != test)
+         run = run->next;
+     return run;
+@@ -3955,7 +3955,7 @@ static void prepare_batch(BatchProgram *batch, unsigned index, const char *direc
+         abi::host_cache_directory(test_text(&batch->folder));
+     values[0] = test_text(&batch->folder);
+     test_format(&batch->program, "%s/suite", values);
+-    objects[0] = suite->batches[index].object;
++    objects[0] = *(types::ObjectImage *)&suite->batches[index].object;
+     link_test_program((char *)test_text(&batch->program), target, module, code, objects);
+ }
+ 
+diff --git a/src/c.ccx b/src/c.ccx
+index 9cd6479..e512956 100644
+--- a/src/c.ccx
++++ b/src/c.ccx
+@@ -1832,7 +1832,7 @@ static int coverage_constant(const types::Function *f, const types::Value *value
+     if (!coverage_constant(f, &op->args[0], &lhs, budget) ||
+         (op->kind != types::CAST && !coverage_constant(f, &op->args[1], &rhs, budget)))
+         return 0;
+-    types::Operation folded = *op;
++    types::Operation folded = *(types::Operation *)op;
+     folded.args[0].name[0] = folded.args[1].name[0] = 0;
+     folded.args[0].data.integer = lhs;
+     folded.args[1].data.integer = rhs;
+@@ -7210,7 +7210,7 @@ static void add_target_imports(Frontend *c, const types::SourceModule *unit, uns
+ {
+     unsigned j;
+     for (j = 0; j < unit->import_count; ++j) {
+-        types::SourceModule *module = unit->imports[j].module;
++        types::SourceModule *module = (types::SourceModule *)unit->imports[j].module;
+         unsigned flag = 1u << module->kind, k = 0;
+         const char *name;
+         int value;
+diff --git a/src/code.ccx b/src/code.ccx
+index a081d94..40b3dc8 100644
+--- a/src/code.ccx
++++ b/src/code.ccx
+@@ -476,7 +476,7 @@ static int measure_intervals(const types::Function *f, const types::Target *targ
+         for (unsigned e = 0; e < live->count; ++e)
+             live->successors[e] = term->payload.edges[e].block - 1;
+         for (unsigned i = block->first; i < block->end; ++i) {
+-            types::Operation *op = &f->op[i];
++            types::Operation *op = (types::Operation *)&f->op[i];
+             types::OperationInputs inputs;
+             int copy_result = op->return_layout.size && !abi::code_byval_indirect(target, op->return_layout);
+             abi::ir_operation_inputs(&inputs, f, op);
+@@ -742,7 +742,7 @@ static int parameter_live_after_result(const types::Function *f, const LiveBlock
+             return 1;
+     for (unsigned i = (unsigned)definition->order + 1; i < f->block[first].end; ++i) {
+         types::OperationInputs inputs;
+-        abi::ir_operation_inputs(&inputs, f, &f->op[i]);
++        abi::ir_operation_inputs(&inputs, f, (types::Operation *)&f->op[i]);
+         for (unsigned a = 0; a < inputs.count; ++a)
+             if (is_definition(inputs.values[a], parameter))
+                 return 1;
+@@ -1220,7 +1220,7 @@ static int weighted_spill_costs(const types::Function *f, const LiveInterval *in
+         unsigned weight = weights[b];
+         for (unsigned i = f->block[b].first; i < f->block[b].end; ++i) {
+             types::OperationInputs inputs;
+-            abi::ir_operation_inputs(&inputs, f, &f->op[i]);
++            abi::ir_operation_inputs(&inputs, f, (types::Operation *)&f->op[i]);
+             for (unsigned a = 0; a < inputs.count; ++a) {
+                 if (inputs.values[a]->name[0]) {
+                     unsigned id = (unsigned)inputs.values[a]->data.definition - 1;
+@@ -1306,7 +1306,7 @@ impl MachineRegisterScan {
+             }
+     }
+ 
+-    void fill_gaps(const types::Function *f, const BlockFrequency *flow, types::uint64_t preserved) const
++    void fill_gaps(const types::Function *f, const BlockFrequency *flow, types::uint64_t preserved)
+     {
+         /* Index the existing assignments in scan order. A new assignment
+            must fit before the next occupant as well as after the last one. */
+@@ -1354,7 +1354,7 @@ impl MachineRegisterScan {
+     }
+ }
+ 
+-static void reduce_nested_spills(const types::Function *f, const MachineRegisterScan *scan,
++static void reduce_nested_spills(const types::Function *f, MachineRegisterScan *scan,
+                                  types::uint64_t leaf, types::uint64_t preserved, const BlockFrequency *flow,
+                                  const types::uint64_t *cost)
+ {
+@@ -1726,7 +1726,7 @@ static void machine_load_operands(const MachineInstruction *instruction, types::
+ 
+ static MachineInstruction *machine_instruction(const MachineFunction *machine, unsigned index)
+ {
+-    return &machine->pages[index / MACHINE_PAGE_SIZE][index % MACHINE_PAGE_SIZE];
++    return (MachineInstruction *)&machine->pages[index / MACHINE_PAGE_SIZE][index % MACHINE_PAGE_SIZE];
+ }
+ 
+ static MachineInstruction *machine_add(MachineFunction *machine, unsigned offset, unsigned groups)
+@@ -5162,7 +5162,7 @@ extern "C" int code_apply_loop_alignment(types::Code *code, const types::Module
+     /* Move whole functions from the end so their local branches keep their
+        displacements. Fixups and map ranges are grouped in emission order. */
+     for (unsigned i = m->count; i && heads[i - 1]; --i) {
+-        types::Function *f = m->functions[i - 1];
++        types::Function *f = (types::Function *)m->functions[i - 1];
+         if (f->declared)
+             continue;
+         unsigned delta = heads[i - 1], previous = i > 1 ? heads[i - 2] : 0;
+diff --git a/src/elf.ccx b/src/elf.ccx
+index e6e97d4..0da9ebb 100644
+--- a/src/elf.ccx
++++ b/src/elf.ccx
+@@ -1952,7 +1952,7 @@ static unsigned char *finish_aligned_image(const types::Target *target, types::M
+ 
+     types::ObjectImage *selected = abi::host_resize(nullptr, count * sizeof *selected);
+     for (unsigned i = 0; i < count; ++i)
+-        selected[i] = alternatives[i].image.bytes ? alternatives[i].image : images[i];
++        selected[i] = alternatives[i].image.bytes ? *(types::ObjectImage *)&alternatives[i].image : *(types::ObjectImage *)&images[i];
+     abi::host_resize(ordinary, 0);
+     abi::ir_free_module(symbols);
+     abi::code_reset(code);
+diff --git a/src/ir.ccx b/src/ir.ccx
+index eea6867..887b7a7 100644
+--- a/src/ir.ccx
++++ b/src/ir.ccx
+@@ -429,7 +429,7 @@ extern "C" void ir_copy_edge(types::OperandPool *pool, types::Edge *out, const t
+         args = (types::Value *)take_operands(pool, source->argc * sizeof *args);
+         abi::memcpy(args, source->args, source->argc * sizeof *args);
+     }
+-    *out = *source;
++    *out = *(types::Edge *)source;
+     out->args = args;
+ }
+ 
+@@ -1285,7 +1285,7 @@ static types::IRSymbol *symbol_entry(const types::IRSymbolIndex *symbols, const
+         hash = (hash ^ (unsigned char)*p) * 16777619U;
+     unsigned slot = hash & symbols->mask;
+     for (;;) {
+-        types::IRSymbol *entry = &symbols->entries[slot];
++        types::IRSymbol *entry = (types::IRSymbol *)&symbols->entries[slot];
+         if (!entry->function && !entry->object)
+             return entry;
+         const char *candidate = entry->function ? m->functions[entry->function - 1]->name :
+@@ -1649,7 +1649,7 @@ static void validate_step(types::Module *m, const char *pass, const types::IRPro
+     types::uint64_t begin = profile ? profile->clock() : 0;
+     validate_module(m, pass);
+     if (profile)
+-        profile->record(profile->state, "validation", pass ? "output" : "input", 1, profile->clock() - begin);
++        profile->record((void *)profile->state, "validation", pass ? "output" : "input", 1, profile->clock() - begin);
+ }
+ 
+ extern "C" void ir_process_profiled(types::Module *m, const types::Target *target,
+@@ -1659,7 +1659,7 @@ extern "C" void ir_process_profiled(types::Module *m, const types::Target *targe
+     validate_step(m, nullptr, profile);
+     for (i = 0; i < count; ++i) {
+         abi::ir_save_attribute_shapes(m);
+-        passes[i].run(m, target, passes[i].state);
++        passes[i].run(m, target, (void *)passes[i].state);
+         validate_step(m, passes[i].name, profile);
+     }
+ }
+diff --git a/src/ir_attributes.ccx b/src/ir_attributes.ccx
+index 50905b6..d2d50e5 100644
+--- a/src/ir_attributes.ccx
++++ b/src/ir_attributes.ccx
+@@ -55,7 +55,7 @@ static unsigned hash_bytes(const unsigned char *bytes, types::size_t size)
+     return hash;
+ }
+ 
+-static void index_slice(const types::MetaIntern *table, const types::MetaSlice *slices, unsigned id)
++static void index_slice(types::MetaIntern *table, const types::MetaSlice *slices, unsigned id)
+ {
+     unsigned mask = table->slot_count - 1;
+     unsigned slot = slices[id - 1].hash & mask;
+@@ -1104,7 +1104,7 @@ static void find_shared_dependency(const types::MetaPool *pool, const types::Met
+ {
+     unsigned id = (unsigned)value->a;
+     if (value->tag == types::META_NODE) {
+-        TextNode *nodes = pool->text_nodes.data;
++        TextNode *nodes = (TextNode *)pool->text_nodes.data;
+         if (!(nodes[id - 1].flags & META_DISTINCT)) {
+             add_attribute_user(links, heads, id, owner);
+             ++nodes[owner - 1].pending;
+@@ -3041,7 +3041,7 @@ static unsigned profile_lower_bound(const types::MetaPool *pool, const types::Me
+ static ProfileSample *profile_sample(const types::MetaPool *pool, const types::MetaBuffer *samples,
+                                      const ProfileSample *key)
+ {
+-    ProfileSample *rows = samples->data;
++    ProfileSample *rows = (ProfileSample *)samples->data;
+     unsigned first = profile_lower_bound(pool, samples, key);
+     if (first < samples->count && !profile_key_before(pool, key, &rows[first]))
+         return &rows[first];
+@@ -3199,11 +3199,11 @@ static unsigned projected_anchor(const types::MetaPool *from, types::MetaPool *t
+ 
+ extern "C" void ir_inline_origins_project(const types::Module *source, types::Module *image, unsigned first)
+ {
+-    types::MetaPool *from = source->attributes;
++    const types::MetaPool *from = source->attributes;
+     unsigned count = from->nodes.count - first;
+     types::MetaMapKey *keys = zero_index(count, sizeof *keys);
+     unsigned *nodes = zero_index(count, sizeof *nodes);
+-    source_keys(keys, from, image, first);
++    source_keys(keys, (types::MetaPool *)from, image, first);
+     types::MetaPool *to = module_pool(image);
+     for (unsigned i = 0; i < count; ++i) {
+         if (!keys[i].symbol)
+@@ -3581,7 +3581,7 @@ extern "C" void ir_meta_map_rows(const types::MetaPool *pool, const types::MetaM
+    the index and invalidates it on attachment edits and IR changes. */
+ static const types::MetaIndex *indexed(const types::Module *m)
+ {
+-    types::MetaPool *pool = m->attributes;
++    types::MetaPool *pool = (types::MetaPool *)m->attributes;
+     if (!pool->index) {
+         pool->index = abi::host_resize(nullptr, sizeof *pool->index);
+         *pool->index = (types::MetaIndex){0};
+diff --git a/src/macho.ccx b/src/macho.ccx
+index 97799a7..4d2bf1b 100644
+--- a/src/macho.ccx
++++ b/src/macho.ccx
+@@ -463,7 +463,7 @@ static void input_section(MachLink *link, const types::ObjectImage *input, const
+         section->merged = align_to(code->size, section->alignment);
+         if (padding) {
+             section->merged += padding->prefix;
+-            section->shifts = padding->shifts;
++            section->shifts = *(types::TextShifts *)&padding->shifts;
+             if (section->shifts.count)
+                 size += section->shifts.entries[section->shifts.count - 1].shift;
+         }
+@@ -1110,7 +1110,7 @@ static void layout_executable(MachLayout *layout, const types::Code *code, unsig
+     layout->linkedit_addr = layout->addr[MACH_DATA] + layout->data_vm_size;
+ }
+ 
+-static void resolve_external_pointer(const MachLink *link, MachLayout *layout, const MachRelocation *fix)
++static void resolve_external_pointer(MachLink *link, MachLayout *layout, const MachRelocation *fix)
+ {
+     const LinkedMachSymbol *symbol = &link->symbols[fix->symbol];
+     unsigned segment = fix->section == MACH_CONST ? SEG_CONST : SEG_DATA;
+@@ -1126,7 +1126,7 @@ static void resolve_external_pointer(const MachLink *link, MachLayout *layout, c
+     }
+ }
+ 
+-static void resolve_external_arm(const MachLink *link, MachLayout *layout, const MachRelocation *fix)
++static void resolve_external_arm(MachLink *link, MachLayout *layout, const MachRelocation *fix)
+ {
+     const LinkedMachSymbol *symbol = &link->symbols[fix->symbol];
+     types::Code *code = link->code;
+@@ -1169,7 +1169,7 @@ static void resolve_external_arm(const MachLink *link, MachLayout *layout, const
+     }
+ }
+ 
+-static void resolve_external_x86(const MachLink *link, MachLayout *layout, const MachRelocation *fix)
++static void resolve_external_x86(MachLink *link, MachLayout *layout, const MachRelocation *fix)
+ {
+     const LinkedMachSymbol *symbol = &link->symbols[fix->symbol];
+     types::uint64_t address;
+@@ -1210,7 +1210,7 @@ static void bind_got_operand(const types::Target *target, const types::Rule *rul
+     }
+ }
+ 
+-static void resolve_link(const MachLink *link, MachLayout *layout)
++static void resolve_link(MachLink *link, MachLayout *layout)
+ {
+     types::Code *code = link->code;
+     const types::Target *target = link->target;
+@@ -1535,7 +1535,7 @@ static int plan_hot_loop_padding(const MachLink *link, const types::ObjectImage
+     return !stub || target->import_count * abi::target_bytes(target, stub) <= types::MAX_NATIVE_CODE - cursor;
+ }
+ 
+-static unsigned char *executable_image(const MachLink *link, types::size_t entry, types::size_t *size,
++static unsigned char *executable_image(MachLink *link, types::size_t entry, types::size_t *size,
+                                        types::LinkedText *text)
+ {
+     const types::Code *code = link->code;
+diff --git a/src/mutate.ccx b/src/mutate.ccx
+index 5622d7e..35f9df2 100644
+--- a/src/mutate.ccx
++++ b/src/mutate.ccx
+@@ -502,7 +502,7 @@ impl Scan {
+     void offer(unsigned group, unsigned action, unsigned operand, types::int64_t value,
+                const char *opcode, const char *before, const char *after)
+     {
+-        types::TestSuite *suite = self->input->suite;
++        types::TestSuite *suite = (types::TestSuite *)self->input->suite;
+         types::Mutant *item;
+         unsigned char *tests = nullptr;
+         unsigned i;
+@@ -649,7 +649,7 @@ impl Scan {
+     /* Negate the value of && or || at the operation that reads it, reported at the operator. */
+     void negate_logical(unsigned operation)
+     {
+-        types::TestSuite *suite = self->input->suite;
++        types::TestSuite *suite = (types::TestSuite *)self->input->suite;
+         unsigned i;
+         for (i = 0; i < self->logical_count; ++i) {
+             const LogicalValue *value = &self->logical[i];
+@@ -808,7 +808,7 @@ impl Scan {
+     /* Return a default value at the entry of the function, before any of its body runs. */
+     void entry(const types::Operation *op)
+     {
+-        types::TestSuite *suite = self->input->suite;
++        types::TestSuite *suite = (types::TestSuite *)self->input->suite;
+         const types::Function *fn = self->fn;
+         unsigned first = suite->mutant_count, i;
+         /* A body that begins with a literal return already returns that value. */
+@@ -1112,7 +1112,7 @@ static unsigned logical_values(const types::MetaPool *pool, const types::Functio
+  */
+ static void find_candidates(const types::Module *module, const types::MutationInput *input)
+ {
+-    types::TestSuite *suite = input->suite;
++    types::TestSuite *suite = (types::TestSuite *)input->suite;
+     Scan scan = {0};
+     unsigned char cyclic[types::MAX_IR_OPS];
+     LogicalValue logical[types::MAX_BLOCKS];
+@@ -1279,7 +1279,7 @@ impl Path {
+     types::Operation *copy(const types::Operation *original)
+     {
+         types::Operation *op = self->op(original->loc, original->kind);
+-        *op = *original;
++        *op = *(types::Operation *)original;
+         abi::ir_copy_operands(&self->fn->operand_pool, op);
+         return op;
+     }
+@@ -1632,7 +1632,7 @@ static types::size_t mutation_rodata(const types::Module *module, const types::T
+ 
+ static void plan_batches(const types::Module *module, const types::Target *target, const types::MutationInput *input)
+ {
+-    types::TestSuite *suite = input->suite;
++    types::TestSuite *suite = (types::TestSuite *)input->suite;
+     unsigned first = 0;
+     types::size_t rodata = 0;
+     suite->batches = abi::host_resize(nullptr, suite->mutant_count * sizeof *suite->batches);
+@@ -1700,7 +1700,7 @@ static void plan_batches(const types::Module *module, const types::Target *targe
+ extern "C" void ir_plan_mutations(types::Module *module, const types::Target *target, void *state)
+ {
+     const types::MutationInput *input = state;
+-    types::TestSuite *suite = input->suite;
++    types::TestSuite *suite = (types::TestSuite *)input->suite;
+     find_candidates(module, input);
+     if (!suite->mutant_count)
+         abi::fail((source::Location){0}, "no eligible mutation candidates", nullptr);
+diff --git a/src/optimize.ccx b/src/optimize.ccx
+index 051a0a1..73c7942 100644
+--- a/src/optimize.ccx
++++ b/src/optimize.ccx
+@@ -244,7 +244,7 @@ static unsigned access_width(const Promotion *p, types::Type type)
+ static void collect_stack_access(Promotion *p, const types::Function *f, unsigned b, unsigned i,
+                                  int split)
+ {
+-    types::Operation *op = &f->op[i];
++    types::Operation *op = (types::Operation *)&f->op[i];
+     types::OperationInputs inputs;
+     unsigned j;
+     abi::ir_operation_inputs(&inputs, f, op);
+@@ -1285,7 +1285,7 @@ impl Rewrite {
+         if (self->fast_memcpy)
+             abi::memcpy(op, &f->op[index], sizeof *op);
+         else
+-            *op = f->op[index];
++            *op = *(types::Operation *)&f->op[index];
+         abi::ir_copy_operands(&self->operand_pool, op);
+         if (defines_value(op)) {
+             types::Definition *def = &self->definitions[self->def_count];
+@@ -3791,7 +3791,7 @@ static int plan_bound_loop(BoundLoop *plan, const types::Function *f, const type
+                the zero-trip exit from the header. Pass them through that exit. */
+             for (unsigned i = block->first; i < block->end; ++i) {
+                 types::OperationInputs inputs;
+-                abi::ir_operation_inputs(&inputs, f, &f->op[i]);
++                abi::ir_operation_inputs(&inputs, f, (types::Operation *)&f->op[i]);
+                 for (unsigned j = 0; j < inputs.count; ++j) {
+                     const types::Value *value = inputs.values[j];
+                     if (!value->name[0])
+@@ -4533,7 +4533,7 @@ extern "C" void inline_export_image(const types::Module *m, const types::Target
+             image->layout = m->layout;
+         }
+         types::Function *copy = abi::ir_append_function(image, f->loc);
+-        *copy = *f;
++        *copy = *(types::Function *)f;
+         copy->operand_pool = (types::OperandPool){0};
+         copy->def_capacity = f->definitions;
+         copy->block_capacity = 1;
+@@ -4763,7 +4763,7 @@ static void write_inline_call(Rewrite *out, const types::Function *f, const type
+     }
+ }
+ 
+-static void apply_inline_plan(const types::Module *m, const ImportedInline *imports, types::Function *f,
++static void apply_inline_plan(types::Module *m, ImportedInline *imports, types::Function *f,
+                               const InlinePlan *plan, int fast_memcpy)
+ {
+     Rewrite out = {0};
+@@ -5037,7 +5037,7 @@ static void record_function_passes(const Pipeline *pipeline, const types::uint64
+     const PassSchedule *schedule = pipeline->schedule;
+     if (runs)
+         for (unsigned i = 0; i < schedule->count; ++i)
+-            profile->record(profile->state, scope, schedule->passes[i].name, runs, timings[i]);
++            profile->record((void *)profile->state, scope, schedule->passes[i].name, runs, timings[i]);
+ }
+ 
+ static void record_loop_phases(const types::IRProfile *profile, const LoopProfile *loops, const char *scope)
+@@ -5047,7 +5047,7 @@ static void record_loop_phases(const types::IRProfile *profile, const LoopProfil
+     };
+     for (unsigned i = 0; i < LOOP_PHASES; ++i)
+         if (loops->samples[i].runs)
+-            profile->record(profile->state, scope, names[i], loops->samples[i].runs, loops->samples[i].elapsed);
++            profile->record((void *)profile->state, scope, names[i], loops->samples[i].runs, loops->samples[i].elapsed);
+ }
+ 
+ static void run_passes(types::Module *module, const types::Target *target, void *context)
+@@ -5108,7 +5108,7 @@ static void run_passes(types::Module *module, const types::Target *target, void
+             types::uint64_t elapsed = profile->clock() - begin;
+             for (unsigned i = 0; i < schedule->count; ++i)
+                 elapsed -= timings[i];
+-            profile->record(profile->state, "module", schedule->inline_pass, 1, elapsed);
++            profile->record((void *)profile->state, "module", schedule->inline_pass, 1, elapsed);
+             record_function_passes(pipeline, timings, "after-inline", changed);
+             record_loop_phases(profile, &loops, "after-inline-loop");
+         }
+@@ -5120,7 +5120,7 @@ static void run_passes(types::Module *module, const types::Target *target, void
+         for (unsigned i = 0; i < ANALYSIS_COUNT; ++i) {
+             const AnalysisCounts *count = &state.flow.counts[i];
+             if (count->hits || count->rebuilds)
+-                profile->analysis(profile->state, names[i], count->hits, count->rebuilds);
++                profile->analysis((void *)profile->state, names[i], count->hits, count->rebuilds);
+         }
+     }
+ }
+diff --git a/src/wasm.ccx b/src/wasm.ccx
+index 5c96165..20b8804 100644
+--- a/src/wasm.ccx
++++ b/src/wasm.ccx
+@@ -495,7 +495,7 @@ static void find_stack_values(WasmLocals *locals)
+         for (unsigned i = block->first; i < block->end; ++i) {
+             types::OperationInputs inputs;
+             unsigned first = 0;
+-            abi::ir_operation_inputs(&inputs, f, &f->op[i]);
++            abi::ir_operation_inputs(&inputs, f, (types::Operation *)&f->op[i]);
+             if (inputs.count && inputs.values[0]->name[0] && i > block->first) {
+                 const types::Operation *previous = &f->op[i - 1];
+                 unsigned id = previous->result;

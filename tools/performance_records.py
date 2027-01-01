@@ -29,6 +29,7 @@ GATE_PATHS = ("benchmarks/", "tools/performance_", "tools/benchmark_pair.py", "t
 REQUIRED = ("schema", "verdict", "exit_code", "branch", "time", "base", "candidate", "frozen", "host", "tool",
             "settings", "cases", "control", "history", "compile", "size", "digests", "layouts", "attempts")
 OBJECT_ID = re.compile(r"[0-9a-f]{40}")
+SHA256 = re.compile(r"[0-9a-f]{64}")
 ABSOLUTE = re.compile(r"^/|^[A-Za-z]:\\|/Users/|/home/")
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 SEPARATE = "workload or gate changes need a separate branch from code changes"
@@ -99,6 +100,10 @@ def validate_record(record):
                        ("frozen.commit", record["frozen"].get("commit"))):
         if not isinstance(value, str) or not OBJECT_ID.fullmatch(value):
             errors.append(f"{key} is not an object id")
+    if "patch_sha256" in record["frozen"]:
+        digest = record["frozen"]["patch_sha256"]
+        if not isinstance(digest, str) or not SHA256.fullmatch(digest):
+            errors.append("frozen.patch_sha256 is not a SHA-256 digest")
     if not isinstance(record["history"].get("skipped"), bool):
         errors.append("history.skipped is not a boolean")
     if not isinstance(record["cases"], list):

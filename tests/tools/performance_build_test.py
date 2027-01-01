@@ -246,6 +246,48 @@ class ExportTest(unittest.TestCase):
             self.assertTrue((first / "marker").exists())
 
 
+class FrozenPatchTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.repo = Path(folder.name)
+        self.cache = self.repo / "build" / "performance"
+        subprocess.run(["git", "init", "-q"], cwd=self.repo, check=True)
+        (self.repo / "program.ccx").write_text("old\n")
+        subprocess.run(["git", "add", "program.ccx"], cwd=self.repo, check=True)
+        self.tree = subprocess.check_output(["git", "write-tree"], cwd=self.repo, text=True).strip()
+        root = mock.patch.object(performance_build, "ROOT", self.repo)
+        root.start()
+        self.addCleanup(root.stop)
+
+    def patch(self, old, new):
+        return (f"--- a/program.ccx\n+++ b/program.ccx\n@@ -1 +1 @@\n-{old}\n+{new}\n").encode()
+
+    def migrated(self, patch):
+        digest = hashlib.sha256(patch).hexdigest()
+        return performance_build.migrated_frozen_source(self.tree, patch, digest, self.cache)
+
+    def test_patch_applies_to_an_archive_inside_the_checkout_and_content_keys_the_cache(self):
+        original = export_tree(self.tree, self.cache)
+        (original / "host-build-output").touch()
+        first_patch = self.patch("old", "first")
+        first = self.migrated(first_patch)
+        self.assertEqual((first / "program.ccx").read_text(), "first\n")
+        self.assertEqual(first, self.migrated(first_patch))
+        self.assertFalse((first / "host-build-output").exists())
+        second = self.migrated(self.patch("old", "second"))
+        self.assertNotEqual(first, second)
+        self.assertEqual((first / "program.ccx").read_text(), "first\n")
+        self.assertEqual((second / "program.ccx").read_text(), "second\n")
+        self.assertEqual((original / "program.ccx").read_text(), "old\n")
+
+    def test_rejected_patch_leaves_no_cached_tree(self):
+        broken = self.patch("wrong context", "new")
+        with self.assertRaisesRegex(BuildError, r"Update benchmarks/frozen-source\.patch"):
+            self.migrated(broken)
+        self.assertEqual(list((self.cache / "frozen-sources" / self.tree).iterdir()), [])
+
+
 @unittest.skipUnless(native_or_none() and (ROOT / "ccx").exists(), "needs a native target and ./ccx")
 class NativeTest(unittest.TestCase):
     def test_layouts_move_the_benchmark(self):
