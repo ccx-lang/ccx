@@ -118,6 +118,15 @@ class RecordTest(unittest.TestCase):
     def test_sample_record_is_valid(self):
         self.assertEqual(validate_record(sample_record()), [])
 
+    def test_frozen_patch_digest_is_optional_for_old_records(self):
+        record = sample_record()
+        self.assertEqual(validate_record(record), [])
+        record["frozen"]["patch_sha256"] = "a" * 64
+        self.assertEqual(validate_record(record), [])
+        for digest in (None, "a" * 40, "z" * 64):
+            record["frozen"]["patch_sha256"] = digest
+            self.assertIn("frozen.patch_sha256 is not a SHA-256 digest", validate_record(record))
+
     def test_records_must_not_hold_absolute_paths(self):
         for path in ("/Users/someone/x", "/home/someone/x", "/private/tmp/x", "C:\\Users\\x", "see /Users/x"):
             with self.subTest(path=path):

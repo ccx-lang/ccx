@@ -23,7 +23,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
-from performance_build import BuildError, FROZEN_REVISION
+from performance_build import BuildError, FROZEN_PATCH, FROZEN_REVISION
 from performance_gate import (CONTROL_RERUNS, GATE_CASES, REMEASURE_ATTEMPTS, STACK_PADDING_ENV, GateFailure,
                               HostBusy, Pace, Workspace, default_jobs, main, measure_compile, measure_units,
                               plan_round, run_jobs, stack_padding, summary)
@@ -151,6 +151,15 @@ class FakeWorkspace:
     def __init__(self, directory):
         self.root = directory / "repo"
         self.cache = directory / "cache"
+        patch = self.root / FROZEN_PATCH
+        patch.parent.mkdir(parents=True)
+        patch.write_bytes(b"frozen-source fixture")
+        self.patched = directory / "patched-frozen"
+        self.compiler_revisions = []
+        self.frozen_input = None
+        self.preflight_inputs = []
+        self.size_inputs = []
+        self.timed_inputs = set()
         self.target = "aarch64-macos-lp64"
         self.min_sample_ms = 0
         self.short_sample_ms = 7
@@ -207,6 +216,7 @@ class FakeWorkspace:
         return {"HEAD": "base", "content": "candidate", FROZEN_REVISION: "frozen"}.get(rev, rev)
 
     def compiler(self, rev):
+        self.compiler_revisions.append(rev)
         if self.broken == rev:
             raise BuildError(f"{rev}: make ccx failed, see build.log")
         side = self.side(rev)
@@ -232,8 +242,23 @@ class FakeWorkspace:
                            "sha256": hashlib.sha256(content.encode()).hexdigest()})
         return images
 
+    def migrated_frozen_source(self, tree, patch, digest):
+        self.frozen_input = tree, patch, digest
+        if self.broken == "patch":
+            raise BuildError(f"patch does not apply. Update {FROZEN_PATCH}")
+        return self.patched
+
+    def preflight(self, compiler, compiler_root, source_root, level, directory):
+        side = compiler.parent.name
+        self.preflight_inputs.append((side, compiler_root, source_root, level))
+        if self.broken == (side, level):
+            raise BuildError("compiler rejected input")
+
     def text_bytes(self, compiler, compiler_root, source_root, directory):
-        return self.text[compiler.parent.name]
+        self.preflight(compiler, compiler_root, source_root, "O1", directory)
+        side = compiler.parent.name
+        self.size_inputs.append((side, source_root))
+        return self.text[side]
 
     def reference(self, compiler, compiler_root, directory):
         if self.broken == "reference":
@@ -245,6 +270,7 @@ class FakeWorkspace:
 
     def compile_sample(self, compiler, compiler_root, source_root, level, directory, machine, timeout, env):
         side = compiler.parent.name
+        self.timed_inputs.add((side, compiler_root, source_root, level))
         spike = 0
         if side == "candidate" and self.compile_spike:
             self.compile_spike -= 1
@@ -1566,6 +1592,27 @@ class GateTest(unittest.TestCase):
         self.assertIn("HEAD: make ccx failed", report["error"])
         self.assertEqual(self.records(), [])
 
+    def test_invalid_patch_stops_before_building_compilers_or_timing(self):
+        self.workspace.broken = "patch"
+        code, report = self.run_gate(mock.Mock(side_effect=AssertionError("timing started")))
+        self.assertEqual((code, report["verdict"]), (2, "unreliable"))
+        self.assertIn(f"Update {FROZEN_PATCH}", report["error"])
+        self.assertEqual(report["frozen"]["patch_sha256"], self.workspace.frozen_input[2])
+        self.assertEqual(self.workspace.compiler_revisions, [])
+        self.assertEqual(self.workspace.timed_inputs, set())
+        self.assertEqual(self.records(), [])
+
+    def test_incompatible_compilers_stop_in_preflight_at_either_level(self):
+        for side, level in (("frozen", "O0"), ("candidate", "O1")):
+            with self.subTest(side=side, level=level):
+                self.workspace.broken = side, level
+                code, report = self.run_gate(mock.Mock(side_effect=AssertionError("timing started")))
+                self.assertEqual((code, report["verdict"]), (2, "unreliable"))
+                self.assertIn(f"{side} -{level}", report["error"])
+                self.assertIn(f"Update {FROZEN_PATCH}", report["error"])
+                self.assertEqual(self.workspace.timed_inputs, set())
+                self.assertEqual(self.records(), [])
+
     def test_missing_c_compiler_is_unreliable(self):
         self.workspace.broken = "reference"
         code, report = self.run_gate(Timing())
@@ -1584,6 +1631,21 @@ class GateTest(unittest.TestCase):
         self.assertEqual([case["name"] for case in record["cases"]], [name for name, _ in GATE_CASES])
         self.assertEqual(record["base"]["tree"], self.workspace.measured("HEAD"))
         self.assertEqual(record["candidate"]["tree"], self.workspace.measured("content"))
+        self.assertEqual(record["frozen"]["commit"], FROZEN_REVISION)
+        patch = (self.workspace.root / FROZEN_PATCH).read_bytes()
+        digest = hashlib.sha256(patch).hexdigest()
+        self.assertEqual(self.workspace.frozen_input, (record["frozen"]["tree"], patch, digest))
+        self.assertEqual(record["frozen"]["patch_sha256"], digest)
+        self.assertEqual(report["frozen"], record["frozen"])
+        self.assertEqual(self.workspace.compiler_revisions, ["HEAD", "content", FROZEN_REVISION, "best"])
+        expected = {
+            (side, Path(f"/trees/{side}"), self.workspace.patched, level)
+            for side in ("base", "candidate", "frozen") for level in ("O0", "O1")
+        }
+        self.assertCountEqual(self.workspace.preflight_inputs, expected)
+        self.assertEqual(self.workspace.timed_inputs, expected)
+        self.assertEqual(self.workspace.size_inputs, [("base", self.workspace.patched),
+                                                      ("candidate", self.workspace.patched)])
         self.assertEqual(record["branch"], "perf/test")
         self.assertFalse(record["history"]["skipped"])
         [comparison] = record["history"]["comparisons"]

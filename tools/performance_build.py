@@ -22,6 +22,7 @@ from benchmark_bootstrap import text_size
 
 ROOT = Path(__file__).resolve().parent.parent
 FROZEN_REVISION = "9f8c9803877533fd013aabd77eb343c3cbdf3a70"
+FROZEN_PATCH = "benchmarks/frozen-source.patch"
 # The linker places functions by module name, so this module comes before every benchmark.
 PAD_MODULE = "aaa.layout_pad"
 # Functions link in name order within an object; uppercase sorts before __ccx_m_ and ccx.module names.
@@ -59,31 +60,66 @@ def native_target():
     raise ValueError(f"the performance gate does not support {host[0]} {host[1]}")
 
 
-def run_logged(command, cwd, log, step, label, env=None):
+def run_logged(command, cwd, log, step, label, env=None, *, timeout=None):
     with open(log, "a") as stream:
         stream.write(f"$ {' '.join(map(str, command))}\n")
         stream.flush()
-        result = subprocess.run([str(part) for part in command], cwd=cwd, env=env, stdout=stream,
-                                stderr=subprocess.STDOUT)
+        try:
+            result = subprocess.run([str(part) for part in command], cwd=cwd, env=env, stdout=stream,
+                                    stderr=subprocess.STDOUT, timeout=timeout)
+        except subprocess.TimeoutExpired as error:
+            raise BuildError(f"{label}: {step} timed out, see {log}") from error
     if result.returncode:
         raise BuildError(f"{label}: {step} failed, see {log}")
 
 
+def archive_tree(tree, destination):
+    with subprocess.Popen(["git", "archive", tree], cwd=ROOT, stdout=subprocess.PIPE) as archive:
+        extracted = subprocess.run(["tar", "-x", "-C", destination], stdin=archive.stdout)
+        archive.stdout.close()
+        if archive.wait() or extracted.returncode:
+            raise BuildError(f"{tree}: export failed")
+
+
 def export_tree(treeish, cache):
     """Export TREEISH into cache/trees/<tree> once and return that directory."""
-    tree = git("rev-parse", f"{treeish}^{{tree}}")
+    tree = git("rev-parse", f"{treeish}^{{tree}}", cwd=ROOT)
     target = Path(cache) / "trees" / tree
     if target.is_dir():
         return target
     target.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=f".{tree}.", dir=target.parent))
-    archive = subprocess.Popen(["git", "archive", tree], cwd=ROOT, stdout=subprocess.PIPE)
-    extracted = subprocess.run(["tar", "-x", "-C", str(staging)], stdin=archive.stdout)
-    archive.stdout.close()
-    if archive.wait() or extracted.returncode:
+    try:
+        archive_tree(tree, staging)
+        staging.rename(target)
+    finally:
         shutil.rmtree(staging, ignore_errors=True)
-        raise BuildError(f"{treeish}: export failed")
-    staging.rename(target)
+    return target
+
+
+def migrated_frozen_source(tree, patch, digest, cache):
+    """Apply PATCH to a fresh archive and publish only the complete migrated source tree."""
+    target = Path(cache) / "frozen-sources" / tree / digest
+    if target.is_dir():
+        return target
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".patch-", dir=target.parent) as temporary:
+        staging = Path(temporary) / "source"
+        staging.mkdir()
+        archive_tree(tree, staging)
+        # Git apply in a subdirectory of a checkout can silently skip paths outside that
+        # subdirectory. Point it at a nonexistent Git directory to disable discovery.
+        env = {**os.environ, "GIT_DIR": str(Path(temporary) / ".git")}
+        result = subprocess.run(["git", "apply", "--no-index", "--whitespace=nowarn", "-"],
+                                cwd=staging, env=env, input=patch, capture_output=True)
+        if result.returncode:
+            detail = result.stderr.decode(errors="replace").strip()
+            raise BuildError(f"cannot apply {FROZEN_PATCH} to {FROZEN_REVISION}: {detail}. Update {FROZEN_PATCH}")
+        try:
+            staging.rename(target)
+        except OSError:
+            if not target.is_dir():
+                raise
     return target
 
 
@@ -308,14 +344,20 @@ def build_layouts(compiler, compiler_root, tool_root, target, seed, count, direc
     return images
 
 
-def program_text_bytes(compiler, compiler_root, source_root, target, directory):
-    """Text size of the compiler program of SOURCE_ROOT built by COMPILER at -O1."""
+def build_program(compiler, compiler_root, source_root, target, level, directory, *, timeout=None):
+    """Build the compiler program of SOURCE_ROOT with COMPILER at LEVEL."""
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     manifest = directory / "program.build"
     manifest.write_text(program_manifest(Path(source_root) / TARGETS[target]["bootstrap"], source_root,
                                          compiler_root, target))
     image = directory / "program"
-    run_logged([compiler, "build", manifest, "-O1", "-o", image], compiler_root, directory / "build.log",
-               "program build", str(compiler))
+    run_logged([compiler, "build", manifest, f"-{level}", "-o", image], compiler_root, directory / "build.log",
+               "program build", str(compiler), timeout=timeout)
+    return image
+
+
+def program_text_bytes(compiler, compiler_root, source_root, target, directory, *, timeout=None):
+    """Text size of the compiler program of SOURCE_ROOT built by COMPILER at -O1."""
+    image = build_program(compiler, compiler_root, source_root, target, "O1", directory, timeout=timeout)
     return text_size(image.read_bytes())
