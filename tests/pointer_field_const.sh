@@ -75,6 +75,10 @@ export const void *readonly_array_address(const struct Rows *p, const int (*matr
     const int (*restored)[3] = second;
     return yes ? (first ? p->m : other) : restored;
 }
+export const void *readonly_array_second(const int (*p)[3], void *q, int yes)
+{
+    return yes ? q : p;
+}
 export long deep_pointer_operands(int **first, const int *const *last)
 {
     return (last - first) + (first - last) + (first == last) + (last == first) +
@@ -154,7 +158,13 @@ reject()
         cat "$work/stderr" >&2
         exit 1
     fi
-    if [ -n "$detail" ] && ! grep -Fq "$detail" "$work/stderr"; then
+    if [ "$case_name" = ternary_member_different ]; then
+        if ! grep -Eq ':[0-9]+:[0-9]+: write through a pointer field of a read-only object$' "$work/stderr"; then
+            printf '%s %s %s: expected no field name in the diagnostic\n' "$case_name" "$target" "$opt" >&2
+            cat "$work/stderr" >&2
+            exit 1
+        fi
+    elif [ -n "$detail" ] && ! grep -Fq "$detail" "$work/stderr"; then
         printf '%s %s %s: expected diagnostic detail %s\n' "$case_name" "$target" "$opt" "$detail" >&2
         cat "$work/stderr" >&2
         exit 1
@@ -184,7 +194,16 @@ assignment|write through a pointer field of a read-only object||export void f(co
 array_increment|write through a pointer field of a read-only object||export void f(const struct Node *p) { p->items[0]->value++; }
 nested|write through a pointer field of a read-only object||export void f(const struct Node *p) { p->nested[0]->value = 1; }
 union|write through a pointer field of a read-only object||export void f(const struct Node *p) { p->choice.item->value = 1; }
-conditional|write through a pointer field of a read-only object||export void f(const struct Node *p, struct Item *q, int yes) { (yes ? p->item : q)->value = 1; }
+aggregate_member|write through a pointer field of a read-only object|: next|export void f(const struct Node *p, const struct Node *q, int yes) { (yes ? *p->next : *q).np.value = 1; }
+address_member|write through a pointer field of a read-only object|: next|export void f(const struct Node *p) { (&p->next->np)->value = 1; }
+comma_member|write through a pointer field of a read-only object|: item|export void f(const struct Node *p) { (0, p->item)->value = 1; }
+ternary_member_first|write through a pointer field of a read-only object|: item|export void f(const struct Node *p, struct Item *q, int yes) { (yes ? p->item : q)->value = 1; }
+ternary_member_same|write through a pointer field of a read-only object|: item|export void f(const struct Node *p, const struct Node *q, int yes) { (yes ? p->item : q->item)->value = 1; }
+ternary_member_different|write through a pointer field of a read-only object||export void f(const struct Node *p, int yes) { (yes ? p->item : p->items[0])->value = 1; }
+volatile_void_to_array|discarded volatile qualifier||typedef const int (*RowsPointer)[3]; export RowsPointer f(const volatile void *p) { return p; }
+array_plain|incompatible C types||export void f(const int (*p)[3]) { int (*q)[3] = p; }
+deep_void|incompatible C types||export void **f(int **p) { return p; }
+function_void|incompatible C types||export void *f(int (*p)(void)) { return p; }
 mutable_binding|conversion discards const from a read-only pointer field||export struct Item *f(const struct Node *p) { struct Item *q = p->item; return q; }
 unsafe_conversion|incompatible C types||export const int **f(int **p) { return p; }
 copy|by-value copy from a read-only structure||export int f(const struct Node *p) { struct Node value = *p; return value.item->value; }
@@ -255,6 +274,43 @@ ternary_pointer_reverse|write through a pointer field of a read-only object|: it
 CASES
     done
 done
+
+# Reading the element qualifier can intern a type and move the type table.
+pads=0
+while [ "$pads" -le 130 ]; do
+    {
+        printf 'module tests.type_growth;\ntypedef int Row[3];\n'
+        awk -v count="$pads" 'BEGIN { for (i = 0; i < count; ++i) printf "extern int a%d[%d];\n", i, i + 4 }'
+        printf 'export const void *f(const Row *p, void *q, int yes) { return yes ? p : q; }\n'
+    } > "$work/type_growth.ccx"
+    "$ccx" --target=riscv64-linux-lp64 --emit=ir "$work/type_growth.ccx" -o "$work/type_growth.ir"
+    pads=$((pads + 1))
+done
+
+# A call in the comma expression must retain the branch coverage site.
+cat > "$work/comma_coverage.ccx" <<'SOURCE'
+module tests.comma_coverage;
+static int cond(void) { return 0; }
+int main(void)
+{
+    while ((cond(), 1))
+        return 42;
+    return 0;
+}
+SOURCE
+"$ccx" --target=riscv64-linux-lp64 --emit=exe --coverage-map="$work/comma_coverage.map" \
+    "$work/comma_coverage.ccx" -o "$work/comma_coverage"
+"${PYTHON:-python3}" -B - "$work/comma_coverage.map" <<'PYTHON'
+from pathlib import Path
+import sys
+
+from tools.coverage import BRANCH, mapping
+
+_, sites, _ = mapping(Path(sys.argv[1]).read_bytes())
+condition = [site.kind for site in sites if (site.function, site.line, site.column) == ("main", 5, 12)]
+if condition != [BRANCH]:
+    raise SystemExit(f"comma condition must have a branch coverage site, got {condition}")
+PYTHON
 
 if command -v clang >/dev/null 2>&1; then
     cat > "$work/host.ccx" <<'SOURCE'
@@ -469,6 +525,7 @@ argument|static int read(const struct Item *const *p) { return p[0]->value; }|re
 return|static const struct Item *const *read(const struct Node *p) { return p->nested; }|return read(p)[0]->value;
 comparison||return p->nested == valid ? 42 : 1;
 conditional||const struct Item *const *q = p->item ? p->nested : valid; return q[0]->value;
+conditional_fields||const struct Item *const *q = p->item ? p->nested : p->nested; return q[0]->value;
 shallow||return p->items[0]->value;
 CASES
 fi

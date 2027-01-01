@@ -291,8 +291,10 @@ static CType common_pointer(Frontend *c, CType left, CType right, int relational
         return pointer(c, qualification(c, plain_a, qualified));
     if (!relational && (kind(c, a) == C_VOID || kind(c, b) == C_VOID) &&
         kind(c, a) != C_FUNCTION && kind(c, b) != C_FUNCTION) {
-        qualified = c->types[array_base_element(c, a)].qualified |
-                    c->types[array_base_element(c, b)].qualified;
+        /* Unwrapping an array can intern an element type and move the type table. */
+        CType base_a = array_base_element(c, a);
+        CType base_b = array_base_element(c, b);
+        qualified = c->types[base_a].qualified | c->types[base_b].qualified;
         return pointer(c, qualification(c, scalar(c, C_VOID), qualified));
     }
     if (!relational || (kind(c, a) != C_VOID && kind(c, b) != C_VOID &&
