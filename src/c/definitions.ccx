@@ -852,7 +852,9 @@ static void external(Frontend *c)
     if (abi::static_assert_keyword(c->p->text)) {
         if (c->exporting)
             abi::fail(loc, "static assertion cannot be exported", nullptr);
-        static_assertion(c);
+        const char *end = static_assertion(c);
+        if (c->host_c)
+            host_dependency_edit(c, declaration_start, end);
         return;
     }
     while (is(c, "static") || is(c, "extern") || is(c, "typedef")) {

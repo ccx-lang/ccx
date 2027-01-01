@@ -97,6 +97,33 @@ static void host_file_function(Frontend *c, const char *start, const char *name,
         edit->flags |= types::HOST_EDIT_DEFINITION;
 }
 
+static types::HostEdit *host_dependency_edit(Frontend *c, const char *start, const char *end)
+{
+    types::HostEdit *edit = host_edit(c, start, start);
+    edit->flags = types::HOST_EDIT_DEPENDENCY_ONLY;
+    edit->dependency_end = end;
+    return edit;
+}
+
+static void host_enumerator_value(Frontend *c, const char *start, const char *delimiter, types::int64_t value)
+{
+    types::Parser token = *c->p;
+    const char *end = start;
+    token.cursor = start;
+    abi::next(&token);
+    while (token.token_start < delimiter) {
+        end = token.token_start + token.token_size;
+        abi::next(&token);
+    }
+    types::HostEdit *edit = host_dependency_edit(c, start, end);
+    char *out = edit->text;
+    if (value < 0) {
+        *out++ = '-';
+        value = -value;
+    }
+    decimal(out, (unsigned)value);
+}
+
 static void host_object_declaration(Frontend *c, const char *start, const char *base,
                                     const char *base_end, const char *end,
                                     int internal, int declared, int definition)
@@ -115,11 +142,15 @@ static void host_object_declaration(Frontend *c, const char *start, const char *
         abi::next(&type);
         int named = abi::strcmp(type.text, "{") != 0;
         if (enumeration || named) {
-            while (type.token_start < base_end && abi::strcmp(type.text, "{")) {
+            if (named) {
                 keep_end = type.token_start + type.token_size;
                 abi::next(&type);
+                if (abi::take(&type, "::")) {
+                    keep_end = type.token_start + type.token_size;
+                    abi::next(&type);
+                }
             }
-            if (type.token_start < base_end) {
+            if (!abi::strcmp(type.text, "{")) {
                 unsigned depth = 1;
                 while (depth) {
                     abi::next(&type);
@@ -140,9 +171,7 @@ static void host_object_declaration(Frontend *c, const char *start, const char *
     if (definition)
         edit->flags |= types::HOST_EDIT_DEFINITION;
     if (keep) {
-        edit = host_edit(c, keep_end, keep_end);
-        edit->flags = types::HOST_EDIT_DEPENDENCY_ONLY;
-        edit->dependency_end = end;
+        edit = host_dependency_edit(c, keep_end, end);
         abi::strcpy(edit->text, ";");
     }
 }

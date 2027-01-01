@@ -3,7 +3,25 @@ module tests.host_methods.first;
 static const int step[2] = {1, 2}, bias = 1;
 static struct State { int extra; } state = {0};
 
-static int add(int value)
+static_assert(sizeof(step) / sizeof(step[0]) == 2);
+enum { STEP_COUNT = sizeof(step) / sizeof(step[0]) };
+static enum { LOW, HIGH = 3 } level = HIGH;
+static const struct Range { int from; struct { int to; } end; } range = {1, {HIGH}};
+static struct Range const tail = {4, {HIGH}};
+export struct Span { struct Range range; char pad[STEP_COUNT]; };
+
+#attr[noreturn] static void stop(void);
+#attr[noreturn] static void stop(void) { unreachable(); }
+int clamp(int value);
+extern int clamp(int value);
+int clamp(int value)
+{
+    if (value > 1000)
+        stop();
+    return value + level - range.end.to + tail.from - 4;
+}
+
+int add(int value)
 {
     return value ? value + step[1] - bias + state.extra : 0;
 }
@@ -21,7 +39,7 @@ impl Counter {
     int get(void) const
     {
         const struct Hidden value = {self->value};
-        return add(value.read());
+        return clamp(add(value.read()));
     }
 
     struct Counter next(int increment) const

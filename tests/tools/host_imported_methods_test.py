@@ -12,9 +12,13 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = ROOT / "tests/modules/host_methods"
-MODULES = {"c": "first", "ir": "second", "target": "consumer"}
-TARGET = ROOT / "targets/riscv64-linux-lp64.target"
 ENTRY = "tests.host_methods."
+MODULES = {
+    "c": (f"{ENTRY}first", "first"),
+    "ir": ("runtime.text_builder", "second"),
+    "target": (f"{ENTRY}consumer", "consumer"),
+}
+TARGET = ROOT / "targets/riscv64-linux-lp64.target"
 
 
 def run(args, directory, *, expected=0, env=None):
@@ -29,12 +33,12 @@ def prepare(directory):
     shutil.copyfile(ROOT / "Makefile", directory / "Makefile")
     (directory / "tools").mkdir()
     (directory / "src").mkdir()
-    for name, module in MODULES.items():
-        shutil.copyfile(FIXTURES / f"{module}.ccx", directory / f"src/{name}.ccx")
-        imports = MODULES if name == "target" else {name: module}
-        sources = "".join(f"module {ENTRY}{dependency} src/{stem}.ccx\n"
-                          for stem, dependency in imports.items())
-        (directory / f"tools/{name}.ccx").write_text(f"target {TARGET}\n{sources}entry {ENTRY}{module}\n")
+    for name, (module, fixture) in MODULES.items():
+        shutil.copyfile(FIXTURES / f"{fixture}.ccx", directory / f"src/{name}.ccx")
+        imports = MODULES if name == "target" else {name: (module, fixture)}
+        sources = "".join(f"module {dependency} src/{stem}.ccx\n"
+                          for stem, (dependency, _) in imports.items())
+        (directory / f"tools/{name}.ccx").write_text(f"target {TARGET}\n{sources}entry {module}\n")
         if name == "target":
             (directory / "native.ccx").write_text(f"target {TARGET}\n{sources}"
                                                   f"module {ENTRY}native_main {FIXTURES}/native_main.ccx\n"
@@ -63,10 +67,26 @@ def check(compiler, cc, native_target, runner, directory, instrumented):
     header = (directory / "build/target.c.deps.h").read_text()
     if "return " in header or "_dHidden_u4_uread" in header:
         raise AssertionError(f"dependency header emitted a method body or private method\n{header}")
-    if re.search(r"\b(add|step|bias)\b|\} state", header):
+    if re.search(r"\b(add|step|bias|stop|clamp|tail)\b|\} state", header):
         raise AssertionError(f"dependency header emitted a private function or object\n{header}")
-    for module in ("first", "second"):
-        record = f"ccx.module.{ENTRY}{module}.Counter"
+    if "_Static_assert" in header or not re.search(r"\bSTEP_COUNT\s*=\s*2\b", header):
+        raise AssertionError(f"dependency header retained an assertion or lost a folded enum value\n{header}")
+    provider = (directory / "build/c.c").read_text()
+    if "_Static_assert(sizeof(step)" not in provider:
+        raise AssertionError("the provider lost its file-scope assertion")
+    source = (directory / "src/c.ccx").read_text().splitlines()
+    lines = re.search(r'#line (\d+) "src/c.ccx"\n', header)
+    if not lines:
+        raise AssertionError(f"dependency header lost the provider location\n{header}")
+    mapped = header[lines.end():].splitlines()
+    wanted = next(line for line, text in enumerate(source, 1) if text.startswith("export struct Counter"))
+    if "Counter {" not in mapped[wanted - int(lines[1])]:
+        raise AssertionError(f"dependency header moved line {wanted}\n{header}")
+    long_method = re.search(r"\b__ccx_m_\w+_uappend_uunsigned\b", header)
+    if not long_method or len(long_method[0]) < 80:
+        raise AssertionError(f"dependency header is missing the long method name\n{header}")
+    for stem in ("c", "ir"):
+        record = f"ccx.module.{MODULES[stem][0]}.Counter"
         tag = record.replace("_", "_u").replace(".", "_d")
         for name in (f"__ccx_m_tag_{tag}", f"__ccx_m_{len(record)}_u{tag}_u3_uget"):
             if name not in header:
@@ -104,7 +124,9 @@ def check_unsupported(compiler, directory):
     provider = directory / "src/c.ccx"
     original = provider.read_text()
     command = [compiler, "build", "tools/target.ccx", "--emit=host-c", "-o", "unsupported.c"]
-    for definition in ("export int helper(void) { return 0; }", "export const int exported_step = 2;"):
+    for definition in ("export int helper(void) { return 0; }", "export const int exported_step = 2;",
+                       "export extern int late = 2;", "int late = 2;\nexport extern int late;",
+                       'extern "C" int c_helper(void) { return 0; }'):
         provider.write_text(f"{original}\n{definition}\n")
         diagnostic = run(command, directory, expected=1)
         if "host C imports require declaration interfaces" not in diagnostic:

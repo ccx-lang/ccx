@@ -100,8 +100,12 @@ static int host_edit_precedes(const types::HostEdit *a, const types::HostEdit *b
 {
     if (a->start != b->start)
         return a->start < b->start;
-    if (dependency && ((a->flags ^ b->flags) & types::HOST_EDIT_ORDINARY))
-        return (a->flags & types::HOST_EDIT_ORDINARY) != 0;
+    if (dependency) {
+        unsigned mask = types::HOST_EDIT_ORDINARY | types::HOST_EDIT_DEPENDENCY_ONLY;
+        int skip_a = (a->flags & mask) != 0, skip_b = (b->flags & mask) != 0;
+        if (skip_a != skip_b)
+            return skip_a;
+    }
     return a->order < b->order;
 }
 
@@ -143,16 +147,14 @@ static void host_prototype(HostText *text, const types::SourceModule *unit, cons
                            const types::Parser *origin, const types::HostEdit *edit)
 {
     HostText declaration = {0};
-    types::CSource projected = {0};
     types::Parser signature = *origin, tokens;
     signature.cursor = edit->signature;
     abi::next(&signature);
     host_range(&declaration, unit, target, origin, &signature, edit->body, 0);
     declaration.append("", 1);
-    projected.text = declaration.data;
-    abi::c_parser_init(&tokens, origin->path, &projected);
+    abi::projected_c_parser_init(&tokens, origin->path, declaration.data);
     /* Clang coverage uses physical source lines, even after a #line directive. */
-    while (tokens.text[0]) {
+    while (tokens.token_size) {
         text->append(tokens.token_start, tokens.token_size);
         text->append(" ", 1);
         abi::next(&tokens);

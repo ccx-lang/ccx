@@ -459,7 +459,7 @@ static int add_function(Frontend *c, source::Location loc, const char *symbol, c
 
 static CType base_type(Frontend *c, int file_scope);
 static Expr constant_expression(Frontend *c);
-static void static_assertion(Frontend *c);
+static const char *static_assertion(Frontend *c);
 static int unsigned_type(Frontend *c, CType t);
 static CType promoted(Frontend *c, CType a, CType b);
 static Expr rvalue(CType type, types::Value value);
@@ -879,6 +879,8 @@ static Enumeration *append_enum(Frontend *c, const char *name)
     return entry;
 }
 
+static void host_enumerator_value(Frontend *c, const char *start, const char *delimiter, types::int64_t value);
+
 static CType enum_type(Frontend *c, int file_scope)
 {
     types::Parser *p = c->p;
@@ -913,7 +915,9 @@ static CType enum_type(Frontend *c, int file_scope)
             scoped_symbol(symbol, c->unit, id, loc);
             if (find_global(c, symbol) >= 0 || find_function(c, symbol) >= 0)
                 abi::fail(loc, "enumerator conflicts with an ordinary identifier", id);
+            const char *initializer = nullptr;
             if (abi::take(p, "=")) {
+                initializer = p->token_start;
                 Expr e = constant_expression(c);
                 n = e.value.data.integer;
                 if (n < 0 && unsigned_type(c, e.type))
@@ -921,6 +925,8 @@ static CType enum_type(Frontend *c, int file_scope)
             }
             if (n < (-2147483647 - 1) || n > 2147483647)
                 abi::fail(loc, "enumerator is outside the range of int", id);
+            if (c->host_c && initializer)
+                host_enumerator_value(c, initializer, p->token_start, n);
             enumerator = local(c, id, rvalue(scalar(c, C_INT), integer(loc, n++)), 0, 0, loc);
             export_name(c, enumerator);
             if (!abi::take(p, ",") || is(c, "}"))
