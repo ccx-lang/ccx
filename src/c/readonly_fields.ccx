@@ -1,0 +1,241 @@
+module ccx.c;
+
+/* Keep the most recent pointer field and its C11 source type in the unused
+   bits beside the coverage flags. Neither travels through IR. */
+enum { EXPR_COVERAGE_MASK = 15, EXPR_MEMBER_SHIFT = 4, EXPR_MEMBER_MASK = 32767,
+       EXPR_HOST_TYPE_SHIFT = 19 };
+static_assert(C_RECORDS * C_MEMBERS <= EXPR_MEMBER_MASK);
+static_assert(C_TYPES < (1U << (31 - EXPR_HOST_TYPE_SHIFT)));
+
+static CType projected_type(Expr value)
+{
+    unsigned type = (unsigned)value.coverage_form >> EXPR_HOST_TYPE_SHIFT;
+    return type ? type - 1 : value.type;
+}
+
+static Expr with_projected_type(Expr value, CType type)
+{
+    unsigned low = (1U << EXPR_HOST_TYPE_SHIFT) - 1;
+    value.coverage_form &= low;
+    if (type != value.type)
+        value.coverage_form |= (type + 1) << EXPR_HOST_TYPE_SHIFT;
+    return value;
+}
+
+static Expr with_pointer_member(Expr value, unsigned record, unsigned member)
+{
+    value.coverage_form &= ~(EXPR_MEMBER_MASK << EXPR_MEMBER_SHIFT);
+    value.coverage_form |= (record * C_MEMBERS + member + 1) << EXPR_MEMBER_SHIFT;
+    value.flags |= EXPR_READONLY_FIELD;
+    return value;
+}
+
+static const char *pointer_member_name(Frontend *c, Expr value)
+{
+    unsigned member = ((unsigned)value.coverage_form >> EXPR_MEMBER_SHIFT) & EXPR_MEMBER_MASK;
+    return member ? c->records.items[(member - 1) / C_MEMBERS]->members[(member - 1) % C_MEMBERS].name : nullptr;
+}
+
+static void inherit_pointer_member(Expr *result, const Expr *source)
+{
+    unsigned mask = EXPR_MEMBER_MASK << EXPR_MEMBER_SHIFT;
+    result->flags |= source->flags & EXPR_READONLY_FIELD;
+    result->coverage_form = (result->coverage_form & ~mask) | (source->coverage_form & mask);
+}
+
+static int pointer_field(Frontend *c, CType type)
+{
+    while (kind(c, type) == C_ARRAY)
+        type = c->types[type].ref;
+    return kind(c, type) == C_POINTER && kind(c, c->types[type].ref) != C_FUNCTION;
+}
+
+static int c11_pointer_assignable(Frontend *c, CType dest, CType from)
+{
+    CType a = c->types[from].ref, b = c->types[dest].ref;
+    return !(c->types[a].qualified & ~c->types[b].qualified) &&
+           (qualification(c, a, 0) == qualification(c, b, 0) ||
+            (kind(c, a) == C_VOID && kind(c, b) != C_FUNCTION) ||
+            (kind(c, b) == C_VOID && kind(c, a) != C_FUNCTION));
+}
+
+static void check_projected_conversion(Frontend *c, CType dest, CType from)
+{
+    if (c->host_c && dest != from && !c11_pointer_assignable(c, dest, from))
+        c->module->managed_host_view = 1;
+}
+
+/* A comparison or conditional uses the common type of the C11 operands
+   even when CCX gives the result additional qualifications. */
+static CType projected_pointer_pair(Frontend *c, Expr left, Expr right, CType type, int relational)
+{
+    CType l = projected_type(left), r = projected_type(right);
+    if (!c->host_c)
+        return type;
+    if (kind(c, l) != C_POINTER)
+        return qualification(c, r, 0);
+    if (kind(c, r) != C_POINTER)
+        return qualification(c, l, 0);
+    CType a = c->types[l].ref, b = c->types[r].ref;
+    int qualified = c->types[a].qualified | c->types[b].qualified;
+    if (qualification(c, a, 0) == qualification(c, b, 0))
+        return pointer(c, qualification(c, a, qualified));
+    if (!relational && (kind(c, a) == C_VOID || kind(c, b) == C_VOID))
+        return pointer(c, qualification(c, scalar(c, C_VOID), qualified));
+    c->module->managed_host_view = 1;
+    return type;
+}
+
+#attr[noreturn]
+static void fail_readonly_conversion(Frontend *c, Expr expr, CType dest, source::Location loc)
+{
+    char detail[types::NAME_SIZE + 2 * C_TYPE_NAME_SIZE + sizeof "field : expected , found "] = "";
+    const char *field = pointer_member_name(c, expr);
+    if (field) {
+        abi::strcpy(detail, "field ");
+        abi::strcat(detail, field);
+        abi::strcat(detail, ": ");
+    }
+    abi::strcat(detail, "expected ");
+    type_name(c, dest, detail + abi::strlen(detail));
+    abi::strcat(detail, ", found ");
+    type_name(c, expr.type, detail + abi::strlen(detail));
+    abi::fail(loc, "conversion discards const from a read-only pointer field", detail);
+}
+
+/* A normalized prototype preserves top-level const only where it affects the
+   contract for a by-value structure. Compare its record identity as well. */
+static int byvalue_const_mismatch(const Frontend *c, CType left, CType right)
+{
+    const CTypeInfo *a = &c->types[left], *b = &c->types[right];
+    return a->kind == C_RECORD && b->kind == C_RECORD && a->ref == b->ref &&
+           (a->qualified ^ b->qualified) == QUAL_CONST;
+}
+
+#attr[noreturn]
+static void fail_parameter_const(source::Location loc, const char *symbol, unsigned index)
+{
+    char detail[types::NAME_SIZE + sizeof "parameter 0123456789 of "] = "parameter ";
+    decimal(detail + sizeof "parameter " - 1, index + 1);
+    if (symbol) {
+        abi::strcat(detail, " of ");
+        abi::strcat(detail, symbol);
+    }
+    abi::fail(loc, "inconsistent const qualification on a by-value function parameter", detail);
+}
+
+static void check_function_pointer_const(Frontend *c, CType left, CType right, source::Location loc)
+{
+    if (left == right || kind(c, left) != C_POINTER || kind(c, right) != C_POINTER)
+        return;
+    CType a = c->types[left].ref, b = c->types[right].ref;
+    if (a == b || kind(c, a) != C_FUNCTION || kind(c, b) != C_FUNCTION)
+        return;
+    const Prototype *first = &c->function_types[c->types[a].ref];
+    const Prototype *second = &c->function_types[c->types[b].ref];
+    if (first->argc != second->argc)
+        return;
+    if (byvalue_const_mismatch(c, first->result, second->result))
+        abi::fail(loc, "incompatible C types", "inconsistent const qualification on a by-value function result");
+    for (unsigned i = 0; i < first->argc; ++i)
+        if (byvalue_const_mismatch(c, first->args[i], second->args[i]))
+            fail_parameter_const(loc, nullptr, i);
+}
+
+static CType readonly_pointer_target(Frontend *c, CType type)
+{
+    CTypeInfo info = c->types[type];
+    if (info.kind == C_FUNCTION)
+        return type;
+    if (info.kind == C_ARRAY)
+        return intern_extent(c, C_ARRAY, readonly_pointer_target(c, array_element(c, type)), info.extent, 0);
+    if (info.kind == C_POINTER)
+        info.ref = readonly_pointer_target(c, info.ref);
+    return intern_extent(c, info.kind, info.ref, info.extent, info.qualified | QUAL_CONST);
+}
+
+static CType readonly_field_type(Frontend *c, CType type)
+{
+    CTypeInfo info = c->types[type];
+    if (info.kind == C_ARRAY)
+        info.ref = readonly_field_type(c, info.ref);
+    else if (info.kind == C_POINTER)
+        info.ref = readonly_pointer_target(c, info.ref);
+    if (info.ref == c->types[type].ref)
+        return type;
+    return intern_extent(c, info.kind, info.ref, info.extent, info.qualified);
+}
+
+static CType array_base_element(Frontend *c, CType type)
+{
+    while (kind(c, type) == C_ARRAY)
+        type = array_element(c, type);
+    return type;
+}
+
+static int writable_pointer_target(Frontend *c, CType type)
+{
+    CTypeInfo info = c->types[type];
+    if (info.kind != C_POINTER || kind(c, info.ref) == C_FUNCTION)
+        return 0;
+    CType target = array_base_element(c, info.ref);
+    return !(c->types[target].qualified & QUAL_CONST) || writable_pointer_target(c, target);
+}
+
+static int contains_writable_pointer(Frontend *c, CType type)
+{
+    CTypeInfo info = c->types[type];
+    if (info.kind == C_POINTER)
+        return writable_pointer_target(c, type);
+    if (info.kind == C_ARRAY)
+        return contains_writable_pointer(c, info.ref);
+    if (info.kind != C_RECORD)
+        return 0;
+    const Record *r = c->records.items[info.ref];
+    for (unsigned i = 0; i < r->count; ++i)
+        if (r->members[i].method < 0 && contains_writable_pointer(c, r->members[i].type))
+            return 1;
+    return 0;
+}
+
+static void check_readonly_copy(Frontend *c, Expr from, CType dest, source::Location loc)
+{
+    if ((c->types[from.type].qualified & QUAL_CONST) &&
+        !(c->types[dest].qualified & QUAL_CONST) && contains_writable_pointer(c, dest))
+        abi::fail(loc, "by-value copy from a read-only structure with writable pointer fields requires const", nullptr);
+}
+
+/* Return -1 for a dropped const, 0 for an unrelated mismatch, or 1 for a safe conversion. */
+static int pointer_qualification_conversion(Frontend *c, CType dest, CType from)
+{
+    unsigned depth = 0;
+    int const_chain = 1, dropped = 0, incompatible = 0;
+    while (kind(c, from) == C_POINTER && kind(c, dest) == C_POINTER) {
+        from = c->types[from].ref;
+        dest = c->types[dest].ref;
+        int object_void = !depth && (kind(c, from) == C_VOID || kind(c, dest) == C_VOID) &&
+                          kind(c, from) != C_FUNCTION && kind(c, dest) != C_FUNCTION;
+        /* Conversion through void * must preserve the array element qualifiers. */
+        if (object_void) {
+            from = array_base_element(c, from);
+            dest = array_base_element(c, dest);
+        }
+        while (kind(c, from) == C_ARRAY && kind(c, dest) == C_ARRAY) {
+            if (c->types[from].extent != c->types[dest].extent)
+                return 0;
+            from = array_element(c, from);
+            dest = array_element(c, dest);
+        }
+        int a = c->types[from].qualified, b = c->types[dest].qualified;
+        dropped |= (a & QUAL_CONST) && !(b & QUAL_CONST);
+        incompatible |= (a & QUAL_VOLATILE) && !(b & QUAL_VOLATILE);
+        incompatible |= depth && !const_chain && (b & ~a);
+        const_chain &= (b & QUAL_CONST) != 0;
+        if (object_void)
+            return incompatible ? 0 : dropped ? -1 : 1;
+        ++depth;
+    }
+    if (incompatible || qualification(c, from, 0) != qualification(c, dest, 0))
+        return 0;
+    return dropped ? -1 : 1;
+}

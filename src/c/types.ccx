@@ -34,6 +34,7 @@ static CType heap_parameter_type(Frontend *c, CType type, char name[types::NAME_
 static int heap_readonly(Frontend *c, CType type);
 static int heap_inferred_parameter(Frontend *c, CType type);
 static unsigned borrow_value(Frontend *c, types::Value value);
+static int heap_tracking(Frontend *c);
 static void heap_project(Frontend *c, types::Value dest, types::Value source);
 static void heap_use(Frontend *c, Expr source, int effect, source::Location loc);
 static void heap_infer_span(Frontend *c, CType type, Expr source, source::Location loc);
@@ -430,6 +431,11 @@ static void reserve_function_state(Frontend *c)
     }
 }
 
+static int byvalue_const_mismatch(const Frontend *c, CType left, CType right);
+
+#attr[noreturn]
+static void fail_parameter_const(source::Location loc, const char *symbol, unsigned index);
+
 static int add_function(Frontend *c, source::Location loc, const char *symbol, const Prototype *sig)
 {
     types::Function *f;
@@ -440,8 +446,11 @@ static int add_function(Frontend *c, source::Location loc, const char *symbol, c
         if (previous->result != sig->result || previous->argc != sig->argc)
             abi::fail(loc, "incompatible function declaration", symbol);
         for (a = 0; a < sig->argc; ++a)
-            if (previous->args[a] != sig->args[a])
+            if (previous->args[a] != sig->args[a]) {
+                if (byvalue_const_mismatch(c, previous->args[a], sig->args[a]))
+                    fail_parameter_const(loc, symbol, a);
                 abi::fail(loc, "incompatible function parameter type", symbol);
+            }
         return id;
     }
     id = (int)c->module->count;
@@ -493,12 +502,16 @@ static int identifier(const char *s)
 
 static CType declarator(Frontend *c, CType base, char id[types::NAME_SIZE], int required);
 
+static int contains_writable_pointer(Frontend *c, CType type);
+
 static void parameter_list(Frontend *c, Declarator *d, CType result)
 {
     types::Parser *p = c->p;
     abi::memset(d, 0, sizeof *d);
     int readonly = c->types[result].qualified & QUAL_CONST;
-    d->type.result = qualification(c, result, readonly && managed_record(c, result) ? QUAL_CONST : 0);
+    int readonly_record = readonly && kind(c, result) == C_RECORD &&
+                          (managed_record(c, result) || contains_writable_pointer(c, result));
+    d->type.result = qualification(c, result, readonly_record ? QUAL_CONST : 0);
     abi::expect(p, "(");
     if (abi::take(p, ")"))
         return;
@@ -521,7 +534,9 @@ static void parameter_list(Frontend *c, Declarator *d, CType result)
         if (kind(c, t) == C_ARRAY)
             t = pointer(c, array_element(c, t));
         d->params[a].type = t;
-        d->type.args[a] = qualification(c, t, 0);
+        int readonly_record_parameter = kind(c, t) == C_RECORD &&
+                                        (c->types[t].qualified & QUAL_CONST) && contains_writable_pointer(c, t);
+        d->type.args[a] = qualification(c, t, readonly_record_parameter ? QUAL_CONST : 0);
         d->type.argc++;
     } while (abi::take(p, ","));
     abi::expect(p, ")");

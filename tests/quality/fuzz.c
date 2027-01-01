@@ -67,7 +67,7 @@ void host_test_directory(char *path)
     abort();
 }
 
-int host_start_test(char **arguments, char **environment, unsigned start_timeout_ms, unsigned timeout_ms,
+int host_start_test(char **arguments, const char *const *environment, unsigned start_timeout_ms, unsigned timeout_ms,
                     const char *outcome_path, const char *output_path, const char *error_path)
 {
     (void)arguments;

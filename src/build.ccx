@@ -174,7 +174,7 @@ impl Manifest {
         self->wasm_exports[self->wasm_export_count++] = (types::WasmExport){value, symbol, loc};
     }
 
-    types::SourceModule *find_module(const char *id) const
+    types::SourceModule *find_module(const char *id)
     {
         unsigned i;
         for (i = 0; i < self->module_count; ++i)
@@ -421,7 +421,7 @@ static int import_config(types::Parser *p, const types::Target *target)
 
 /* Resolves an import to a manifest module or a target module. A manifest cannot supply a target module
    either, so single-file compilation suggests a manifest only for source modules. */
-static types::SourceModule *import_module(const Manifest *m, const types::Target *target,
+static types::SourceModule *import_module(Manifest *m, const types::Target *target,
                                           types::SourceModule *builtins, const char *id, source::Location loc)
 {
     types::SourceModule *found = m->find_module(id);
@@ -445,7 +445,7 @@ static int declaration_prefix(const types::Parser *p)
     return !abi::strcmp(look.text, "test") || !abi::strcmp(look.text, "mutate") || !abi::strcmp(look.text, "attr");
 }
 
-static void read_module(const Manifest *m, const types::Target *target, types::SourceModule *unit,
+static void read_module(Manifest *m, const types::Target *target, types::SourceModule *unit,
                         types::SourceModule *builtins, const types::SourceModule *parent)
 {
     types::CSource source = {0};
@@ -518,7 +518,7 @@ static void read_part(types::SourceModule *part, const types::SourceModule *unit
 }
 
 typedef struct ModuleBuild {
-    const Manifest *manifest;
+    Manifest *manifest;
     const types::Target *target;
     types::SourceModule builtins[2];
     types::SourceModule *order[types::MAX_INPUTS];
@@ -538,7 +538,7 @@ impl ModuleBuild {
         for (types::SourceModule *part = unit->next_part; part; part = part->next_part)
             read_part(part, unit);
         for (i = 0; i < unit->import_count; ++i) {
-            const types::SourceImport *import = &unit->imports[i];
+            types::SourceImport *import = &unit->imports[i];
             self->visit(import->module, import->loc, test_import);
         }
         if (unit->test_root && unit->test_path) {
@@ -549,7 +549,7 @@ impl ModuleBuild {
             unit->test_source = test;
             read_module(self->manifest, self->target, test, self->builtins, unit);
             for (i = 0; i < test->import_count; ++i) {
-                const types::SourceImport *import = &test->imports[i];
+                types::SourceImport *import = &test->imports[i];
                 self->visit(import->module, import->loc, import);
             }
         }

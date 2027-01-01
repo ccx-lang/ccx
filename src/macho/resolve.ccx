@@ -120,7 +120,7 @@ static void layout_executable(MachLayout *layout, const types::Code *code, types
     layout->linkedit_addr = layout->addr[MACH_DATA] + layout->data_vm_size;
 }
 
-static void resolve_external_pointer(const MachLink *link, MachLayout *layout, const MachRelocation *fix)
+static void resolve_external_pointer(MachLink *link, MachLayout *layout, const MachRelocation *fix)
 {
     const LinkedMachSymbol *symbol = &link->symbols[fix->symbol];
     unsigned segment = fix->section == MACH_CONST ? SEG_CONST : SEG_DATA;
@@ -136,7 +136,7 @@ static void resolve_external_pointer(const MachLink *link, MachLayout *layout, c
     }
 }
 
-static void resolve_external_arm(const MachLink *link, MachLayout *layout, const MachRelocation *fix)
+static void resolve_external_arm(MachLink *link, MachLayout *layout, const MachRelocation *fix)
 {
     const LinkedMachSymbol *symbol = &link->symbols[fix->symbol];
     types::Code *code = link->code;
@@ -179,7 +179,7 @@ static void resolve_external_arm(const MachLink *link, MachLayout *layout, const
     }
 }
 
-static void resolve_external_x86(const MachLink *link, MachLayout *layout, const MachRelocation *fix)
+static void resolve_external_x86(MachLink *link, MachLayout *layout, const MachRelocation *fix)
 {
     const LinkedMachSymbol *symbol = &link->symbols[fix->symbol];
     types::uint64_t address;
@@ -220,7 +220,7 @@ static void bind_got_operand(const types::Target *target, const types::Rule *rul
     }
 }
 
-static void resolve_link(const MachLink *link, MachLayout *layout)
+static void resolve_link(MachLink *link, MachLayout *layout)
 {
     types::Code *code = link->code;
     const types::Target *target = link->target;

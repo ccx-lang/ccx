@@ -6,6 +6,7 @@ ccx=$1
 sh tests/test_source.sh "$ccx"
 sh tests/module_parts.sh "$ccx"
 sh tests/typedef_labels.sh "$ccx"
+sh tests/pointer_field_const.sh "$ccx"
 sh tests/source_usage.sh "$ccx"
 python3 tests/frontend_diagnostics.py "$ccx"
 python3 tests/type_diagnostic_cache.py "$ccx"
@@ -1390,9 +1391,11 @@ int main(void)
     union Full full = {0};
     union Full full_empty = {};
     struct Padded padded = {0};
+    struct Padded many[16] = {0};
     idle();
     if (r[7] || plain.x || plain.y || pair[0].y || pair[1].x != 3 ||
-        full.words[3] || full_empty.words[3] || zero.words[3] || padded.tag || padded.value)
+        full.words[3] || full_empty.words[3] || zero.words[3] || padded.tag || padded.value ||
+        many[0].tag || many[15].value)
         return 2;
     return braces[0] == '{' && !number && points[1].at == &number && !local && !literal ? 42 : 1;
 }
@@ -1411,6 +1414,7 @@ grep -Fxq 'static union Word zero = {0};' "$tmp/empty_view.c"
 grep -Fxq '    union Full full = {0};' "$tmp/empty_view.c"
 grep -Fxq '    union Full full_empty = {0};' "$tmp/empty_view.c"
 grep -Fxq '    struct Padded padded = {0};' "$tmp/empty_view.c"
+grep -Fxq '    struct Padded many[16] = {0};' "$tmp/empty_view.c"
 grep -Fxq '/* Empty braces {} in comments and strings survive the host C view. */' "$tmp/empty_view.c"
 grep -Fxq 'static const char braces[] = "{}";' "$tmp/empty_view.c"
 grep -Fxq 'static void idle(void) {}' "$tmp/empty_view.c"

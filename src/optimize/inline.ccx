@@ -58,12 +58,12 @@ static int export_inline_candidate(const types::Function *f)
     return 1;
 }
 
-extern "C" void inline_export_image(const types::Module *m, const types::Target *target,
+extern "C" void inline_export_image(types::Module *m, const types::Target *target,
                                      types::SourceModule *unit, const types::uint16_t *ids, unsigned count, unsigned first)
 {
     types::Module *image = nullptr;
     for (unsigned i = 0; i < count; ++i) {
-        const types::Function *f = m->functions[ids[i]];
+        types::Function *f = m->functions[ids[i]];
         if (!export_inline_candidate(f))
             continue;
         if (!image) {
@@ -303,7 +303,7 @@ static void write_inline_call(Rewrite *out, const types::Function *f, const type
     }
 }
 
-static void apply_inline_plan(const types::Module *m, const ImportedInline *imports, types::Function *f,
+static void apply_inline_plan(types::Module *m, ImportedInline *imports, types::Function *f,
                               const InlinePlan *plan, int fast_memcpy)
 {
     Rewrite out = {0};

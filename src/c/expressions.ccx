@@ -55,6 +55,9 @@ static Expr primary(Frontend *c)
                 return global_expr(c, (unsigned)entry->global_index, loc);
             if (!imported && kind(c, object.type) == C_RECORD && object.lvalue != HEAP_ELEMENT)
                 object.borrow_root = (unsigned)(entry - c->locals) + 1;
+            if (c->function.heap && !imported && object.lvalue == LVALUE && heap_tracking(c) &&
+                writable_pointer_target(c, object.type))
+                heap_slot_source(c, object, 0);
             return object;
         }
         object_symbol(c, symbol, unit, id, loc);
@@ -142,6 +145,8 @@ static Expr increment(Frontend *c, Expr dest, int subtract, int postfix, source:
 {
     Expr old, one, new_value;
     types::Value updated;
+    if ((dest.flags & EXPR_READONLY_FIELD) && !modifiable(c, dest.type))
+        abi::fail(loc, "write through a pointer field of a read-only object", pointer_member_name(c, dest));
     if ((dest.lvalue != LVALUE && dest.lvalue != HEAP_ELEMENT) || !modifiable(c, dest.type) ||
         (!integer_type(c, dest.type) && kind(c, dest.type) != C_POINTER))
         abi::fail(loc, "increment requires a modifiable integer or pointer object", nullptr);
@@ -183,9 +188,17 @@ static void host_method_call(Frontend *c, const Record *r, unsigned id, const ch
 /* Copy a structure view before its members or methods can reach the viewed object. */
 static Expr aggregate_temporary(Frontend *c, Expr view, source::Location loc)
 {
-    Expr temporary = temporary_aggregate(c, qualification(c, view.type, 0), loc);
+    int qualified = c->types[view.type].qualified & QUAL_CONST;
+    CType type = qualification(c, view.type, qualified && contains_writable_pointer(c, view.type) ? QUAL_CONST : 0);
+    Expr temporary = temporary_aggregate(c, type, loc);
     copy_object(c, temporary, view, loc);
+    if (c->function.heap)
+        heap_project(c, temporary.value, view.value);
     temporary.lvalue = AGGREGATE_TEMPORARY;
+    if (c->host_c)
+        temporary = with_projected_type(temporary, qualification(c, projected_type(view), 0));
+    if (view.flags & EXPR_READONLY_FIELD)
+        inherit_pointer_member(&temporary, &view);
     return temporary;
 }
 
@@ -506,8 +519,13 @@ static Expr postfix_tail(Frontend *c, Expr base, const char *start, source::Loca
                 if (kind(c, base.type) != C_ARRAY)
                     flags |= EXPR_THROUGH_POINTER;
                 address = pointer_arithmetic(c, base, index, 0, 1, loc, &start_loc, &index_loc);
-                flags |= array_indirection(c, address) | (address.flags & EXPR_TEMPORARY_STORAGE);
+                flags |= array_indirection(c, address) |
+                         (address.flags & (EXPR_TEMPORARY_STORAGE | EXPR_READONLY_FIELD));
                 base = (Expr){pointed(c, address.type, loc), address.value, 1, 0, 0, flags};
+                if (address.flags & EXPR_READONLY_FIELD)
+                    inherit_pointer_member(&base, &address);
+                if (c->host_c)
+                    base = with_projected_type(base, c->types[projected_type(address)].ref);
             }
             continue;
         }
@@ -527,7 +545,13 @@ static Expr postfix_tail(Frontend *c, Expr base, const char *start, source::Loca
             base = decay(c, base);
             CType inner = pointed(c, base.type, loc);
             array_indirection(c, base);
-            base = (Expr){inner, load(c, base, loc), 1, 0, 0, EXPR_THROUGH_POINTER};
+            unsigned flags = EXPR_THROUGH_POINTER | (base.flags & EXPR_READONLY_FIELD);
+            Expr dereferenced = {inner, load(c, base, loc), 1, 0, 0, flags};
+            if (c->host_c)
+                dereferenced = with_projected_type(dereferenced, c->types[projected_type(base)].ref);
+            if (base.flags & EXPR_READONLY_FIELD)
+                inherit_pointer_member(&dereferenced, &base);
+            base = dereferenced;
         } else {
             abi::expect(p, ".");
             if (base.lvalue == AGGREGATE_TEMPORARY && managed_record(c, base.type))
@@ -548,6 +572,10 @@ static Expr postfix_tail(Frontend *c, Expr base, const char *start, source::Loca
             if (base.lvalue == HEAP_ELEMENT)
                 abi::fail(loc, "method cannot borrow a heap element yet", id);
             Expr receiver = rvalue(pointer(c, base.type), base.value);
+            if (base.flags & EXPR_READONLY_FIELD)
+                inherit_pointer_member(&receiver, &base);
+            if (c->host_c)
+                receiver = with_projected_type(receiver, pointer(c, projected_type(base)));
             if (!is(c, "("))
                 abi::fail(loc, "method must be called", id);
             if (c->host_c)
@@ -555,9 +583,21 @@ static Expr postfix_tail(Frontend *c, Expr base, const char *start, source::Loca
                                  base.lvalue != LVALUE);
             base = call_fn(c, (unsigned)m->method, &receiver, loc);
         } else {
-            base = field_object(c, base, m, loc);
-            if (c->types[base.type].qualified & QUAL_CONST)
-                base.type = heap_field_access_type(c, base.type);
+            unsigned record = c->types[base.type].ref;
+            int host_qualifiers = c->host_c ? c->types[projected_type(base)].qualified : 0;
+            Expr field = field_object(c, base, m, loc);
+            if (base.flags & EXPR_READONLY_FIELD)
+                inherit_pointer_member(&field, &base);
+            if (c->types[field.type].qualified & QUAL_CONST) {
+                field.type = heap_field_access_type(c, field.type);
+                if (pointer_field(c, field.type)) {
+                    field.type = readonly_field_type(c, field.type);
+                    field = with_pointer_member(field, record, (unsigned)(m - r->members));
+                }
+            }
+            if (c->host_c)
+                field = with_projected_type(field, qualification(c, m->type, c->types[m->type].qualified | host_qualifiers));
+            base = field;
         }
     }
     return base;
@@ -625,12 +665,19 @@ static Expr pointer_arithmetic(Frontend *c, Expr base, Expr offset, int subtract
     if (subtract)
         index = compute(c, types::BINARY, "sub.wrap.i64", wide, integer(loc, 0), index, loc).value;
     operations = c->fn->operations;
+    types::Value original = address;
     address = pointer_add(c, address, index, loc);
+    if (c->function.heap)
+        heap_project(c, address, original);
     /* A literal zero index adds no operation. */
     if (subscript && size == 1 && c->fn->operations != operations)
         c->mark_source(types::SOURCE_SUBSCRIPT);
     Expr result = rvalue(base.type, address);
     result.flags = flags;
+    if (base.flags & EXPR_READONLY_FIELD)
+        inherit_pointer_member(&result, &base);
+    if (c->host_c)
+        result = with_projected_type(result, projected_type(base));
     if (position == ARRAY_END) {
         result.flags |= EXPR_ARRAY_END;
         result.value.loc = *index_loc;
@@ -717,9 +764,15 @@ static Expr unary_expression(Frontend *c)
         check_temporary_address(&e, loc);
         if (e.lvalue != LVALUE && kind(c, e.type) != C_FUNCTION)
             abi::fail(loc, "address-of requires an lvalue", nullptr);
+        if (kind(c, e.type) == C_POINTER && local_object(c, e))
+            heap_use(c, e, HEAP_REQUIRE_MUTABLE, loc);
         Expr result = rvalue(pointer(c, e.type), e.value);
+        if (e.flags & EXPR_READONLY_FIELD)
+            inherit_pointer_member(&result, &e);
+        if (c->host_c)
+            result = with_projected_type(result, pointer(c, projected_type(e)));
         if (e.flags & EXPR_ARRAY_END_LVALUE)
-            result.flags = EXPR_ARRAY_END;
+            result.flags |= EXPR_ARRAY_END;
         return result;
     }
     if (abi::take(p, "*")) {
@@ -730,8 +783,13 @@ static Expr unary_expression(Frontend *c)
                                                   : "access the members of a single heap object with .",
                       nullptr);
         CType t = operand == C_FUNCTION ? e.type : pointed(c, e.type, loc);
-        unsigned flags = EXPR_THROUGH_POINTER | array_indirection(c, e);
-        return (Expr){t, load(c, e, loc), kind(c, t) != C_FUNCTION, 0, 0, flags};
+        unsigned flags = EXPR_THROUGH_POINTER | array_indirection(c, e) | (e.flags & EXPR_READONLY_FIELD);
+        Expr result = {t, load(c, e, loc), kind(c, t) != C_FUNCTION, 0, 0, flags};
+        if (c->host_c && operand != C_FUNCTION)
+            result = with_projected_type(result, c->types[projected_type(e)].ref);
+        if (e.flags & EXPR_READONLY_FIELD)
+            inherit_pointer_member(&result, &e);
+        return result;
     }
     if (abi::take(p, "!")) {
         Expr e = decay(c, unary(c));
@@ -826,9 +884,14 @@ static Expr arithmetic(Frontend *c, Expr left, Expr right, const char *symbol, s
         CType wide = pointer_integer(c, 0);
         unsigned align, bytes = layout(c, lt, &align, loc);
         Expr distance;
-        if (lt != rt)
+        if (lt != rt && (kind(c, rt) == C_VOID ||
+            (qualification(c, lt, 0) != qualification(c, rt, 0) &&
+             pointer_qualification_conversion(c, left.type, right.type) != 1 &&
+             pointer_qualification_conversion(c, right.type, left.type) != 1)))
             fail_operand_types(c, loc, "pointer subtraction requires compatible element types",
                                left.type, right.type, nullptr);
+        if (c->host_c)
+            projected_pointer_pair(c, left, right, left.type, 1);
         a = load(c, left, loc);
         b = load(c, right, loc);
         distance = compute(c, types::PTRDIFF, "sub.wrap.i64", wide, a, b, loc);
@@ -890,6 +953,11 @@ static Expr comparison(Frontend *c, Expr left, Expr right, const char *symbol, s
     left = decay(c, left);
     right = decay(c, right);
     t = comparison_type(c, left, right, symbol, loc);
+    if (c->host_c && kind(c, t) == C_POINTER) {
+        projected_pointer_pair(c, left, right, t, *symbol != '=' && *symbol != '!');
+        left = with_projected_type(left, t);
+        right = with_projected_type(right, t);
+    }
     a = convert(c, left, t, loc);
     b = convert(c, right, t, loc);
     if (*symbol == '=' || *symbol == '!')
@@ -1007,7 +1075,7 @@ static Expr binary_expr(Frontend *c, int minimum)
             left = power == PREC_EQUALITY || power == PREC_RELATIONAL
                  ? comparison(c, left, right, symbol, loc)
                  : arithmetic(c, left, right, symbol, loc, &left_start, &right_start);
-            left.coverage_form = effects;
+            set_coverage_form(&left, effects);
             left.flags |= flags;
         }
     }
@@ -1026,7 +1094,8 @@ static CType conditional_type(Frontend *c, Expr yes, Expr no, source::Location l
     if (a == C_NULLPTR)
         reject_nullptr_result(c, no.type, loc);
     if (a == C_RECORD && qualification(c, yes.type, 0) == qualification(c, no.type, 0))
-        return qualification(c, yes.type, 0);
+        return qualification(c, yes.type, contains_writable_pointer(c, yes.type)
+                             ? (c->types[yes.type].qualified | c->types[no.type].qualified) & QUAL_CONST : 0);
     if (a == C_POINTER && b == C_POINTER)
         return common_pointer(c, yes.type, no.type, 0, loc);
     if (a == C_POINTER && null_constant(c, no))
@@ -1069,6 +1138,13 @@ static Expr conditional(Frontend *c)
         second = decay(c, conditional(c));
         --c->expression_depth;
         t = conditional_type(c, first, second, loc);
+        CType projected = t;
+        if (c->host_c && kind(c, t) == C_POINTER) {
+            projected = projected_pointer_pair(c, first, second, t, 0);
+            first = with_projected_type(first, t);
+            second = with_projected_type(second, t);
+        } else if (c->host_c && kind(c, t) == C_RECORD)
+            projected = qualification(c, t, 0);
         if (c->block < 0 && convert_yes < 0)
             return rvalue(t, integer(loc, 0));
         join = c->new_block(loc);
@@ -1081,7 +1157,11 @@ static Expr conditional(Frontend *c)
         if (kind(c, t) != C_VOID) {
             unsigned flags = (test.flags | first.flags | second.flags) & EXPR_NOT_INTEGER_CONSTANT;
             Expr result = merge(c, join, t, loc, flags ? 0 : selector);
-            result.flags = flags;
+            if (c->function.heap && heap_tracking(c) && (kind(c, t) == C_POINTER || kind(c, t) == C_RECORD)) {
+                heap_join_source(c, result, first);
+                heap_join_source(c, result, second);
+            }
+            result.flags = flags | ((first.flags | second.flags) & EXPR_READONLY_FIELD);
             result.coverage_form = coverage_effect(c, test);
             if (known && (integer_type(c, t) || kind(c, t) == C_POINTER)) {
                 Expr arm = known == COVERAGE_NONZERO ? first : second;
@@ -1089,6 +1169,14 @@ static Expr conditional(Frontend *c)
             } else {
                 result.coverage_form |= coverage_effect(c, first) | coverage_effect(c, second);
             }
+            if (result.flags & EXPR_READONLY_FIELD) {
+                unsigned member_mask = EXPR_MEMBER_MASK << EXPR_MEMBER_SHIFT;
+                if (!((first.coverage_form ^ second.coverage_form) & member_mask) ||
+                    !(first.flags & EXPR_READONLY_FIELD) || !(second.flags & EXPR_READONLY_FIELD))
+                    inherit_pointer_member(&result, first.flags & EXPR_READONLY_FIELD ? &first : &second);
+            }
+            if (c->host_c)
+                result = with_projected_type(result, projected);
             return result;
         }
         c->enter_block(join);
@@ -1164,7 +1252,7 @@ static void copy_object(Frontend *c, Expr dest, Expr source, source::Location lo
         abi::fail(loc, "managed structure cannot be copied", nullptr);
     if (k == C_RECORD || k == C_ARRAY) {
         unsigned i, alignment, size;
-        if (dest.lvalue == HEAP_ELEMENT && c->function.heap)
+        if (c->function.heap && (dest.lvalue == HEAP_ELEMENT || (dest.flags & EXPR_THROUGH_POINTER)))
             heap_use(c, dest, HEAP_REQUIRE_MUTABLE, loc);
         if (qualification(c, dest.type, 0) != qualification(c, source.type, 0) || !source.lvalue)
             abi::fail(loc, "aggregate copy requires a compatible object", nullptr);
@@ -1253,6 +1341,8 @@ static Expr assignment_expression(Frontend *c)
             return lhs;
         abi::next(c->p);
     }
+    if ((lhs.flags & EXPR_READONLY_FIELD) && !modifiable(c, lhs.type))
+        abi::fail(loc, "write through a pointer field of a read-only object", pointer_member_name(c, lhs));
     if ((lhs.lvalue != LVALUE && lhs.lvalue != HEAP_ELEMENT) ||
         kind(c, lhs.type) == C_ARRAY || !modifiable(c, lhs.type))
         abi::fail(loc, "assignment requires a modifiable lvalue", nullptr);
@@ -1274,7 +1364,10 @@ static Expr assignment_expression(Frontend *c)
         operand.flags &= EXPR_FLAGS_MASK;
         rhs = arithmetic(c, operand, rhs, symbol, loc, &loc, &loc);
     }
+    if (c->function.heap)
+        heap_infer_pointer_binding(c, lhs, rhs, 0, loc);
     if (kind(c, lhs.type) == C_RECORD) {
+        check_readonly_copy(c, rhs, lhs.type, loc);
         copy_object(c, lhs, rhs, loc);
         int view = lhs.lvalue == HEAP_ELEMENT ? HEAP_VIEW : AGGREGATE_VIEW;
         return (Expr){lhs.type, lhs.value, view, 0, 0, lhs.flags & ~EXPR_FLAGS_MASK};
@@ -1317,16 +1410,22 @@ static Expr expression(Frontend *c)
         if (managed_kind(kind(c, e.type)))
             abi::fail(c->p->loc, "managed object cannot be used in a comma expression", nullptr);
         e = decay(c, e);
-        int flags = (e.coverage_form & ~COVERAGE_LOGIC) | effects | coverage_effect(c, e);
+        int flags = (e.coverage_form & (EXPR_COVERAGE_MASK & ~COVERAGE_LOGIC)) | effects | coverage_effect(c, e);
         if (e.lvalue && kind(c, e.type) == C_RECORD) {
             if (e.lvalue == HEAP_ELEMENT)
                 e.lvalue = HEAP_VIEW;
             else if (e.lvalue != AGGREGATE_TEMPORARY && e.lvalue != HEAP_VIEW)
                 e.lvalue = AGGREGATE_VIEW;
-        } else if (e.lvalue)
-            e = rvalue(qualification(c, e.type, 0), load(c, e, c->p->loc));
+        } else if (e.lvalue) {
+            Expr value = rvalue(qualification(c, e.type, 0), load(c, e, c->p->loc));
+            if (c->host_c)
+                value = with_projected_type(value, qualification(c, projected_type(e), 0));
+            if (e.flags & EXPR_READONLY_FIELD)
+                inherit_pointer_member(&value, &e);
+            e = value;
+        }
         e.flags |= EXPR_NOT_INTEGER_CONSTANT;
-        e.coverage_form = flags;
+        set_coverage_form(&e, flags);
     }
     return e;
 }

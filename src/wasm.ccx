@@ -493,20 +493,20 @@ static void find_stack_values(WasmLocals *locals)
     for (unsigned b = 0; b < f->blocks; ++b) {
         const types::Block *block = &f->block[b];
         for (unsigned i = block->first; i < block->end; ++i) {
-            types::OperationInputs inputs;
+            types::OperationInputs storage;
             unsigned first = 0;
-            abi::ir_operation_inputs(&inputs, f, &f->op[i]);
-            if (inputs.count && inputs.values[0]->name[0] && i > block->first) {
+            const types::OperationInputs *inputs = abi::ir_read_operation_inputs(&storage, f, &f->op[i]);
+            if (inputs->count && inputs->values[0]->name[0] && i > block->first) {
                 const types::Operation *previous = &f->op[i - 1];
                 unsigned id = previous->result;
                 if (id < f->definitions && f->def[id].order == (int)i - 1 && previous->kind != types::ALLOC &&
-                    inputs.values[0]->data.definition == id + 1) {
+                    inputs->values[0]->data.definition == id + 1) {
                     locals->index[id] = locals->index[id] ? LOCAL_VALUE : STACK_VALUE;
                     first = 1;
                 }
             }
-            for (unsigned a = first; a < inputs.count; ++a) {
-                const types::Value *input = inputs.values[a];
+            for (unsigned a = first; a < inputs->count; ++a) {
+                const types::Value *input = inputs->values[a];
                 if (input->name[0])
                     locals->index[input->data.definition - 1] = LOCAL_VALUE;
             }
@@ -820,6 +820,15 @@ extern "C" void wasm_write(const char *path, const types::Target *target, const 
     abi::host_resize(image, 0);
 }
 
+enum { LOCAL_GLOBAL_BASE = 2048 };
+
+/* Keep the original function and global names when the function table grows.
+   Additional functions use the range after the globals. */
+static unsigned local_function_symbol(unsigned id)
+{
+    return id < LOCAL_GLOBAL_BASE ? id : id + types::MAX_GLOBALS;
+}
+
 /* Rewrite references before renaming the definitions they look up. The
    reserved prefix keeps generated names separate from public IR symbols. */
 static void local_name(char *name, unsigned unit, unsigned symbol)
@@ -855,7 +864,7 @@ static void collect_private_exports(PrivateExports *private, const types::Module
         int id = export_symbol(unit, &private->entries[i]);
         if (id >= 0 && unit->functions[id]->internal && !unit->functions[id]->declared) {
             if (!private->matches[i])
-                local_name(private->names[i], index, (unsigned)id);
+                local_name(private->names[i], index, local_function_symbol((unsigned)id));
             ++private->matches[i];
         }
     }
@@ -882,11 +891,11 @@ static void relocate_local_name(const types::Module *unit, unsigned index, char 
 {
     int id = abi::ir_global(unit, name);
     if (id >= 0 && unit->globals[id].internal) {
-        local_name(name, index, types::MAX_FUNCS + (unsigned)id);
+        local_name(name, index, LOCAL_GLOBAL_BASE + (unsigned)id);
     } else {
         id = abi::ir_function(unit, name);
         if (id >= 0 && unit->functions[id]->internal)
-            local_name(name, index, (unsigned)id);
+            local_name(name, index, local_function_symbol((unsigned)id));
     }
 }
 
@@ -915,12 +924,12 @@ static void scope_object(types::Module *unit, unsigned index)
     }
     for (i = 0; i < unit->count; ++i)
         if (unit->functions[i]->internal)
-            local_name(unit->functions[i]->name, index, i);
+            local_name(unit->functions[i]->name, index, local_function_symbol(i));
     for (i = 0; i < unit->global_count; ++i) {
         types::Global *g = &unit->globals[i];
         check_object_name(g->name, g->loc);
         if (g->internal)
-            local_name(g->name, index, types::MAX_FUNCS + i);
+            local_name(g->name, index, LOCAL_GLOBAL_BASE + i);
     }
 }
 

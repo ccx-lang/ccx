@@ -133,7 +133,7 @@ static types::size_t mutation_rodata(const types::Module *module, const types::T
     return ((size + 3) & ~(types::size_t)3) + 8 + (target->format == types::OBJECT_MACHO ? sizeof "wb" : 0);
 }
 
-static void plan_batches(const types::Module *module, const types::Target *target, const types::MutationInput *input)
+static void plan_batches(const types::Module *module, const types::Target *target, types::MutationInput *input)
 {
     types::TestSuite *suite = input->suite;
     unsigned first = 0;
@@ -202,7 +202,7 @@ static void plan_batches(const types::Module *module, const types::Target *targe
 
 extern "C" void ir_plan_mutations(types::Module *module, const types::Target *target, void *state)
 {
-    const types::MutationInput *input = state;
+    types::MutationInput *input = state;
     types::TestSuite *suite = input->suite;
     find_candidates(module, input);
     if (!suite->mutant_count)

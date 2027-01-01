@@ -15,10 +15,10 @@ static int parameter_live_after_result(const types::Function *f, const LiveBlock
         if ((blocks[b].in[word] | blocks[b].def[word]) & bit)
             return 1;
     for (unsigned i = (unsigned)definition->order + 1; i < f->block[first].end; ++i) {
-        types::OperationInputs inputs;
-        abi::ir_operation_inputs(&inputs, f, &f->op[i]);
-        for (unsigned a = 0; a < inputs.count; ++a)
-            if (is_definition(inputs.values[a], parameter))
+        types::OperationInputs storage;
+        const types::OperationInputs *inputs = abi::ir_read_operation_inputs(&storage, f, &f->op[i]);
+        for (unsigned a = 0; a < inputs->count; ++a)
+            if (is_definition(inputs->values[a], parameter))
                 return 1;
     }
     return 0;
@@ -493,11 +493,11 @@ static int weighted_spill_costs(const types::Function *f, const LiveInterval *in
     for (unsigned b = 0; b < f->blocks; ++b) {
         unsigned weight = weights[b];
         for (unsigned i = f->block[b].first; i < f->block[b].end; ++i) {
-            types::OperationInputs inputs;
-            abi::ir_operation_inputs(&inputs, f, &f->op[i]);
-            for (unsigned a = 0; a < inputs.count; ++a) {
-                if (inputs.values[a]->name[0]) {
-                    unsigned id = (unsigned)inputs.values[a]->data.definition - 1;
+            types::OperationInputs storage;
+            const types::OperationInputs *inputs = abi::ir_read_operation_inputs(&storage, f, &f->op[i]);
+            for (unsigned a = 0; a < inputs->count; ++a) {
+                if (inputs->values[a]->name[0]) {
+                    unsigned id = (unsigned)inputs->values[a]->data.definition - 1;
                     if (!cost[id])
                         continue;
                     cost[id] += weight;
@@ -580,7 +580,7 @@ impl MachineRegisterScan {
             }
     }
 
-    void fill_gaps(const types::Function *f, const BlockFrequency *flow, types::uint64_t preserved) const
+    void fill_gaps(const types::Function *f, const BlockFrequency *flow, types::uint64_t preserved)
     {
         /* Index the existing assignments in scan order. A new assignment
            must fit before the next occupant as well as after the last one. */
@@ -628,7 +628,7 @@ impl MachineRegisterScan {
     }
 }
 
-static void reduce_nested_spills(const types::Function *f, const MachineRegisterScan *scan,
+static void reduce_nested_spills(const types::Function *f, MachineRegisterScan *scan,
                                  types::uint64_t leaf, types::uint64_t preserved, const BlockFrequency *flow,
                                  const types::uint64_t *cost)
 {

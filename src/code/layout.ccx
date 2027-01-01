@@ -537,7 +537,7 @@ static void record_machine_layout(unsigned *spans, unsigned block, unsigned firs
         spans[3] = at;
 }
 
-static unsigned machine_aligned_head(const Emitter *emitter, const types::Module *m,
+static unsigned machine_aligned_head(Emitter *emitter, const types::Module *m,
                                      unsigned preheader, const unsigned *spans, const MachineLoopBlock *blocks)
 {
     const types::Function *f = emitter->function;
@@ -775,12 +775,12 @@ static unsigned rotate_machine_loop(Emitter *emitter, const MachineBranch *branc
     return new_body;
 }
 
-static void map_machine_loops(const Emitter *emitter, const types::MetaPool *pool, types::MetaBuffer *loops,
+static void map_machine_loops(Emitter *emitter, const types::MetaPool *pool, types::MetaBuffer *loops,
                               MachineLoopBlock *blocks, unsigned rotated_header, unsigned rotated_body)
 {
     if (!loops || !blocks)
         return;
-    const MachineFunction *machine = emitter->machine;
+    MachineFunction *machine = emitter->machine;
     const types::Function *f = emitter->function;
     unsigned base = (unsigned)f->offset;
     for (unsigned h = 1; h + 2 < f->blocks; ++h) {

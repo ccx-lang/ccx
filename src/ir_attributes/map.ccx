@@ -127,7 +127,7 @@ extern "C" void ir_meta_map_rows(const types::MetaPool *pool, const types::MetaM
 
 /* Reverse queries take a verified module at a pass boundary. The pool owns
    the index and invalidates it on attachment edits and IR changes. */
-static const types::MetaIndex *indexed(const types::Module *m)
+static const types::MetaIndex *indexed(types::Module *m)
 {
     types::MetaPool *pool = m->attributes;
     if (!pool->index) {
@@ -171,7 +171,7 @@ static const types::MetaIndex *indexed(const types::Module *m)
 
 /* Function parameters have block (unsigned)-1. For operations and definitions,
    index is the slot in the corresponding function table. */
-export int locate(const types::Module *m, unsigned id, types::MetaLocation *location)
+export int locate(types::Module *m, unsigned id, types::MetaLocation *location)
 {
     const types::MetaPool *pool = m->attributes;
     if (!pool || entity(pool, id) == types::META_NO_ENTITY)
@@ -180,13 +180,13 @@ export int locate(const types::Module *m, unsigned id, types::MetaLocation *loca
     return location->entity != types::META_NO_ENTITY;
 }
 
-extern "C" int ir_meta_locate(const types::Module *m, unsigned id, types::MetaLocation *location)
+extern "C" int ir_meta_locate(types::Module *m, unsigned id, types::MetaLocation *location)
 {
     return locate(m, id, location);
 }
 
 /* Return the total count. Write at most limit IDs, in anchor order. */
-export unsigned find(const types::Module *m, unsigned kind, const types::MetaValue *match,
+export unsigned find(types::Module *m, unsigned kind, const types::MetaValue *match,
                       unsigned *out, unsigned limit)
 {
     const types::MetaPool *pool = m->attributes;
@@ -224,7 +224,7 @@ static void add_visible_node(void *state, unsigned id)
 }
 
 /* Include references through attached node fields, even through distinct cycles. */
-export unsigned users(const types::Module *m, unsigned node, unsigned *out, unsigned limit)
+export unsigned users(types::Module *m, unsigned node, unsigned *out, unsigned limit)
 {
     const types::MetaPool *pool = m->attributes;
     const types::MetaNode *entry = pool ? view_node(pool, node) : nullptr;

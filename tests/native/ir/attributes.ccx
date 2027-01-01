@@ -222,7 +222,7 @@ void discards_a_reference_to_an_ambiguous_local_anchor(void)
     types::Function *f = module_ir.functions[0];
     unsigned original = f->block[0].anchor;
     assert(original && !f->block[1].anchor);
-    const types::IRPass pass = {"copy anchor", copy_anchor_without_notification, nullptr};
+    types::IRPass pass = {"copy anchor", copy_anchor_without_notification, nullptr};
     abi::ir_process(&module_ir, nullptr, &pass, 1);
     assert(!f->block[0].anchor && !f->block[1].anchor);
     assert(attributes::entity(module_ir.attributes, original) == types::META_NO_ENTITY);
@@ -341,7 +341,7 @@ void retains_an_instruction_anchor_when_the_instruction_moves(void)
     types::MetaLocation location;
     assert(attributes::locate(&module_ir, id, &location));
     assert(location.entity == types::META_OPERATION && location.index == 0);
-    const types::IRPass pass = {"reorder independent operations", move_independent_operations, nullptr};
+    types::IRPass pass = {"reorder independent operations", move_independent_operations, nullptr};
     abi::ir_process(&module_ir, nullptr, &pass, 1);
     assert(!f->op[0].anchor && f->op[1].anchor == id);
     assert(attributes::locate(&module_ir, id, &location));
@@ -374,7 +374,7 @@ void discards_block_attributes_when_result_bindings_are_exchanged(void)
     types::Function *f = module_ir.functions[0];
     unsigned id = f->block[0].anchor;
     unsigned first = f->op[0].result;
-    const types::IRPass pass = {"exchange result bindings", swap_result_bindings, nullptr};
+    types::IRPass pass = {"exchange result bindings", swap_result_bindings, nullptr};
     abi::ir_process(&module_ir, nullptr, &pass, 1);
     assert(f->op[1].result == first && f->block[0].anchor == id);
     assert(attributes::view_node(module_ir.attributes, 1)->discarded);
@@ -421,7 +421,7 @@ void queries_attachments_and_follows_node_users_after_edits(void)
     assert(attributes::users(&module_ir, first_node, ids, 3) == 2);
     assert(ids[0] == f->block[0].anchor && ids[1] == f->op[0].anchor);
     assert(attributes::users(&module_ir, 3, ids, 3) == 1 && ids[0] == f->anchor);
-    const types::IRPass pass = {"change addend", rewrite_addend, nullptr};
+    types::IRPass pass = {"change addend", rewrite_addend, nullptr};
     abi::ir_process(&module_ir, nullptr, &pass, 1);
     assert(attributes::origin(pool, f->op[0].anchor) == second_node);
     assert(!attributes::find(&module_ir, range_kind, nullptr, nullptr, 0));
@@ -465,7 +465,7 @@ void drops_scalar_attachments_after_an_untracked_rewrite_without_nodes(void)
     unsigned kind = attributes::bytes(pool, "fact.range", 10, here);
     unsigned experimental = attributes::bytes(pool, "x.extra", 7, here);
     assert(id && !pool->nodes.count && attributes::get(pool, id, kind));
-    const types::IRPass pass = {"change addend", rewrite_addend, nullptr};
+    types::IRPass pass = {"change addend", rewrite_addend, nullptr};
     abi::ir_process(&module_ir, nullptr, &pass, 1);
     assert(module_ir.functions[0]->op[0].anchor == id);
     assert(!attributes::get(pool, id, kind) && !attributes::get(pool, id, experimental));
@@ -639,7 +639,7 @@ void interns_a_new_node_after_discarding_an_equal_node(void)
         "  %result = add.wrap.i32 %input, 1\n  ret %result\n}\n");
     abi::ir_parse(&module_ir, &parser);
     types::MetaPool *pool = module_ir.attributes;
-    const types::IRPass pass = {"change addend", rewrite_addend, nullptr};
+    types::IRPass pass = {"change addend", rewrite_addend, nullptr};
     abi::ir_process(&module_ir, nullptr, &pass, 1);
     const types::MetaNode *original = attributes::view_node(pool, 1);
     assert(original->discarded);

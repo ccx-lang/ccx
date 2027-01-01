@@ -147,7 +147,7 @@ static void machine_load_operands(const MachineInstruction *instruction, types::
     }
 }
 
-static MachineInstruction *machine_instruction(const MachineFunction *machine, unsigned index)
+static MachineInstruction *machine_instruction(MachineFunction *machine, unsigned index)
 {
     return &machine->pages[index / MACHINE_PAGE_SIZE][index % MACHINE_PAGE_SIZE];
 }
@@ -316,7 +316,7 @@ static void machine_encode_rule(const types::Target *target, const MachineInstru
     abi::target_encode(target, &target->rules.entries[instruction->rule], operands, (source::Location){0}, out);
 }
 
-static void machine_encode(const MachineFunction *machine, const types::Target *target, unsigned char *bytes)
+static void machine_encode(MachineFunction *machine, const types::Target *target, unsigned char *bytes)
 {
     for (unsigned i = 0; i < machine->count; ++i) {
         const MachineInstruction *instruction = machine_instruction(machine, i);
@@ -336,7 +336,7 @@ static void machine_encode(const MachineFunction *machine, const types::Target *
     }
 }
 
-static void machine_map(const MachineFunction *machine, const types::Target *target, types::MetaMap *map)
+static void machine_map(MachineFunction *machine, const types::Target *target, types::MetaMap *map)
 {
     unsigned range = 0, origin = 0;
     for (unsigned i = 0; i < machine->count; ++i) {

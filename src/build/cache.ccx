@@ -89,7 +89,7 @@ static int digest_module_feedback(types::Digest *digest, types::MetaPool *pool, 
 }
 
 /* Feedback names the source file of each function, so every file of a module counts. */
-static int module_feedback(types::Digest *digest, const types::ModuleCache *cache, const types::MetaBuffer *samples,
+static int module_feedback(types::Digest *digest, types::ModuleCache *cache, const types::MetaBuffer *samples,
                            const types::SourceModule *module, const char *format)
 {
     int found = digest_module_feedback(digest, cache->profile_pool, samples, module->path, format);
@@ -98,7 +98,7 @@ static int module_feedback(types::Digest *digest, const types::ModuleCache *cach
     return found;
 }
 
-static int module_alignment_requested(const types::ModuleCache *cache, const types::SourceModule *module)
+static int module_alignment_requested(types::ModuleCache *cache, const types::SourceModule *module)
 {
     int requested = abi::ir_meta_visit_profile(cache->profile_pool, cache->alignment_requests, module->path,
                                                nullptr, nullptr);
@@ -108,7 +108,7 @@ static int module_alignment_requested(const types::ModuleCache *cache, const typ
     return requested;
 }
 
-static void module_key(const types::ModuleCache *cache, types::SourceModule *module,
+static void module_key(types::ModuleCache *cache, types::SourceModule *module,
                        const types::SourceModule *entry)
 {
     types::Digest digest;
@@ -347,7 +347,7 @@ static void check_cache_path(const types::ModuleCache *cache, const char *path)
     }
 }
 
-extern "C" int module_cache_read(const types::ModuleCache *cache, const types::Target *target, types::SourceModule *unit,
+extern "C" int module_cache_read(types::ModuleCache *cache, const types::Target *target, types::SourceModule *unit,
                                 const types::SourceModule *entry)
 {
     types::size_t size;

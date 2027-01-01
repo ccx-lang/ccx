@@ -19,12 +19,12 @@ static unsigned access_width(const Promotion *p, types::Type type)
 static void collect_stack_access(Promotion *p, const types::Function *f, unsigned b, unsigned i,
                                  int split)
 {
-    types::Operation *op = &f->op[i];
-    types::OperationInputs inputs;
+    const types::Operation *op = &f->op[i];
+    types::OperationInputs storage;
     unsigned j;
-    abi::ir_operation_inputs(&inputs, f, op);
-    for (j = 0; j < inputs.count; ++j) {
-        const types::Value *input = inputs.values[j];
+    const types::OperationInputs *inputs = abi::ir_read_operation_inputs(&storage, f, op);
+    for (j = 0; j < inputs->count; ++j) {
+        const types::Value *input = inputs->values[j];
         const StackAddress *address;
         StackObject *object;
         const types::Operation *allocation;

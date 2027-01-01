@@ -649,7 +649,8 @@ impl InterfaceReader {
             unsigned inferred = heap_parameter_mask(c, &prototype);
             unsigned mutable = self->bounded(inferred), returned = self->bounded(inferred);
             if (!inferred || ((mutable | returned) & ~inferred) ||
-                (returned && !heap_inferred_parameter(c, prototype.result)))
+                (returned && !heap_inferred_parameter(c, prototype.result) &&
+                 !writable_pointer_target(c, prototype.result)))
                 abi::fail(self->loc, "invalid heap effects in module interface", name);
             HeapEffects *effects = heap_add_effects(c, id);
             effects->needs_mutable = mutable;
@@ -957,7 +958,7 @@ static void target_constant(Frontend *c, const char *name, int value)
     export_name(c, &constant);
 }
 
-static void add_target_imports(Frontend *c, const types::SourceModule *unit, unsigned *added)
+static void add_target_imports(Frontend *c, types::SourceModule *unit, unsigned *added)
 {
     unsigned j;
     for (j = 0; j < unit->import_count; ++j) {
@@ -1024,7 +1025,7 @@ static void usage_roots(Frontend *c, types::SourceModule *unit)
 }
 
 extern "C" void c_parse_modules(types::Module *m, const types::Target *t, types::SourceModule *const *order, unsigned count,
-                     const types::SourceModule *entry, types::ModuleOwnership *owners, const types::ModuleCache *cache,
+                     const types::SourceModule *entry, types::ModuleOwnership *owners, types::ModuleCache *cache,
                      int host_c, types::Coverage *coverage, types::TestSuite *tests, types::FrontendUsage *usage)
 {
     unsigned i;
