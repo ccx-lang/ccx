@@ -218,7 +218,9 @@ object-declaration = type-specifiers init-declarator
                      { "," init-declarator } ";" ;
 init-declarator    = declarator [ "=" initializer ] ;
 initializer        = assignment-expression
-                   | "{" initializer { "," initializer } [ "," ] "}" ;
+                   | "{" [ initializer { "," initializer } [ "," ] ] "}"
+                   | "{" field-initializer { "," field-initializer } [ "," ] "}" ;
+field-initializer  = "." identifier "=" initializer ;
 function-signature = return-type identifier "(" [ parameter-list ] ")" ;
 parameter-list     = "void" | parameter { "," parameter } ;
 parameter          = type-specifiers [ declarator ] ;

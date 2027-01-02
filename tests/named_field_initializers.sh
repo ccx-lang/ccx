@@ -14,8 +14,9 @@ reject()
     message=$4
     cat > "$tmp/rejected.ccx" <<SOURCE
 module tests.named_rejected;
+typedef int IntArray[2];
 struct Point { int x, y; };
-struct Item { int x, y; struct Point point; };
+struct Item { int x, y; struct Point point; int arr[2]; };
 impl Item { int get(void) const { return self->x; } }
 union Word { unsigned char tag; unsigned word; };
 struct Pointer { int *pointer; };
@@ -27,15 +28,18 @@ int main(void)
     return 0;
 }
 SOURCE
-    column=$(awk -v token="$token" 'NR == 11 { print index($0, token) }' "$tmp/rejected.ccx")
-    test "$column" -gt 0
+    location=$(awk -v token="$token" '/^    .* rejected = / {
+        column = index($0, token)
+        if (column) print NR ":" column
+    }' "$tmp/rejected.ccx")
+    test -n "$location"
     for target in riscv64-linux-lp64 aarch64-linux-lp64 x86-64-linux-lp64 aarch64-macos-lp64 x86-64-macos-lp64; do
         for opt in -O0 -O1; do
             if "$ccx" --target="$target" "$opt" --emit=obj "$tmp/rejected.ccx" -o "$tmp/rejected.o" 2>"$tmp/error"; then
                 printf 'accepted %s %s: %s\n' "$target" "$opt" "$initializer" >&2
                 exit 1
             fi
-            if ! grep -Fq "rejected.ccx:11:$column: $message" "$tmp/error"; then
+            if ! grep -Fq "rejected.ccx:$location: $message" "$tmp/error"; then
                 cat "$tmp/error" >&2
                 exit 1
             fi
@@ -49,11 +53,17 @@ reject 'struct Item' '{.x = 1, 22}' '22' 'cannot mix named and positional initia
 reject 'struct Item' '{.y = 1, .x = 2}' 'x = 2' 'named fields must follow declaration order'
 reject 'struct Item' '{.x = 1, .y = 2, .x = 3}' 'x = 3' 'duplicate named initializer field'
 reject 'struct Item' '{.point.x = 1}' 'point.x' 'nested field designators require separate brace lists'
+reject 'struct Item' '{.arr[0] = 1}' 'arr[0]' 'nested field designators require separate brace lists: arr'
 reject 'struct Item' '{.missing = 1}' 'missing = 1' 'unknown named initializer field: Item.missing'
 reject 'struct Item' '{.get = 1}' 'get = 1' 'named initializer requires a data field: get'
 reject 'union Word' '{.tag = 1, .word = 2}' 'word = 2' 'union initializer can name only one field'
+reject 'union Word' '{1, .word = 2}' 'word = 2' 'cannot mix named and positional initializers: word'
+reject 'struct Point' '{1, 2, .x = 3}' 'x = 3' 'cannot mix named and positional initializers: x'
+reject 'static struct Point' '{1, 2, .x = 3}' 'x = 3' 'cannot mix named and positional initializers: x'
 reject 'static struct Item' '{1, .y = 2}' 'y = 2' 'cannot mix named and positional initializers'
 reject 'static struct Item' '{.missing = 1}' 'missing = 1' 'unknown named initializer field: Item.missing'
+reject 'IntArray' '{.x = 1}' 'x = 1' 'named initializer requires a structure or union: x'
+reject 'int' '{.x = 1}' 'x = 1' 'named initializer requires a structure or union: x'
 reject 'struct Pointer' '{.pointer = &value}' 'pointer = ' 'discarded const qualifier'
 reject 'struct Managed' '{.values = {}}' 'values = ' 'omit the fixed heap field to allocate it or use nullptr'
 reject 'struct Managed' '{.values = rejected.values}' 'rejected.values' 'managed structure cannot refer to itself'

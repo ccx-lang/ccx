@@ -1,5 +1,6 @@
 module tests.named_effects;
 
+struct Pair { int x, y; };
 struct Triple { int first, middle, last; };
 
 static int calls;
@@ -15,5 +16,13 @@ int main(void)
     struct Triple value = {.first = next(1), .last = next(2)};
     if (calls != 2 || value.first != 11 || value.middle || value.last != 12)
         return 1;
-    return 42;
+
+    struct Pair pair = {.x = 1, .y = 0};
+    struct Triple partial = {.first = 19, .middle = 0};
+    int failures = 0;
+    if (pair.x != 1 || pair.y != 0)
+        failures |= 2;
+    if (partial.first != 19 || partial.middle != 0 || partial.last != 0)
+        failures |= 4;
+    return failures ? failures : 42;
 }
