@@ -43,7 +43,7 @@ macOS ARM64 与 x86-64 目标使用 [bootstrap-macos.ccx](bootstrap-macos.ccx) �
 | `docs/plans/` | 尚未完成的工作 |
 | `docs/history/` | 已完成的计划和记录，只存档 |
 | `docs/` | 发布、CI 等协作流程 |
-| `.agent-control/github/` | 各角色的流程、规则和协作工具的配置，由 [agent-control](https://github.com/ccx-lang/agent-control) 从 `main` 部署给各角色。CCX 自己的规则写在 `ccx-rules.md` 和 `cross-platform.md`，其余文件随工具的模板更新 |
+| `.agent-control/github/` | 各角色的流程、规则和协作工具的配置，由 [agent-control](https://github.com/ccx-lang/agent-control) 从 `main` 部署给各角色。`ccx-rules.md`、`cross-platform.md`、`idle-prompts.md` 和各项配置由 CCX 维护。三份角色流程在模板上增加了对 CCX 规则的引用，更新模板时保留这些引用。其余文件随工具的模板更新 |
 
 一份文档只有一种性质。文件名用小写英文，单词之间用连字符。超过约 60 KB 的文档不再加入新主题，新主题另建文件，现存超限的文档在后续整理中按主题拆分。
 
@@ -266,7 +266,7 @@ PR 标题遵循[提交标题格式](#提交格式与规范)，只写一个主范
 2. 每个提交照常先通过本地门禁，不必每个提交都推送。PR 在审核期间保持草稿，审核来回修改时只运行 Change record，不浪费完整 CI。CI 只验证推送时分支的最新提交，同一分支的新推送会取消尚未结束的运行。每次推送后确认最新提交的检查已经启动，与 `main` 冲突的 PR 不会触发 CI。
 3. CI 失败时，用 `gh run view RUN_ID --log-failed` 查看失败步骤，用 `gh run download RUN_ID` 取回自举日志和测试报告。本机能直接复现的问题，先复现再修正。需要其他平台或长时间运行才能复现时，根据日志和源码确定原因，修正后通过本地门禁即推送，由 CI 验证。开始评审前，修正属于此前某个提交时，用 `git commit --fixup=COMMIT` 记录，需要同时改写提交说明时用 `--fixup=amend:COMMIT`。
 4. 请求审核前整理提交。用 `GIT_SEQUENCE_EDITOR=: git rebase -i --autosquash --exec 'make quality' main` 合并修正，并为每个改写后的提交重跑门禁。改写会改变被测 tree，改动代码的提交需要重新运行 `make performance` 并补入新记录。再用 `git push --force-with-lease` 推送。完整 CI 只验证最新提交，不为此前的提交逐个补跑。
-5. 开始评审后，修正以新提交推送，不再改写已评审的提交。只为与 `main` 同步而变基除外，做法见[同步目标分支](.agent-control/github/github-skills.md#update-base)和[实现者处理退回](.agent-control/github/ccx-rules.md#实现者处理退回)。主管自己的文档分支在审核通过后也可以合成一个提交，内容不变。审核通过后，落后于 `main` 的分支先同步，再标为可评审，由此触发的完整 CI 就是合并前的验证。合并须等它通过，并按[合作模式](#合作模式)审核、放行和合并。
+5. 开始评审后，修正以新提交推送，不再改写已评审的提交。只为与 `main` 同步而变基除外，做法见[同步目标分支](.agent-control/github/github-skills.md#update-base)和[实现者处理退回](.agent-control/github/ccx-rules.md#实现者处理退回)。审核通过后，落后于 `main` 的分支先同步，再标为可评审，由此触发的完整 CI 就是合并前的验证。合并须等它通过，并按[合作模式](#合作模式)审核、放行和合并。
 
 CI 的自举使用宿主版交叉生成的种子，验证当前源码能够自我重建。固定种子的迁移、过渡种子和独立重建记录仍按上一节在对应环境执行并记录。
 
@@ -283,7 +283,7 @@ CI 的自举使用宿主版交叉生成的种子，验证当前源码能够自�
 
 开发主管在以下条件全部满足时合并 PR：审核者的结论为通过；PR 标为可评审后运行的必需检查全部通过；评论线程全部解决；改动代码的提交带有相符的性能记录，结论符合分支类型；没有等待维护者裁决的分歧。统一用 squash 合并。后续分支基于本 PR 的提交时，合并后把它变基到 `main`。确实需要保留原提交时，由维护者手动用 merge commit 合并。发布 PR 由主管放行后交维护者合并。
 
-其余 PR 条件满足后由主管直接合并，不等维护者确认。以下几类影响较大，主管合并后向维护者说明改了什么：修改 `AGENTS.md`、`.agent-control/github/` 或 `.github/ISSUE_TEMPLATE/` 的 PR；改动[推送与 PR](#推送与-pr) 所列负载或门禁工具的 PR，包括门禁参数、用例列表和规模；标题带 `!` 的不兼容变更。语言语义等方向性的决定，以及扩大主管自身权限的规则改动，须在实现前取得维护者的明确意见，不能以合并代替。维护者已定下一条通用规则：容易产生歧义或难以看懂的写法，有更清楚的写法时不支持并报错。这类情况由主管按[取舍原则](docs/plans/language.md#取舍原则)直接决定，再告知维护者。
+其余 PR 条件满足后由主管直接合并，不等维护者确认。以下几类影响较大，主管合并后向维护者说明改了什么：修改 `AGENTS.md`、`.agent-control/github/` 或 `.github/ISSUE_TEMPLATE/` 的 PR；改动[推送与 PR](#推送与-pr) 所列负载或门禁工具的 PR，包括门禁参数、用例列表和规模；标题带 `!` 的不兼容变更。语言语义等方向性的决定、扩大主管自身权限的规则改动，以及涉及密钥、身份或对外开放的入口的改动，须在实现前取得维护者的明确意见，不能以合并代替。维护者已定下一条通用规则：容易产生歧义或难以看懂的写法，有更清楚的写法时不支持并报错。这类情况由主管按[取舍原则](docs/plans/language.md#取舍原则)直接决定，再告知维护者。
 
 ## 发布
 

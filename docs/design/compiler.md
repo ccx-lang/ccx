@@ -939,7 +939,7 @@ git config --local ccx.localQualityLinuxMakeArgs "'QUALITY_ARGS=--llvm-bin /usr/
 python3 tools/local_quality.py
 ```
 
-运行前暂存全部源码改动、删除和新增文件。工具依次核对工作树、运行 `make check-macos`、导出并核对暂存 Git tree、检查最新的 `main`、运行 Linux `make quality`，并在清理源码快照前登记 Linux 通过记录。已有同一被测 tree 的通过记录时跳过相应检查。Linux 启动前若 `main` 有非 Markdown 改动，先变基再重新运行。Linux 宿主直接运行 `make quality`。排队和结束通知按[实现者规则](../collaboration/implementer.md#实现与提交)放在命令外面。
+运行前暂存全部源码改动、删除和新增文件。工具依次核对工作树、运行 `make check-macos`、导出并核对暂存 Git tree、检查最新的 `main`、运行 Linux `make quality`，并在清理源码快照前登记 Linux 通过记录。已有同一被测 tree 的通过记录时跳过相应检查。Linux 启动前若 `main` 有非 Markdown 改动，先变基再重新运行。Linux 宿主直接运行 `make quality`。排队和结束通知的用法见[实现者处理退回](../../.agent-control/github/ccx-rules.md#实现者处理退回)。
 
 各步骤的日志保存在 `build/local-quality/run-*/`，Linux 详细报告保存在工具输出的运行目录中。门禁结束或收到中断后，工具移除临时源码快照并保留详细报告。宿主和 Linux 端各保留最近 10 次已完成的报告目录，可用宿主的 `CCX_KEEP_REPORTS` 修改数量。Linux 连接故障阻止清理时，恢复连接后可用相同的命令前缀删除输出中 `Linux run directory` 指出的那一个目录。
 
