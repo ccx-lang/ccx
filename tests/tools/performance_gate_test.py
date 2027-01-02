@@ -5,6 +5,7 @@ interrupts, records and the historical, compile time and size verdicts."""
 
 from collections import Counter, deque
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from datetime import datetime, timezone
 import hashlib
 import io
 import json
@@ -1076,13 +1077,15 @@ class GateTest(unittest.TestCase):
         random.seed(1)
 
     def run_gate(self, timing, *argv):
+        runs_before = set(self.workspace.cache.glob("run-*"))
         output, log = io.StringIO(), io.StringIO()
         with redirect_stdout(output), redirect_stderr(log):
             code = main(list(argv), measure=timing, workspace=self.workspace)
         self.output = output.getvalue()
         self.log = log.getvalue()
-        reports = sorted(self.workspace.cache.glob("run-*/report.json"))
-        report = json.loads(reports[-1].read_text()) if reports else None
+        [run] = set(self.workspace.cache.glob("run-*")) - runs_before
+        path = run / "report.json"
+        report = json.loads(path.read_text()) if path.is_file() else None
         return code, report
 
     def run_gate_with_disturbed_unit(self, timing, machine, phase, *argv):
@@ -1603,6 +1606,21 @@ class GateTest(unittest.TestCase):
         record = json.loads((self.workspace.root / report["record"]).read_text())
         self.assertEqual(record["attempts"], report["attempts"])
 
+    def test_clock_rollback_keeps_attempts_with_later_directory_names(self):
+        before = datetime(2027, 1, 2, 10, 0, 5, tzinfo=timezone.utc)
+        after = datetime(2027, 1, 2, 10, 0, 0, tzinfo=timezone.utc)
+        with mock.patch("performance_gate.datetime") as clock:
+            clock.now.return_value = before
+            self.assertEqual(self.run_gate(Timing(noise=0), "--case", "vm")[0], 3)
+            clock.now.return_value = after
+            code, report = self.run_gate(Timing(noise=0), "--case", "vm")
+
+        self.assertEqual(code, 3)
+        [attempt] = report["attempts"]
+        self.assertEqual(attempt["run"], "run-20270102T100005Z-000")
+        self.assertEqual(attempt["verdict"], "neutral")
+        self.assertFalse(attempt["interrupted"])
+
     def test_terminated_runs_are_listed_after_identifying_the_trees(self):
         for sig in (signal.SIGTERM, signal.SIGKILL):
             command = self.child_gate(f"""\
@@ -1622,6 +1640,8 @@ class GateTest(unittest.TestCase):
         code, report = self.run_gate(Timing(noise=0))
         self.assertEqual(code, 3)
         self.assertEqual(len(report["attempts"]), 2)
+        runs = [attempt["run"] for attempt in report["attempts"]]
+        self.assertEqual(runs, sorted(runs))
         for attempt in report["attempts"]:
             self.assertTrue(attempt["interrupted"])
             self.assertIsNone(attempt["verdict"])
@@ -1682,6 +1702,7 @@ class GateTest(unittest.TestCase):
                 self.assertEqual((code, report["verdict"]), (3, "neutral"))
                 self.assertEqual(report["attempts"], [{"run": previous.parent.name, "arguments": ["--case", "vm"],
                                                         "verdict": None, "interrupted": True, "record": None}])
+                [later] = set(self.workspace.cache.glob("run-*/report.json")) - {previous}
                 _, log = child.communicate("x", timeout=15)
                 self.assertEqual(child.returncode, 3, log)
             finally:
@@ -1691,7 +1712,8 @@ class GateTest(unittest.TestCase):
         final = json.loads(previous.read_text())
         self.assertEqual(final["verdict"], "neutral")
         self.assertFalse(final["interrupted"])
-        self.assertEqual(final["attempts"], [])
+        self.assertEqual(final["attempts"], [{"run": later.parent.name, "arguments": ["--case", "vm"],
+                                              "verdict": "neutral", "interrupted": False, "record": None}])
 
     def test_explicit_candidate_writes_no_record(self):
         code, report = self.run_gate(Timing(), "--base", "HEAD", "--candidate", "content")

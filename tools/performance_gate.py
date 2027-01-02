@@ -676,10 +676,10 @@ def write_report(path, report):
 
 
 def earlier_attempts(cache, run, base_tree, candidate_tree):
-    """Earlier runs in CACHE that measured the same base and candidate trees as RUN, oldest first."""
+    """Reports for other runs with the same trees, ordered by run directory name."""
     attempts = []
     for path in sorted(Path(cache).glob("run-*/report.json")):
-        if path.parent.name >= run.name:
+        if path.parent == run:
             continue
         try:
             report = json.loads(path.read_text())
