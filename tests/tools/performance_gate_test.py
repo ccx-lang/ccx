@@ -12,11 +12,14 @@ import math
 import os
 from pathlib import Path
 import random
+import select
 import signal
+import subprocess
 import sys
 import tempfile
 import threading
 import time
+from textwrap import dedent
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -1068,7 +1071,8 @@ class GateTest(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
-        self.workspace = FakeWorkspace(Path(folder.name))
+        self.directory = Path(folder.name)
+        self.workspace = FakeWorkspace(self.directory)
         random.seed(1)
 
     def run_gate(self, timing, *argv):
@@ -1096,6 +1100,23 @@ class GateTest(unittest.TestCase):
 
     def records(self):
         return sorted((self.workspace.root / "performance" / "records").glob("*.json"))
+
+    def child_gate(self, script):
+        setup = dedent("""\
+            import json
+            import os
+            from pathlib import Path
+            import signal
+            import sys
+            import tempfile
+            from unittest import mock
+            from performance_gate_test import FROZEN_REVISION, FakeWorkspace, Timing, main
+
+            directory = Path(sys.argv[1])
+            workspace = FakeWorkspace(Path(tempfile.mkdtemp(dir=directory)))
+            workspace.cache = directory / "cache"
+            """)
+        return [sys.executable, "-c", setup + dedent(script), str(self.directory)]
 
     def test_gate_case_names_match_integer_workloads(self):
         script = (ROOT / "tests/integer_workloads.sh").read_text()
@@ -1582,6 +1603,96 @@ class GateTest(unittest.TestCase):
         record = json.loads((self.workspace.root / report["record"]).read_text())
         self.assertEqual(record["attempts"], report["attempts"])
 
+    def test_terminated_runs_are_listed_after_identifying_the_trees(self):
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            command = self.child_gate(f"""\
+                measured = workspace.measured
+
+                def stop_at_frozen_tree(revision):
+                    if revision == FROZEN_REVISION:
+                        os.kill(os.getpid(), {int(sig)})
+                    return measured(revision)
+
+                workspace.measured = stop_at_frozen_tree
+                sys.exit(main(["--case", "vm"], measure=Timing(noise=0), workspace=workspace))
+                """)
+            result = subprocess.run(command, cwd=Path(__file__).parent, capture_output=True, timeout=15)
+            self.assertEqual(result.returncode, -sig, result.stderr.decode())
+
+        code, report = self.run_gate(Timing(noise=0))
+        self.assertEqual(code, 3)
+        self.assertEqual(len(report["attempts"]), 2)
+        for attempt in report["attempts"]:
+            self.assertTrue(attempt["interrupted"])
+            self.assertIsNone(attempt["verdict"])
+            self.assertIsNone(attempt["record"])
+            self.assertEqual(attempt["arguments"], ["--case", "vm"])
+        record = json.loads((self.workspace.root / report["record"]).read_text())
+        self.assertEqual(record["attempts"], report["attempts"])
+
+    def test_kill_during_report_write_keeps_the_checkpoint(self):
+        command = self.child_gate("""\
+            write_text = Path.write_text
+
+            def write_partial_report(path, text, *args, **kwargs):
+                if path.name in ("report.json", "report.json.tmp") and json.loads(text)["verdict"] is not None:
+                    write_text(path, text[:20], *args, **kwargs)
+                    os.kill(os.getpid(), signal.SIGKILL)
+                return write_text(path, text, *args, **kwargs)
+
+            with mock.patch.object(Path, "write_text", write_partial_report):
+                sys.exit(main(["--case", "vm"], measure=Timing(noise=0), workspace=workspace))
+            """)
+        result = subprocess.run(command, cwd=Path(__file__).parent, capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, -signal.SIGKILL, result.stderr.decode())
+        [previous] = self.workspace.cache.glob("run-*/report.json")
+        checkpoint = json.loads(previous.read_text())
+        self.assertTrue(checkpoint["interrupted"])
+        self.assertIsNone(checkpoint["verdict"])
+        self.assertEqual(len(previous.with_suffix(".json.tmp").read_text()), 20)
+
+        code, report = self.run_gate(Timing(noise=0), "--case", "vm")
+        self.assertEqual(code, 3)
+        [attempt] = report["attempts"]
+        self.assertEqual(attempt["run"], previous.parent.name)
+        self.assertTrue(attempt["interrupted"])
+        self.assertIsNone(attempt["verdict"])
+
+    def test_running_gate_is_an_attempt_without_a_verdict(self):
+        command = self.child_gate("""\
+            measured = workspace.measured
+
+            def pause_at_frozen_tree(revision):
+                if revision == FROZEN_REVISION:
+                    print("ready", flush=True)
+                    sys.stdin.read(1)
+                return measured(revision)
+
+            workspace.measured = pause_at_frozen_tree
+            sys.exit(main(["--case", "vm"], measure=Timing(noise=0), workspace=workspace))
+            """)
+        with subprocess.Popen(command, cwd=Path(__file__).parent, text=True, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+            try:
+                self.assertTrue(select.select([child.stdout], [], [], 15)[0], "first gate did not reach the pause")
+                self.assertEqual(child.stdout.readline().strip(), "ready")
+                [previous] = self.workspace.cache.glob("run-*/report.json")
+
+                code, report = self.run_gate(Timing(noise=0), "--case", "vm")
+                self.assertEqual((code, report["verdict"]), (3, "neutral"))
+                self.assertEqual(report["attempts"], [{"run": previous.parent.name, "arguments": ["--case", "vm"],
+                                                        "verdict": None, "interrupted": True, "record": None}])
+                _, log = child.communicate("x", timeout=15)
+                self.assertEqual(child.returncode, 3, log)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+
+        final = json.loads(previous.read_text())
+        self.assertEqual(final["verdict"], "neutral")
+        self.assertFalse(final["interrupted"])
+        self.assertEqual(final["attempts"], [])
+
     def test_explicit_candidate_writes_no_record(self):
         code, report = self.run_gate(Timing(), "--base", "HEAD", "--candidate", "content")
         self.assertEqual(code, 3)
@@ -1592,6 +1703,7 @@ class GateTest(unittest.TestCase):
         self.workspace.broken = "HEAD"
         code, report = self.run_gate(Timing())
         self.assertEqual((code, report["verdict"]), (2, "unreliable"))
+        self.assertFalse(report["interrupted"])
         self.assertIn("HEAD: make ccx failed", report["error"])
         self.assertEqual(self.records(), [])
 
@@ -1628,6 +1740,7 @@ class GateTest(unittest.TestCase):
         self.workspace.same_base_history = {"best": range(LAYOUTS)}
         code, report = self.run_gate(Timing())
         self.assertEqual((code, report["verdict"]), (3, "neutral"))
+        self.assertFalse(report["interrupted"])
         [path] = self.records()
         record = json.loads(path.read_text())
         self.assertEqual(validate_record(record), [])
