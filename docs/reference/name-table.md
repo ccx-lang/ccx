@@ -6,7 +6,7 @@
 
 用零初始化的 `struct names::NameEntry` 数组提供固定存储，例如 `struct names::NameTable table = {.entries = entries, .capacity = 4};`。容量用槽数表示，任意槽数均可使用，并可存放同样多的名称。零容量或空存储指针的固定表拒绝插入。调用方须让槽数与实际数组长度一致。固定表即使已满，查找不存在的名称也会在检查完所有槽后返回。
 
-用 `{.resize = resize}` 创建从零容量开始的可增长表。初始化时只设置 `entries` 和 `resize` 其中一种存储来源。若同时设置，扩容和 `release` 会把借来的 `entries` 交给回调释放。回调的类型是 `void *(*)(void *, unsigned long)`。扩容时传入空指针和所需字节数来分配新表。重建成功后，旧表以大小零交给回调释放。扩容在表占到一半后、插入下一个新名称时发生。
+用 `{.resize = resize}` 创建从零容量开始的可增长表。初始化时只设置 `entries` 和 `resize` 其中一种存储来源。若同时设置，扩容和 `release` 会把借来的 `entries` 交给回调释放。回调的类型是 `void *(*)(void *, unsigned long)`。扩容时传入空指针和所需字节数来分配新表。名称表会清零新分配的存储，分配回调无需清零。重建成功后，旧表以大小零交给回调释放。扩容在表占到一半后、插入下一个新名称时发生。
 
 ## 方法和寿命
 
@@ -27,3 +27,7 @@
 ```sh
 ./ccx build tests/modules/name_table_example.build -o build/name-table-example
 ```
+
+## 当前平台范围
+
+Windows x64 暂不支持此模块。模块以 `unsigned long` 声明 `memset` 的长度类型，该类型在 Windows 的 LLP64 数据布局下只有 32 位，平台的 `size_t` 为 64 位。Windows 支持随 [LLP64 运行时类型](../plans/todo.md) 一起处理。

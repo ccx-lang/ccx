@@ -205,6 +205,12 @@ for manifest in tests/native/*.build; do
             '^Mutation score: 90% \(37 killed, 4 survived, 0 uncovered, 0 errors\)$' \
             '^Mutation sites reached: 37/37$'
     fi
+    if [ "$manifest" = tests/native/name_table.build ]; then
+        result=$whole
+        expect_rows '^Baseline: 4 passed, 0 failed, 0 errors$' \
+            '^Mutation score: 90% \(48 killed, 3 survived, 2 uncovered, 0 errors\)$' \
+            '^Mutation sites reached: 48/50$'
+    fi
     split=$(run_tests "$manifest" --mutate --mutation-batch-size="$size" || true)
     whole_rows=$(mutation_rows "$whole" | without_reasons)
     split_rows=$(mutation_rows "$split" | without_reasons)

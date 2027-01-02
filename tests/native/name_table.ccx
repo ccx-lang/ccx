@@ -2,6 +2,8 @@ module tests.name_table;
 
 import runtime.name_table as names;
 
+extern "C" void *memset(void *bytes, int value, unsigned long size);
+
 static struct names::NameEntry first[16], second[32];
 static unsigned allocations, releases;
 static bool allocation_fails;
@@ -17,10 +19,8 @@ static void *resize(void *old, unsigned long bytes)
     ++allocations;
     if (allocation_fails)
         return nullptr;
-    if (bytes == sizeof first)
-        return first;
-    assert(bytes == sizeof second);
-    return second;
+    assert(bytes == sizeof first || bytes == sizeof second);
+    return memset(bytes == sizeof first ? first : second, 0xa5, bytes);
 }
 
 #test
@@ -72,6 +72,25 @@ void fixed_storage_probes_past_collisions_and_updates_names(void)
     table.release();
     assert(!table.entries && table.size == 0 && table.capacity == 0);
     assert(entries[2].value == &updated);
+}
+
+#test
+#mutate[module names, comparison, branch, return]
+void probes_forward_from_slot_zero_for_names_with_a_shared_prefix(void)
+{
+    struct names::NameEntry entries[4] = {};
+    struct names::NameTable table = {.entries = entries, .capacity = 4};
+    // "ad", "ah", and "al" hash to slot zero at this capacity.
+    const unsigned first_value = 11, second_value = 22;
+    assert(table.put("ad", &first_value));
+    assert(table.put("ah", &second_value));
+    assert(table.size == 2);
+    assert(entries[0].value == &first_value && entries[1].value == &second_value);
+    const struct names::NameEntry *first_entry = table.find("ad");
+    const struct names::NameEntry *second_entry = table.find("ah");
+    assert(first_entry && first_entry->value == &first_value);
+    assert(second_entry && second_entry->value == &second_value);
+    assert(!table.find("al"));
 }
 
 #test
