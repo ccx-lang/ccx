@@ -3,6 +3,7 @@ module ccx.pe;
 import ccx.abi as abi;
 import ccx.location as source;
 import ccx.types as types;
+import runtime.name_table as names;
 
 enum {
     PE_TEXT, PE_READONLY, PE_DATA, PE_BSS, PE_UNWIND, PE_PDATA, PE_IMPORT, PE_RELOC, PE_SECTIONS,
@@ -29,13 +30,6 @@ typedef types::CoffLinkSymbol InputSymbol;
 typedef types::CoffLinkInput PeInput;
 
 typedef struct {
-    const char *name;
-    unsigned offset;
-    int section;
-    unsigned type;
-} PeSymbol;
-
-typedef struct {
     unsigned used, group, thunk, lookup, iat, hint;
 } PeImport;
 
@@ -48,8 +42,7 @@ typedef struct {
     const types::Target *target;
     source::Location loc;
     PeSection sections[PE_SECTIONS];
-    PeSymbol *globals;
-    unsigned global_count, global_capacity;
+    struct names::NameTable globals;
     PeImport imports[types::MAX_TARGET_IMPORTS];
     Dll dlls[types::MAX_TARGET_IMPORTS];
     unsigned dll_count, iat, iat_size, exit_import, start_size, prologue_size;
@@ -216,53 +209,20 @@ static void plan_parts(PeLink *link, PeInput *inputs, unsigned count)
     abi::host_resize(order, 0);
 }
 
-static unsigned global_slot(const PeSymbol *table, unsigned capacity, const char *name)
+static const InputSymbol *find_global(const PeLink *link, const char *name)
 {
-    const char *at = name;
-    unsigned hash = 2166136261u;
-    while (*at)
-        hash = (hash ^ (unsigned char)*at++) * 16777619u;
-    unsigned mask = capacity - 1, slot = hash & mask;
-    while (table[slot].name && abi::strcmp(name, table[slot].name))
-        slot = (slot + 1) & mask;
-    return slot;
-}
-
-static const PeSymbol *find_global(const PeLink *link, const char *name)
-{
-    if (!link->global_capacity)
-        return nullptr;
-    const PeSymbol *symbol = &link->globals[global_slot(link->globals, link->global_capacity, name)];
-    return symbol->name ? symbol : nullptr;
-}
-
-/* Keep at least half of the open-addressed table empty so searches always terminate. */
-static void grow_globals(PeLink *link)
-{
-    unsigned old = link->global_capacity, capacity = old ? old * 2 : 64, i;
-    PeSymbol *table = abi::host_resize(nullptr, capacity * sizeof *table);
-    abi::memset(table, 0, capacity * sizeof *table);
-    for (i = 0; i < old; ++i) {
-        const PeSymbol *symbol = &link->globals[i];
-        if (symbol->name)
-            table[global_slot(table, capacity, symbol->name)] = *symbol;
-    }
-    abi::host_resize(link->globals, 0);
-    link->globals = table;
-    link->global_capacity = capacity;
+    const struct names::NameEntry *entry = link->globals.find(name);
+    return entry ? (const InputSymbol *)entry->value : nullptr;
 }
 
 static void add_global(PeLink *link, const PeInput *input, const InputSymbol *symbol)
 {
     if (find_global(link, symbol->name))
         abi::fail(input_loc(input), "duplicate COFF symbol", symbol->name);
-    if (link->global_count == MAX_PE_SYMBOLS)
+    if (link->globals.size == MAX_PE_SYMBOLS)
         abi::fail(input_loc(input), "too many PE symbols", symbol->name);
-    if (link->global_count * 2 == link->global_capacity)
-        grow_globals(link);
-    unsigned slot = global_slot(link->globals, link->global_capacity, symbol->name);
-    link->globals[slot] = (PeSymbol){symbol->name, symbol->offset, symbol->section, symbol->type};
-    ++link->global_count;
+    if (!link->globals.put(symbol->name, symbol))
+        abi::fail(input_loc(input), "cannot allocate PE symbol table", symbol->name);
 }
 
 static void read_symbols(PeLink *link, PeInput *input)
@@ -445,7 +405,7 @@ static unsigned symbol_rva(const PeLink *link, const PeInput *input, const Input
     if (symbol->section >= 0)
         return link->sections[symbol->section].rva + symbol->offset;
     if (symbol->section == -2) {
-        const PeSymbol *global = find_global(link, symbol->name);
+        const InputSymbol *global = find_global(link, symbol->name);
         if (global)
             return link->sections[global->section].rva + global->offset;
         int through_iat, id = symbol_import(link->target, symbol->name, &through_iat);
@@ -538,7 +498,7 @@ static unsigned emit_rule(PeLink *link, const char *name, unsigned offset, types
 
 /* The entry stack includes an eight-byte return address. Reserving 40 bytes aligns RSP
    to 16 and provides both callees with the Win64 32-byte home area. */
-static void write_entry(PeLink *link, const PeSymbol *main)
+static void write_entry(PeLink *link, const InputSymbol *main)
 {
     const PeSection *text = &link->sections[PE_TEXT], *pdata = &link->sections[PE_PDATA];
     const PeSection *xdata = &link->sections[PE_UNWIND];
@@ -794,6 +754,7 @@ extern "C" unsigned char *pe_image(const char *path, const types::Target *target
     abi::memset(inputs, 0, count * sizeof *inputs);
     link.target = target;
     link.loc = (source::Location){path, 0, 0};
+    link.globals.resize = abi::host_resize;
     link.prologue_size = rule_size(&link, "adjust");
     link.start_size = link.prologue_size + 2 * rule_size(&link, "call") +
                       rule_size(&link, "pe.exit.argument") + rule_size(&link, "trap");
@@ -809,7 +770,7 @@ extern "C" unsigned char *pe_image(const char *path, const types::Target *target
     plan_parts(&link, inputs, count);
     for (i = 0; i < count; ++i)
         read_symbols(&link, &inputs[i]);
-    const PeSymbol *main = find_global(&link, "main");
+    const InputSymbol *main = find_global(&link, "main");
     if (!main || main->section != PE_TEXT || !(main->type & COFF_FUNCTION) ||
         main->offset >= link.sections[PE_TEXT].size)
         abi::fail(link.loc, "missing COFF main function", nullptr);
@@ -845,12 +806,12 @@ extern "C" unsigned char *pe_image(const char *path, const types::Target *target
         link.image = image.bytes;
         link.file_size = (unsigned)image.size;
     }
+    link.globals.release();
     for (i = 0; i < count; ++i) {
         abi::host_resize(inputs[i].parts, 0);
         abi::host_resize(inputs[i].symbols, 0);
     }
     abi::host_resize(link.base_relocs, 0);
-    abi::host_resize(link.globals, 0);
     abi::host_resize(inputs, 0);
     *size = link.file_size;
     return link.image;

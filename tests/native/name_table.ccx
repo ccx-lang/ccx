@@ -1,0 +1,122 @@
+module tests.name_table;
+
+import runtime.name_table as names;
+
+static struct names::NameEntry first[16], second[32];
+static unsigned allocations, releases;
+static bool allocation_fails;
+
+static void *resize(void *old, unsigned long bytes)
+{
+    if (!bytes) {
+        assert(old == first || old == second);
+        ++releases;
+        return nullptr;
+    }
+    assert(!old);
+    ++allocations;
+    if (allocation_fails)
+        return nullptr;
+    if (bytes == sizeof first)
+        return first;
+    assert(bytes == sizeof second);
+    return second;
+}
+
+#test
+#mutate[module names, comparison, branch, return]
+void empty_table_and_empty_name(void)
+{
+    struct names::NameTable empty = {};
+    assert(!empty.find(""));
+    assert(!empty.put("", nullptr));
+    empty.release();
+
+    struct names::NameTable missing_storage = {.capacity = 1};
+    assert(!missing_storage.put("", nullptr));
+
+    struct names::NameEntry entries[1] = {};
+    struct names::NameTable table = {.entries = entries, .capacity = 1};
+    assert(!table.find(nullptr));
+    assert(!table.put(nullptr, nullptr));
+    assert(table.put("", nullptr));
+    const struct names::NameTable *read_only = &table;
+    const struct names::NameEntry *entry = read_only->find("");
+    assert(entry && entry->name && !entry->name[0] && !entry->value);
+    assert(!read_only->find("missing"));
+}
+
+#test
+#mutate[module names, comparison, branch, return]
+void fixed_storage_probes_past_collisions_and_updates_names(void)
+{
+    struct names::NameEntry entries[3] = {};
+    struct names::NameTable table = {.entries = entries, .capacity = 3};
+    // All three names start in the last slot and probe across the wrap boundary.
+    const char *first_name = "c";
+    const unsigned c = 11, e = 22, f = 33, i = 44, updated = 55;
+    assert(table.put(first_name, &c));
+    assert(table.put("e", &e));
+    assert(table.put("f", &f));
+    assert(!table.put("i", &i));
+    assert(!table.find("i"));
+    assert(table.size == 3 && table.capacity == 3 && table.entries == entries);
+    assert(table.find("c") && table.find("c")->value == &c);
+    assert(table.find("e") && table.find("e")->value == &e);
+    assert(table.find("f") && table.find("f")->value == &f);
+
+    char duplicate[] = "c";
+    assert(table.put(duplicate, &updated));
+    assert(table.size == 3 && table.find(duplicate)->name == first_name);
+    assert(*(const unsigned *)table.find(duplicate)->value == 55);
+    table.release();
+    assert(!table.entries && table.size == 0 && table.capacity == 0);
+    assert(entries[2].value == &updated);
+}
+
+#test
+#mutate[module names, comparison, branch, return]
+void grows_at_half_and_preserves_entries_on_allocation_failure(void)
+{
+    struct names::NameTable table = {.resize = resize};
+    allocation_fails = true;
+    assert(!table.put("", nullptr));
+    assert(allocations == 1 && releases == 0);
+    assert(!table.entries && table.size == 0 && table.capacity == 0);
+    allocation_fails = false;
+    const char *keys[9] = {"", "a", "key", "q", "d", "e", "f", "g", "h"};
+    const unsigned values[9] = {1, 2, 3, 4, 5, 6, 7, 8, 9};
+    const unsigned updated = 42;
+    for (unsigned i = 0; i < 8; ++i)
+        assert(table.put(keys[i], &values[i]));
+    assert(allocations == 2 && releases == 0 && table.size == 8 && table.capacity == 16);
+
+    allocation_fails = true;
+    assert(!table.put(keys[8], &values[8]));
+    assert(allocations == 3 && releases == 0);
+    assert(table.entries == first && table.size == 8 && table.capacity == 16);
+    assert(!table.find(keys[8]));
+    for (unsigned i = 0; i < 8; ++i) {
+        const struct names::NameEntry *entry = table.find(keys[i]);
+        assert(entry && entry->value == &values[i]);
+    }
+    assert(table.put(keys[1], &updated));
+    assert(allocations == 3 && releases == 0 && table.size == 8);
+    const unsigned *saved_value = table.find(keys[1])->value;
+    assert(saved_value == &updated);
+
+    allocation_fails = false;
+    assert(table.put(keys[8], &values[8]));
+    assert(allocations == 4 && releases == 1);
+    assert(table.entries == second && table.size == 9 && table.capacity == 32);
+    assert(*saved_value == 42);
+    for (unsigned i = 0; i < 9; ++i) {
+        const struct names::NameEntry *entry = table.find(keys[i]);
+        assert(entry && entry->name == keys[i]);
+        assert(entry->value == (i == 1 ? &updated : &values[i]));
+    }
+    table.release();
+    table.release();
+    assert(releases == 2 && !table.entries && table.size == 0 && table.capacity == 0);
+    assert(table.resize == resize && !table.find(keys[0]));
+}

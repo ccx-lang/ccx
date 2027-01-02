@@ -23,6 +23,7 @@ CORE = tuple(ROOT / "src" / f"{name}.ccx" for name in
              ("parse", "digest", "ir_write", "target", "ir", "ir_attributes", "optimize", "mutate",
               "code", "wasm", "elf", "macho", "coff", "pe", "pdb", "object", "c", "build")) + (
     ROOT / "runtime/text_builder.ccx",
+    ROOT / "runtime/name_table.ccx",
 )
 HOST_OS = "darwin" if platform.system() == "Darwin" else "linux"
 MACOS_CHECK_RUNNERS = ("macos-arm64", "macos-x86_64", "clang")

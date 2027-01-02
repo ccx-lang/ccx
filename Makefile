@@ -4,7 +4,7 @@ CPPFLAGS ?=
 WARNINGS = -std=c11 -Wall -Wextra -Wpedantic
 # The hosted CCX runtime binds these libc functions through an opaque stream type.
 HOST_LIBC = -fno-builtin-fopen -fno-builtin-fread -fno-builtin-fwrite
-HOST_RUNTIME = build/host.c build/host_platform.c build/bytes.c build/text_builder.c
+HOST_RUNTIME = build/host.c build/host_platform.c build/bytes.c build/text_builder.c build/name_table.c
 ifeq ($(shell uname -s),Darwin)
 HOST_RUNTIME += build/host_darwin.c
 else
@@ -58,6 +58,7 @@ $(addsuffix .deps.h,build/args.c $(HOST_RUNTIME)): build/%.c.deps.h: runtime/%.c
 $(addsuffix .deps.h,$(UNIT_VIEWS)): build/%.c.deps.h: tests/unit/%.ccx
 build/main.c.deps.h build/cli.c.deps.h: src/cli_api.ccx
 build/cli.c.deps.h build/args.c.deps.h: runtime/args_api.ccx
+build/pe.c.deps.h: runtime/name_table.ccx
 # A module's parts compile with it, so each host view also depends on every part its manifest lists.
 build/host-view-parts.mk: $(wildcard tools/*.ccx)
 	@mkdir -p build
