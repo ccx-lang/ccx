@@ -16,6 +16,7 @@ ENTRY = "tests.host_methods."
 MODULES = {
     "c": (f"{ENTRY}first", "first"),
     "ir": ("runtime.text_builder", "second"),
+    "parse": (f"{ENTRY}extra", "extra"),
     "target": (f"{ENTRY}consumer", "consumer"),
 }
 TARGET = ROOT / "targets/riscv64-linux-lp64.target"
@@ -35,9 +36,8 @@ def prepare(directory):
     (directory / "src").mkdir()
     for name, (module, fixture) in MODULES.items():
         shutil.copyfile(FIXTURES / f"{fixture}.ccx", directory / f"src/{name}.ccx")
-        imports = MODULES if name == "target" else {name: (module, fixture)}
-        sources = "".join(f"module {dependency} src/{stem}.ccx\n"
-                          for stem, (dependency, _) in imports.items())
+        included = {"target": MODULES, "ir": ("ir", "parse")}.get(name, (name,))
+        sources = "".join(f"module {MODULES[stem][0]} src/{stem}.ccx\n" for stem in included)
         (directory / f"tools/{name}.ccx").write_text(f"target {TARGET}\n{sources}entry {module}\n")
         if name == "target":
             (directory / "native.ccx").write_text(f"target {TARGET}\n{sources}"
@@ -62,18 +62,19 @@ def check(compiler, cc, native_target, runner, directory, instrumented):
     host_build(compiler, cc, directory, sources, ["-O1", "-Werror"])
     run(["./ccx"], directory, expected=42)
     consumer = (directory / "build/target.c").read_text()
-    if "/* Counts in the first module. */" not in consumer:
-        raise AssertionError(f"host C output dropped a comment in a qualified type\n{consumer}")
+    for comment in ("/* Counts in the first module. */", "/* This constant belongs to the first module. */"):
+        if comment not in consumer:
+            raise AssertionError(f"host C output dropped a comment in a qualified name\n{consumer}")
     header = (directory / "build/target.c.deps.h").read_text()
     if "return " in header or "_dHidden_u4_uread" in header:
         raise AssertionError(f"dependency header emitted a method body or private method\n{header}")
     if re.search(r"\b(add|step|bias|stop|clamp|tail)\b|\} state", header):
         raise AssertionError(f"dependency header emitted a private function or object\n{header}")
-    if "_Static_assert" in header or not re.search(r"\bSTEP_COUNT\s*=\s*2\b", header):
+    if "_Static_assert" in header or not re.search(r"\b__ccx_c_name_\w+_dSTEP_uCOUNT\s*=\s*2\b", header):
         raise AssertionError(f"dependency header retained an assertion or lost a folded enum value\n{header}")
     provider = (directory / "build/c.c").read_text()
-    if "_Static_assert(sizeof(step)" not in provider:
-        raise AssertionError("the provider lost its file-scope assertion")
+    if provider.count("_Static_assert(sizeof(step)") != 2:
+        raise AssertionError("the provider lost its file-scope or member assertion")
     source = (directory / "src/c.ccx").read_text().splitlines()
     lines = re.search(r'#line (\d+) "src/c.ccx"\n', header)
     if not lines:
@@ -136,6 +137,18 @@ def check_unsupported(compiler, directory):
     diagnostic = run([compiler, "build", "tools/c.ccx", "--emit=host-c", "-o", "legacy.c"],
                      directory, expected=1)
     if "host C output requires impl method definitions" not in diagnostic:
+        raise AssertionError(diagnostic)
+    provider.write_text(f"{original}\nimpl Counter {{\n"
+                        "    int reserved(int __ccx_c_name_reserved) const { return __ccx_c_name_reserved; }\n"
+                        "}\n")
+    diagnostic = run(command, directory, expected=1)
+    line = original.count("\n") + 3
+    if f"src/c.ccx:{line}:22: reserved host C name prefix: __ccx_c_name_reserved" not in diagnostic:
+        raise AssertionError(diagnostic)
+    (directory / "long-name.ccx").write_text(f"module {ENTRY}limit;\nint {'a' * 80}(void) {{ return 0; }}\n")
+    diagnostic = run([compiler, f"--target-file={TARGET}", "--emit=ir", "long-name.ccx",
+                      "-o", "long-name.ir"], directory, expected=1)
+    if "long-name.ccx:2:5: token exceeds length limit" not in diagnostic:
         raise AssertionError(diagnostic)
 
 

@@ -373,6 +373,11 @@ static void host_view_error(Frontend *c, source::Location loc, const char *messa
 }
 
 static void host_record_reference(Frontend *c, unsigned record, const char *start, int imported);
+static void host_scoped_name(Frontend *c, const char *start, const types::SourceModule *imported,
+                             const char *id, int tag, source::Location loc);
+static void host_file_name(Frontend *c, const types::SourceModule *imported, const Local *entry,
+                           source::Location loc);
+static types::HostEdit *host_dependency_edit(Frontend *c, const char *start, const char *end);
 
 static types::Type abi_type(Frontend *c, CType t, types::Byval *byval, source::Location loc)
 {
@@ -794,7 +799,10 @@ static void record_body(Frontend *c, Record *r, unsigned index)
         source::Location loc = p->loc;
         CType base;
         if (abi::static_assert_keyword(p->text)) {
-            static_assertion(c);
+            const char *start = p->token_start;
+            const char *end = static_assertion(c);
+            if (c->host_c)
+                host_dependency_edit(c, start, end)->flags |= types::HOST_EDIT_MEMBER_ASSERTION;
             continue;
         }
         base = base_type(c, 0);
@@ -882,9 +890,12 @@ static CType enum_type(Frontend *c, int file_scope)
     unsigned i = c->enum_count;
     source::Location loc = p->loc;
     if (!is(c, "{")) {
+        const char *start = p->token_start;
         check_test_name(c, p->text, p->loc);
         imported = read_name(c, p, id);
         scoped_symbol(tag, imported ? imported : c->unit, id, loc);
+        if (c->host_c)
+            host_scoped_name(c, start, imported, id, 1, loc);
         for (i = 0; i < c->enum_count && abi::strcmp(tag, c->enums[i].name); ++i)
             continue;
     }
@@ -902,6 +913,7 @@ static CType enum_type(Frontend *c, int file_scope)
         for (;;) {
             char id[types::NAME_SIZE], symbol[types::NAME_SIZE];
             Local *enumerator;
+            const char *name_start = p->token_start;
             loc = p->loc;
             binding_identifier(c, p, id);
             check_test_declaration(c, id, loc);
@@ -918,8 +930,11 @@ static CType enum_type(Frontend *c, int file_scope)
             }
             if (n < (-2147483647 - 1) || n > 2147483647)
                 abi::fail(loc, "enumerator is outside the range of int", id);
-            if (c->host_c && initializer)
-                host_enumerator_value(c, initializer, p->token_start, n);
+            if (c->host_c) {
+                host_scoped_name(c, name_start, nullptr, id, 0, loc);
+                if (initializer)
+                    host_enumerator_value(c, initializer, p->token_start, n);
+            }
             enumerator = local(c, id, rvalue(scalar(c, C_INT), integer(loc, n++)), 0, 0, loc);
             export_name(c, enumerator);
             if (!abi::take(p, ",") || is(c, "}"))
@@ -1047,6 +1062,8 @@ static CType base_type(Frontend *c, int file_scope)
         CTypeInfo t;
         if (!alias || !alias->alias)
             abi::fail(loc, "expected C type", id);
+        if (c->host_c)
+            host_file_name(c, imported, alias, loc);
         t = c->types[alias->object.type];
         base = t.kind;
         ref = t.ref;

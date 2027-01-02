@@ -96,6 +96,10 @@ static int host_edit_precedes(const types::HostEdit *a, const types::HostEdit *b
         if (skip_a != skip_b)
             return skip_a;
     }
+    /* Insert a receiver or storage class before replacing the first token. */
+    int insert_a = a->start == a->end, insert_b = b->start == b->end;
+    if (insert_a != insert_b)
+        return insert_a;
     return a->order < b->order;
 }
 
@@ -139,6 +143,8 @@ static void host_prototype(HostText *text, const types::SourceModule *unit, cons
     HostText declaration = {0};
     types::Parser signature = *origin, tokens;
     signature.cursor = edit->signature;
+    signature.line = edit->signature_line;
+    signature.column = edit->signature_column;
     abi::next(&signature);
     host_range(&declaration, unit, target, origin, &signature, edit->body, 0);
     declaration.append("", 1);
@@ -189,6 +195,8 @@ static void host_range(HostText *text, const types::SourceModule *unit, const ty
                     (!dependency && (edit->flags & types::HOST_EDIT_DEPENDENCY_ONLY)))
                     continue;
                 const char *cursor;
+                if (edit->start < start)
+                    abi::fail(first->loc, "overlapping host C projection edit", edit->text);
                 text->append(start, (types::size_t)(edit->start - start));
                 start = edit->end;
                 if (dependency && edit->dependency_end) {
@@ -218,6 +226,8 @@ static void host_range(HostText *text, const types::SourceModule *unit, const ty
             abi::fail(first->loc, "host C output requires C linkage declarations in the module", nullptr);
         if (unit->host_method_edits && !abi::strncmp(first->text, "__ccx_m_", 8))
             abi::fail(first->loc, "reserved method symbol prefix", first->text);
+        if (unit->host_name_edits && !abi::strncmp(first->text, "__ccx_c_", 8))
+            abi::fail(first->loc, "reserved host C name prefix", first->text);
         if (!braces && !abi::strcmp(first->text, "export")) {
             text->append(start, (types::size_t)(first->token_start - start));
             text->append("      ", 6);
@@ -282,6 +292,11 @@ impl ModuleBuild {
         char *header = nullptr;
         const char *include = nullptr;
         unsigned i;
+        int namespaced = 0;
+        for (i = 0; i < self->count; ++i)
+            namespaced |= self->order[i]->host_name_edits;
+        for (i = 0; i < self->count; ++i)
+            self->order[i]->host_name_edits = namespaced;
         if (self->count > 1) {
             HostText declarations = {0};
             const char suffix[] = ".deps.h";

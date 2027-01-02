@@ -428,7 +428,8 @@ static void typedef_names(Frontend *c, CType base, unsigned scope, int file_scop
     do {
         source::Location loc = c->p->loc;
         char id[types::NAME_SIZE];
-        CType type = declarator(c, base, id, 1);
+        const char *name = nullptr;
+        CType type = named_declarator(c, base, id, 1, c->host_c && file_scope ? &name : nullptr, nullptr);
         if (is(c, "(")) {
             Declarator decl;
             parameter_list(c, &decl, type);
@@ -445,6 +446,8 @@ static void typedef_names(Frontend *c, CType base, unsigned scope, int file_scop
         entry = local(c, id, rvalue(type, integer(loc, 0)), 1, scope, loc);
         if (file_scope) {
             CType exposed = type;
+            if (name)
+                host_scoped_name(c, name, nullptr, id, 0, loc);
             export_name(c, entry);
             while (kind(c, exposed) == C_ARRAY)
                 exposed = array_element(c, exposed);
