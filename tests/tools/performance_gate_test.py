@@ -165,6 +165,7 @@ class FakeWorkspace:
         self.short_sample_ms = 7
         self.load_window_ms = 2
         self.same = False
+        self.same_candidate = ()
         self.same_history = {}
         self.same_base_history = {}
         self.seeds = Counter()
@@ -233,6 +234,8 @@ class FakeWorkspace:
             if layout in self.same_history.get(side, ()):
                 image_side = "candidate"
             elif layout in self.same_base_history.get(side, ()):
+                image_side = "base"
+            elif side == "candidate" and layout in self.same_candidate:
                 image_side = "base"
             if self.same and image_side in ("base", "candidate"):
                 image_side = "same"
@@ -1729,25 +1732,63 @@ class GateTest(unittest.TestCase):
         self.assertEqual((code, report["verdict"]), (3, "neutral"))
         self.assertEqual(Counter(side for side, _ in timing.calls)["candidate"], 1 + ROUNDS * LAYOUTS)
 
-    def test_identical_images_still_compare_history(self):
+    def test_identical_base_and_candidate_skip_distinct_history(self):
         self.workspace.same = True
         self.workspace.best = {"vm": "best"}
-        timing = Timing(slower={("best", "vm"): -.03})
-        code, report = self.run_gate(timing, "--case", "vm", "--case", "sort")
-        self.assertEqual((code, report["verdict"]), (1, "slower"))
-        sides = Counter(side for side, _ in timing.calls)
-        self.assertEqual(sides["base"], 0)
-        self.assertEqual(sides["best"], 1 + 2 * ROUNDS * LAYOUTS)
-        self.assertEqual(report["cases"][0]["reason"], "identical images")
+        timing = Timing(slower={("best", "vm"): -.03}, noise=0)
+        code, report = self.run_gate(timing)
+        self.assertEqual((code, report["verdict"]), (3, "neutral"))
+        self.assertEqual(timing.calls, [])
+        self.assertEqual(report["control"], {"status": "neutral", "reason": "nothing timed"})
+        self.assertEqual({case["reason"] for case in report["cases"]}, {"identical images"})
+        [path] = self.records()
+        record = json.loads(path.read_text())
+        self.assertEqual(validate_record(record), [])
+        self.assertEqual(record["history"], report["history"])
+        self.assertFalse(record["history"]["skipped"])
+        [comparison] = record["history"]["comparisons"]
+        self.assertEqual(comparison["revision"], self.workspace.revision("best"))
+        self.assertEqual(comparison["tree"], self.workspace.measured("best"))
+        [case] = comparison["cases"]
+        self.assertEqual((case["name"], case["status"], case["reason"], case["valid_layouts"]),
+                         ("vm", "neutral", "candidate images match base (no timing)", 0))
+
+    def test_identical_base_and_candidate_use_compile_and_size_verdicts(self):
+        self.workspace.same = True
+        self.workspace.best = {"vm": "best"}
+        self.workspace.text["candidate"] = 980_000
+        for compile_ns, expected in ((103_000_000, (4, "compile_slower")), (100_000_000, (10, "size_o1"))):
+            with self.subTest(compile_ns=compile_ns):
+                self.workspace.compile["candidate"] = compile_ns
+                timing = Timing(slower={("best", "vm"): -.03}, noise=0)
+                code, report = self.run_gate(timing, "--case", "vm")
+                self.assertEqual((code, report["verdict"]), expected)
+                self.assertEqual(timing.calls, [])
+
+    def test_one_different_candidate_layout_still_compares_history(self):
+        self.workspace.best = {"vm": "best"}
+        for changed_layout in (0, LAYOUTS - 1):
+            with self.subTest(changed_layout=changed_layout):
+                self.workspace.same_candidate = set(range(LAYOUTS)) - {changed_layout}
+                timing = Timing(slower={("best", "vm"): -.03}, noise=0)
+                code, report = self.run_gate(timing, "--case", "vm")
+                self.assertEqual((code, report["verdict"]), (1, "slower"))
+                images = report["digests"]["images"]
+                self.assertEqual([layout for layout, pair in enumerate(zip(images["base"], images["candidate"]))
+                                  if pair[0] != pair[1]], [changed_layout])
+                self.assertEqual(report["cases"][0]["status"], "neutral")
+                [comparison] = report["history"]["comparisons"]
+                [case] = comparison["cases"]
+                self.assertEqual((case["first"]["status"], case["status"]), ("slower", "slower"))
+                self.assertEqual(timing.calls.count(("best", "vm")), 2 * ROUNDS * LAYOUTS)
 
     def test_identical_history_cannot_report_a_slowdown(self):
-        self.workspace.same = True
         self.workspace.best = {"vm": "best"}
-        self.workspace.same_base_history = {"best": range(LAYOUTS)}
+        self.workspace.same_history = {"best": range(LAYOUTS)}
         timing = Timing(slower={("best", "vm"): -.02})
         code, report = self.run_gate(timing, "--case", "vm")
         self.assertEqual((code, report["verdict"]), (3, "neutral"))
-        self.assertEqual(timing.calls, [])
+        self.assertNotIn(("best", "vm"), timing.calls)
         self.assertFalse(report["history"]["skipped"])
         comparison, = report["history"]["comparisons"]
         case, = comparison["cases"]
@@ -1844,10 +1885,11 @@ class GateTest(unittest.TestCase):
         timing = Timing(slower={("best", "vm"): -.02})
         code, report = self.run_gate(timing, "--case", "vm", "--measure-identical")
         self.assertEqual((code, report["verdict"]), (1, "slower"))
-        self.assertEqual(Counter(side for side, _ in timing.calls)["best"], 2 * ROUNDS * LAYOUTS)
+        vm_calls = Counter(side for side, case in timing.calls if case == "vm")
+        self.assertEqual(vm_calls, {"base": 1 + ROUNDS * LAYOUTS, "candidate": 1 + 2 * ROUNDS * LAYOUTS,
+                                   "best": 2 * ROUNDS * LAYOUTS, "reference": ROUNDS})
 
     def test_identical_confirmation_cannot_confirm_history_slowdown(self):
-        self.workspace.same = True
         self.workspace.best = {"vm": "best"}
         layouts = self.workspace.layouts
 
