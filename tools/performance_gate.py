@@ -591,10 +591,10 @@ def judge(results, kind, case, numerator, denominator, shifts):
     return verdict
 
 
-def base_kernel_ns(results, case, label="base"):
-    times = [pair["samples"][label]["thread_cpu_ns"] for layout in range(LAYOUTS)
+def base_kernel_ns(results, case):
+    times = [pair["samples"]["base"]["thread_cpu_ns"] for layout in range(LAYOUTS)
              for pair in results.get(("main", case, layout), [])
-             if not pair["excluded"] and label in pair["samples"]]
+             if not pair["excluded"] and "base" in pair["samples"]]
     return median(times) if times else None
 
 
@@ -939,9 +939,6 @@ def gate(args, workspace, measure, run, report, log):
     times = timed_compile(LEVELS)
     labels = {f"history {rev}": history_sides[rev] for rev in history_groups}
     images, info = build_images(workspace, {**sides, **labels}, seed, run / "layouts", log)
-    images["control"] = control_images(images["base"], run / "layouts" / "control")
-    images["reference"] = [workspace.reference(*sides["base"], run / "reference")]
-    images = launch_images(images, run / "launch")
     shifts = [entry["shift"] for entry in info["base"]]
     report["digests"]["images"] = {label: [entry["sha256"] for entry in built] for label, built in info.items()}
     report["layouts"] = {label: [{key: value for key, value in entry.items() if key != "image"} for entry in built]
@@ -951,25 +948,24 @@ def gate(args, workspace, measure, run, report, log):
         return not args.measure_identical and (
             [entry["sha256"] for entry in layouts[left]] == [entry["sha256"] for entry in layouts[right]])
 
-    # When both references have the same images, one comparison supplies both verdicts.
-    # A match with the candidate takes precedence and needs no measurement.
     identical = same_images(info, "base", "candidate")
-    identical_history = {rev for rev in history_groups if same_images(info, "candidate", f"history {rev}")}
-    history_same_as_base = {rev for rev in history_groups.keys() - identical_history
-                            if same_images(info, "base", f"history {rev}")}
-    timed_history = {name for name, rev in history_of.items()
-                     if rev not in identical_history and rev not in history_same_as_base}
     report["settings"]["identical_images"] = identical
-    main_labels = ("candidate",) if identical else ("base", "candidate")
-    timed = [name for name in names if not identical or name in timed_history]
+    identical_history, history_same_as_base, timed_history = set(), set(), set()
+    timed = [] if identical else names
     if identical:
-        images["base"] = images["candidate"]
-        log("base and candidate images are identical; skipping their runtime comparisons")
-    for rev in history_groups:
-        if rev in identical_history:
-            log(f"candidate and history {rev[:12]} images are identical; skipping their runtime measurements")
-        elif rev in history_same_as_base:
-            log(f"history {rev[:12]}: {SAME_IMAGES_AS_BASE}; using the final base verdicts")
+        log("base and candidate images are identical, skipping all runtime measurements")
+    else:
+        # Reuse the base verdict when the historical reference has the same images.
+        identical_history = {rev for rev in history_groups if same_images(info, "candidate", f"history {rev}")}
+        history_same_as_base = {rev for rev in history_groups.keys() - identical_history
+                                if same_images(info, "base", f"history {rev}")}
+        timed_history = {name for name, rev in history_of.items()
+                         if rev not in identical_history and rev not in history_same_as_base}
+        for rev in history_groups:
+            if rev in identical_history:
+                log(f"candidate and history {rev[:12]} images are identical; skipping their runtime measurements")
+            elif rev in history_same_as_base:
+                log(f"history {rev[:12]}: {SAME_IMAGES_AS_BASE}; using the final base verdicts")
 
     checksums = {}
     runtime_padding = padding
@@ -983,19 +979,22 @@ def gate(args, workspace, measure, run, report, log):
         except HostBusy as error:
             raise HostBusy(f"{error}. {advice()}") from error
 
-    warm = lambda name: ("candidate", f"history {history_of[name]}") if identical else ("base", "candidate")
     sample_ms = {}
     if timed:
+        images["control"] = control_images(images["base"], run / "layouts" / "control")
+        images["reference"] = [workspace.reference(*sides["base"], run / "reference")]
+        images = launch_images(images, run / "launch")
         log("warming up")
-        warmup = timed_units([(("warmup", name, 0), warm(name)) for name in timed], images, 1, None, kept["warmup"])
+        warmup = timed_units([(("warmup", name, 0), ("base", "candidate")) for name in timed],
+                             images, 1, None, kept["warmup"])
         for name in timed:
             valid = next(pair for pair in warmup[("warmup", name, 0)] if not pair["excluded"])
-            kernel = valid["samples"][main_labels[0]]["thread_cpu_ns"]
+            kernel = valid["samples"]["base"]["thread_cpu_ns"]
             sample_ms[name] = workspace.short_sample_ms if kernel < SHORT_KERNEL_NS else workspace.min_sample_ms
     report["settings"]["sample_ms"] = sample_ms
 
     control_key = ("control", CONTROL_CASE[0])
-    main_keys = [("main", name) for name in timed if not identical]
+    main_keys = [("main", name) for name in timed]
     main_keys += [("history", name) for name in timed if name in timed_history]
     if timed:
         main_keys.append(control_key)
@@ -1014,7 +1013,7 @@ def gate(args, workspace, measure, run, report, log):
         units = []
         for (kind, name), sides in labels.items():
             for layout in range(LAYOUTS):
-                reference = {"reference"} if with_reference and kind == "main" and layout == 0 and not identical else set()
+                reference = {"reference"} if with_reference and kind == "main" and layout == 0 else set()
                 units.append(((kind, name, layout), tuple(sorted(sides | reference))))
         return units
 
@@ -1027,7 +1026,7 @@ def gate(args, workspace, measure, run, report, log):
             if kind != "control":
                 # A history-only retry relies on the main pass's minimum duration check
                 # when the pair has no baseline image.
-                kernel = base_kernel_ns(results, name, main_labels[0])
+                kernel = base_kernel_ns(results, name)
                 if kind == "main":
                     verdict["base_kernel_ns"] = kernel
                 if kernel is not None and kernel < MIN_KERNEL_NS:
@@ -1151,16 +1150,16 @@ def gate(args, workspace, measure, run, report, log):
     case_verdicts, history_verdicts = {}, {}
     for name in names:
         if identical:
-            verdict = identical_case() | {"base_kernel_ns": base_kernel_ns(results, name, "candidate")}
-            if verdict["base_kernel_ns"] is not None and verdict["base_kernel_ns"] < MIN_KERNEL_NS:
-                verdict |= {"status": "unreliable", "reason": "kernel below 1 ms"}
+            verdict = identical_case() | {"base_kernel_ns": None}
             reference = []
         else:
             verdict = found[("main", name)]
             reference = ratios(results.get(("main", name, 0), []), "candidate", "reference")
         verdict["reference_percent"] = percent(trimmed_mean(reference)) if reference else None
         case_verdicts[name] = verdict
-        if name in timed_history:
+        if identical and name in history_of:
+            history_verdicts[name] = identical_case() | {"reason": "candidate images match base (no timing)"}
+        elif name in timed_history:
             history_verdicts[name] = found[("history", name)]
         elif history_of.get(name) in identical_history:
             history_verdicts[name] = identical_case()
