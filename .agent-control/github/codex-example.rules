@@ -1,0 +1,14 @@
+# Set the absolute uv tool environment interpreter and the selected role.
+python = "/ABSOLUTE/UV/TOOLS/agent-control/bin/python"
+role = "implementer"
+entry = [python, "-I", "-m", "agent_control._apps.github.entry"]
+
+prefix_rule(pattern = entry + ["act", role, "state-path"], decision = "allow")
+prefix_rule(pattern = entry + ["role", role, "status"], decision = "allow")
+actions = {
+    "lead": ["inspect", "comment", "create", "queue", "ready", "take-back", "open", "submit", "submit-update", "block", "unblock", "cancel", "return", "request-update", "release", "merge"],
+    "implementer": ["inspect", "comment", "claim", "open", "submit", "submit-update", "block", "stop"],
+    "reviewer": ["inspect", "comment", "approve", "request-changes"],
+}
+prefix_rule(pattern = entry + ["act", role, actions[role]], decision = "prompt")
+prefix_rule(pattern = entry + ["role", role, ["watch", "wait", "check"]], decision = "prompt")

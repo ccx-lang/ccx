@@ -24,5 +24,6 @@
 | [history/test-build.md](history/test-build.md) | 历史 | 测试构建与发布隔离计划，已完成 |
 | [release.md](release.md) | 流程 | 版本号、变更记录和发布步骤 |
 | [ci.md](ci.md) | 流程 | CI 测试矩阵、检查分类与放置、本机性能门禁 |
-| [collaboration/](collaboration/README.md) | 流程 | 角色分工下的任务交接：共同约定、状态标签，以及开发主管、实现者和审核者各自的规则 |
-| [collaboration/idle-prompts.md](collaboration/idle-prompts.md) | 流程 | 开发主管的空闲提示及处理方向 |
+| [../.agent-control/github/ccx-rules.md](../.agent-control/github/ccx-rules.md) | 流程 | CCX 的协作规则：共同约定，以及开发主管、实现者和审核者各自的规则 |
+| [../.agent-control/github/README.md](../.agent-control/github/README.md) | 流程 | 协作工具的安装、部署和更新。同一目录下还有各角色的流程、命令步骤和监听说明 |
+| [collaboration/](collaboration/README.md) | 流程 | 已停用的旧协作规则和空闲提示，新工具试用结束后删除 |
