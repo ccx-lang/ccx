@@ -34,7 +34,7 @@ static void *resize(void *old, unsigned long size)
 void writes_into_a_fixed_buffer(void)
 {
     char bytes[7] = "-------";
-    struct text::TextBuilder builder = {bytes, 0, 6, 0, nullptr};
+    struct text::TextBuilder builder = {.data = bytes, .capacity = 6};
     assert(builder.append_bytes(nullptr, 0));
     assert(builder.append(""));
     assert(builder.size == 0);
@@ -53,7 +53,7 @@ void writes_into_a_fixed_buffer(void)
 #mutate[module text, comparison, branch, return]
 void grows_to_the_limit_and_preserves_contents(void)
 {
-    struct text::TextBuilder builder = {nullptr, 0, 0, 260, resize};
+    struct text::TextBuilder builder = {.limit = 260, .resize = resize};
     char input[256];
     for (unsigned i = 0; i < sizeof input; ++i)
         input[i] = (char)i;
@@ -75,7 +75,7 @@ void grows_to_the_limit_and_preserves_contents(void)
 #mutate[module text, comparison, branch, return]
 void rejects_a_failed_resize_or_size_overflow(void)
 {
-    struct text::TextBuilder builder = {nullptr, 0, 0, 16, resize};
+    struct text::TextBuilder builder = {.limit = 16, .resize = resize};
     allocation_fails = 1;
     assert(!builder.append("blocked"));
     assert(!builder.data && builder.size == 0 && builder.capacity == 0);
@@ -85,7 +85,7 @@ void rejects_a_failed_resize_or_size_overflow(void)
     assert(builder.capacity == 16);
     builder.release();
 
-    struct text::TextBuilder grown = {nullptr, 0, 0, 0, resize};
+    struct text::TextBuilder grown = {.resize = resize};
     unsigned before = allocations;
     char input[256] = {0};
     input[0] = 'A';
@@ -102,7 +102,7 @@ void rejects_a_failed_resize_or_size_overflow(void)
     grown.release();
 
     char value = 'X';
-    struct text::TextBuilder overflow = {&value, ~0UL, ~0UL, 0, nullptr};
+    struct text::TextBuilder overflow = {.data = &value, .size = ~0UL, .capacity = ~0UL};
     assert(!overflow.append_bytes("!", 1));
     assert(overflow.size == ~0UL && value == 'X');
 }
@@ -125,7 +125,7 @@ void formats_decimal_and_hexadecimal_without_allocating(void)
 
     const char expected[] = "0:-42:002a";
     char bytes[sizeof expected - 1];
-    struct text::TextBuilder builder = {bytes, 0, sizeof bytes, 0, nullptr};
+    struct text::TextBuilder builder = {.data = bytes, .capacity = sizeof bytes};
     assert(builder.append_unsigned(0));
     assert(builder.append(":"));
     assert(builder.append_signed(-42));
@@ -145,9 +145,7 @@ void fits_a_large_append_and_reuses_a_released_builder(void)
     char input[301];
     for (unsigned i = 0; i < sizeof input; ++i)
         input[i] = (char)i;
-    struct text::TextBuilder builder = {0};
-    builder.limit = 305;
-    builder.resize = resize;
+    struct text::TextBuilder builder = {.limit = 305, .resize = resize};
     assert(builder.append_bytes(input, sizeof input - 1));
     assert(allocated == sizeof input - 1 && builder.capacity == allocated);
     assert(!memcmp(builder.data, input, sizeof input - 1));
@@ -160,10 +158,7 @@ void fits_a_large_append_and_reuses_a_released_builder(void)
     builder.release();
 
     char bytes[8] = "-------";
-    struct text::TextBuilder fixed = {0};
-    fixed.data = bytes;
-    fixed.capacity = sizeof bytes;
-    fixed.limit = 4;
+    struct text::TextBuilder fixed = {.data = bytes, .capacity = sizeof bytes, .limit = 4};
     assert(fixed.append("1234") && !fixed.append("5"));
     assert(fixed.size == 4 && bytes[4] == '-');
 }

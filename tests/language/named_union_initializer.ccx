@@ -1,0 +1,33 @@
+module tests.named_union;
+
+union Word { unsigned long long words[2]; unsigned char byte; };
+
+static union Word saved = {.byte = 53};
+
+static int check_bytes(const volatile unsigned char *bytes, unsigned char first)
+{
+    if (bytes[0] != first)
+        return 0;
+    for (unsigned i = 1; i < sizeof(union Word); ++i)
+        if (bytes[i])
+            return 0;
+    return 1;
+}
+
+static int automatic_union(void)
+{
+    union Word word = {.byte = 37};
+    volatile unsigned char *bytes = (volatile unsigned char *)&word;
+    int good = check_bytes(bytes, 37);
+    for (unsigned i = 0; i < sizeof word; ++i)
+        bytes[i] = 0xa5;
+    return good;
+}
+
+int main(void)
+{
+    if (!check_bytes((const volatile unsigned char *)&saved, 53))
+        return 1;
+    int first = automatic_union(), second = automatic_union();
+    return first && second ? 42 : 2;
+}

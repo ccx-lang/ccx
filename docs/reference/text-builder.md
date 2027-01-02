@@ -4,7 +4,7 @@
 
 ## 缓冲区
 
-用 `{0}` 初始化 `struct text::TextBuilder`，再给所需字段赋值。
+用字段名初始化 `struct text::TextBuilder`。固定缓冲区可写 `{.data = bytes, .capacity = sizeof bytes}`，可增长缓冲区可写 `{.limit = limit, .resize = resize}`。省略的字段初始化为零。
 
 - 固定缓冲区将 `data` 设为借用的数组，将 `capacity` 设为数组的字节数。容量不足时追加失败。
 - 可增长缓冲区设置 `resize`，按需设置 `limit`，从空指针和零容量开始。构建器持有分配的缓冲区。带 `resize` 的构建器不能借用数组，因为增长和释放都会把已有指针交给回调。`resize` 的参数是旧指针和新容量。旧指针为空时分配，新容量为零时释放。增长时保留原内容，失败时返回空指针并保留原分配。

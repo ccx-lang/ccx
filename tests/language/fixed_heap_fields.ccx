@@ -160,6 +160,39 @@ static int check_link_fields(void)
     return clean_after(8);
 }
 
+static struct Pair create_named_pair(void)
+{
+    heap int supplied[1] = {47};
+    struct Pair value = {.right = supplied};
+    if (supplied[0] != 47)
+        unreachable();
+    return value;
+}
+
+static int check_named_fields(void)
+{
+    allocator::reset(0);
+    {
+        struct Pair returned = create_named_pair();
+        if (span_size(returned.left) != 2 || returned.left[1] ||
+            span_size(returned.right) != 1 || returned.right[0] != 47)
+            return 0;
+    }
+    if (!clean_after(2))
+        return 0;
+    {
+        heap struct Pair single = {.right = nullptr};
+        heap Pair group[2] = {{.left = nullptr}, {.right = nullptr}};
+        heap Pair expression = Pair{.left = nullptr};
+        if (!single || !group || !expression || !single.left || single.right || single.left[1] ||
+            group[0].left || !group[0].right || group[0].right[2] ||
+            !group[1].left || group[1].right || group[1].left[1] ||
+            expression.left || !expression.right || expression.right[2])
+            return 0;
+    }
+    return clean_after(7);
+}
+
 static int leave_loop(void)
 {
     for (int i = 0; i < 2; ++i) {
@@ -303,5 +336,7 @@ export int main(int argc, char **argv)
         return 12;
     if (!check_bounds_fallback())
         return 13;
+    if (!check_named_fields())
+        return 14;
     return 0;
 }

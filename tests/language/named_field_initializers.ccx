@@ -1,0 +1,42 @@
+module tests.named_fields;
+
+struct Triple { int first, middle, last; };
+struct Outer { struct Triple value; int tag; };
+struct Wide { int first; int tail[20]; };
+struct Pointer { int tag; const int *value; };
+union Equal { int first, second; };
+union Narrow { unsigned char first, second; unsigned long long wide[2]; };
+
+static const int pointed = 41;
+static struct Pointer pointer = {.value = &pointed};
+static struct Triple global = {.middle = 17};
+static struct Outer outer = {.value = {.first = 2, .last = 7}, .tag = 13};
+static union Equal alternate = {.second = 29};
+static union Narrow narrow = {.second = 53};
+
+int main(void)
+{
+    static struct Triple inside = {.last = 11};
+    struct Triple rows[] = {{.first = 3, .last = 5}, {.middle = 19}};
+    const struct Triple local = {.first = 23, .middle = 31};
+    int runtime_value = rows[0].last + 34;
+    struct Triple from_local = {.middle = runtime_value};
+    struct Triple *literal = &(struct Triple){.last = 37};
+    struct Wide zero = {.first = 0};
+    if (pointer.tag || *pointer.value != 41 || global.first || global.middle != 17 || global.last ||
+        outer.value.first != 2 || outer.value.middle || outer.value.last != 7 || outer.tag != 13 ||
+        inside.first || inside.middle || inside.last != 11 ||
+        rows[0].first != 3 || rows[0].middle || rows[0].last != 5 ||
+        rows[1].first || rows[1].middle != 19 || rows[1].last ||
+        local.first != 23 || local.middle != 31 || local.last ||
+        from_local.first || from_local.middle != 39 || from_local.last ||
+        literal->first || literal->middle || literal->last != 37 || zero.first || zero.tail[19])
+        return 1;
+    const unsigned char *bytes = (const unsigned char *)&narrow;
+    if (bytes[0] != 53)
+        return 2;
+    for (unsigned i = 1; i < sizeof narrow; ++i)
+        if (bytes[i])
+            return 3;
+    return alternate.second == 29 ? 42 : 4;
+}

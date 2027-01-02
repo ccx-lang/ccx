@@ -1,0 +1,19 @@
+module tests.named_effects;
+
+struct Triple { int first, middle, last; };
+
+static int calls;
+
+static int next(int expected)
+{
+    ++calls;
+    return calls == expected ? 10 + expected : 0;
+}
+
+int main(void)
+{
+    struct Triple value = {.first = next(1), .last = next(2)};
+    if (calls != 2 || value.first != 11 || value.middle || value.last != 12)
+        return 1;
+    return 42;
+}
