@@ -1,0 +1,1 @@
+- 开发流程 | 改进 | 角色协作改用 [agent-control](https://github.com/ccx-lang/agent-control)：开发主管、实现者和审核者用各自的 GitHub App 操作，规则和流程放在 `.agent-control/github/`，合并到 `main` 后自动部署给各角色。合并统一用 squash，需要保留原提交时由维护者手动合并。旧的协作工具和 `docs/collaboration/` 停用，试用结束后删除。

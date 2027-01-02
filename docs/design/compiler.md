@@ -885,7 +885,7 @@ LDFLAGS=-Wl,-ld_classic make quality \
 
 ### GitHub 合并门禁
 
-贡献者向 `main` 提交 Pull Request，按[合作模式](../../AGENTS.md#合作模式)审核与合并。所有角色共用一个 GitHub 账号，该账号不能批准自己的 PR，所以 Ruleset 不要求批准，而是要求评审线程全部解决、分支与 `main` 同步，并要求 **Change record**、**Linux quality**、**Windows x64 PE execution** 和 **Bootstrap** 下 PR 运行的检查通过。草稿 PR 只运行 **Change record**，审核通过、标为可评审后才运行其余检查。GitHub 的 macOS arm64 runner 容量不足，**macOS check**、macOS 的自举和原生单测任务以及发布演练不在 PR 中运行，改为每周对 `main` 运行一次，PR 的 macOS 检查[在本机进行](#在本机验证-macos)。**Bootstrap / Compare outputs** 要求本次运行的全部自举任务成功，包括不单独设为必需检查的 RV64 原生单测任务，以及每周和手动运行中的 x86-64 macOS 原生单测任务。[CI 工作流](../../.github/workflows/ci.yml)
+贡献者向 `main` 提交 Pull Request，按[合作模式](../../AGENTS.md#合作模式)审核与合并。审核结论由主管在放行和合并时核对，Ruleset 不要求批准，而是要求评审线程全部解决、分支与 `main` 同步，并要求 **Change record**、**Linux quality**、**Windows x64 PE execution** 和 **Bootstrap** 下 PR 运行的检查通过。草稿 PR 只运行 **Change record**，审核通过、标为可评审后才运行其余检查。GitHub 的 macOS arm64 runner 容量不足，**macOS check**、macOS 的自举和原生单测任务以及发布演练不在 PR 中运行，改为每周对 `main` 运行一次，PR 的 macOS 检查[在本机进行](#在本机验证-macos)。**Bootstrap / Compare outputs** 要求本次运行的全部自举任务成功，包括不单独设为必需检查的 RV64 原生单测任务，以及每周和手动运行中的 x86-64 macOS 原生单测任务。[CI 工作流](../../.github/workflows/ci.yml)
 
 Linux 任务在 AArch64 Ubuntu 上运行完整的 `make quality`。AArch64 ELF 本机运行，RV64 和 x86-64 ELF 由 QEMU 用户态运行器执行。macOS 任务在每周运行中以完整的原生单测范围执行 `make check`，要求两个 Mach-O 架构都实际运行，x86-64 经 Rosetta 执行。两个任务均要求 Clang 对象互操作检查，日志可从 Actions 的运行详情下载。[CI 测试矩阵](../ci.md)
 
@@ -939,7 +939,7 @@ git config --local ccx.localQualityLinuxMakeArgs "'QUALITY_ARGS=--llvm-bin /usr/
 python3 tools/local_quality.py
 ```
 
-运行前暂存全部源码改动、删除和新增文件。工具依次核对工作树、运行 `make check-macos`、导出并核对暂存 Git tree、检查最新的 `main`、运行 Linux `make quality`，并在清理源码快照前登记 Linux 通过记录。已有同一被测 tree 的通过记录时跳过相应检查。Linux 启动前若 `main` 有非 Markdown 改动，先变基再重新运行。Linux 宿主直接运行 `make quality`。排队和结束通知按[实现者规则](../collaboration/implementer.md#实现与提交)放在命令外面。
+运行前暂存全部源码改动、删除和新增文件。工具依次核对工作树、运行 `make check-macos`、导出并核对暂存 Git tree、检查最新的 `main`、运行 Linux `make quality`，并在清理源码快照前登记 Linux 通过记录。已有同一被测 tree 的通过记录时跳过相应检查。Linux 启动前若 `main` 有非 Markdown 改动，先变基再重新运行。Linux 宿主直接运行 `make quality`。排队和结束通知的用法见[实现者处理退回](../../.agent-control/github/ccx-rules.md#实现者处理退回)。
 
 各步骤的日志保存在 `build/local-quality/run-*/`，Linux 详细报告保存在工具输出的运行目录中。门禁结束或收到中断后，工具移除临时源码快照并保留详细报告。宿主和 Linux 端各保留最近 10 次已完成的报告目录，可用宿主的 `CCX_KEEP_REPORTS` 修改数量。Linux 连接故障阻止清理时，恢复连接后可用相同的命令前缀删除输出中 `Linux run directory` 指出的那一个目录。
 
