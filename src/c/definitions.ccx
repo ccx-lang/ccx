@@ -224,6 +224,7 @@ static int static_address(Frontend *c, CType type, const types::Global *object,
 }
 
 static void global_init(Frontend *c, CType type, types::Global *object, unsigned char *bytes, source::Location loc);
+static void global_named_fields(Frontend *c, Record *record, types::Global *object, unsigned char *bytes);
 
 static void global_value(Frontend *c, CType type, types::Global *object, unsigned char *bytes, source::Location loc)
 {
@@ -252,6 +253,8 @@ static void global_value(Frontend *c, CType type, types::Global *object, unsigne
         if (zero_list(p))
             return;
         for (;;) {
+            if (p->text[0] == '.')
+                reject_initializer_name(p, "named initializer requires a structure or union");
             if (i == count)
                 abi::fail(p->loc, "too many array initializers", nullptr);
             global_init(c, elem, object, bytes + i++ * step, p->loc);
@@ -266,18 +269,28 @@ static void global_value(Frontend *c, CType type, types::Global *object, unsigne
             abi::fail(loc, "global structure initializer requires braces", r->name);
         if (zero_list(p))
             return;
+        if (p->text[0] == '.') {
+            global_named_fields(c, r, object, bytes);
+            return;
+        }
         for (i = 0; i < r->count; ++i) {
             const Member *m = &r->members[i];
             if (m->method >= 0)
                 continue;
+            if (p->text[0] == '.')
+                reject_initializer_name(p, "cannot mix named and positional initializers");
             global_init(c, m->type, object, bytes + m->offset, p->loc);
             if (!abi::take(p, ",") || r->is_union)
                 break;
             if (is(c, "}"))
                 break;
         }
+        if (p->text[0] == '.')
+            reject_initializer_name(p, "cannot mix named and positional initializers");
         abi::expect(p, "}");
     } else {
+        if (braced && p->text[0] == '.')
+            reject_initializer_name(p, "named initializer requires a structure or union");
         if (kind(c, type) != C_POINTER || !static_address(c, type, object, bytes, loc)) {
             unsigned align, size = layout(c, type, &align, loc);
             CKind dest = kind(c, type);

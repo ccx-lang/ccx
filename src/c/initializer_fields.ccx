@@ -1,0 +1,110 @@
+module ccx.c;
+
+static_assert(C_MEMBERS <= 64);
+
+/* Used for named lists only. The bit set distinguishes a repeat from an out-of-order field. */
+static unsigned initializer_field(Frontend *c, Record *record, unsigned next, types::uint64_t *seen,
+                                  source::Location *loc)
+{
+    types::Parser *p = c->p;
+    char name[types::NAME_SIZE];
+    if (!abi::take(p, "."))
+        abi::fail(p->loc, "cannot mix named and positional initializers", nullptr);
+    *loc = p->loc;
+    abi::module_identifier(p, name);
+    if (is(c, ".") || is(c, "["))
+        abi::fail(*loc, "nested field designators require separate brace lists", name);
+    const Member *member = record->find_member(name);
+    if (!member) {
+        char detail[2 * types::NAME_SIZE + 1];
+        abi::strcpy(detail, host_local_tag(record));
+        abi::strcat(detail, ".");
+        abi::strcat(detail, name);
+        abi::fail(*loc, "unknown named initializer field", detail);
+    }
+    if (member->method >= 0)
+        abi::fail(*loc, "named initializer requires a data field", name);
+    unsigned index = (unsigned)(member - record->members);
+    types::uint64_t bit = 1ULL << index;
+    if (*seen & bit)
+        abi::fail(*loc, "duplicate named initializer field", name);
+    if (record->is_union && *seen)
+        abi::fail(*loc, "union initializer can name only one field", name);
+    if (index < next)
+        abi::fail(*loc, "named fields must follow declaration order", name);
+    *seen |= bit;
+    abi::expect(p, "=");
+    return index;
+}
+
+static void clear_initialized_union_tail(Frontend *c, Expr dest, const Record *record, unsigned size,
+                                         source::Location loc)
+{
+    /* Evaluate and store the selected field before touching other bytes. */
+    unsigned alignment = record->alignment;
+    while (size % alignment)
+        alignment /= 2;
+    dest.value = pointer_add(c, dest.value, integer(loc, size), loc);
+    clear_object(c, dest, record->size - size, alignment, loc);
+    if (c->host_c)
+        c->module->managed_host_view = 1;
+}
+
+static void initialize_omitted_fields(Frontend *c, Expr dest, const Record *record, unsigned first,
+                                      unsigned end, source::Location loc)
+{
+    for (; first < end; ++first) {
+        const Member *member = &record->members[first];
+        if (member->method >= 0)
+            continue;
+        Expr field = field_object(c, dest, member, loc);
+        initialize_zero(c, field, loc);
+        initialize_fixed_heap_member(c, field, member, loc);
+    }
+}
+
+static void initialize_named_fields(Frontend *c, Expr dest, Record *record, source::Location loc)
+{
+    unsigned next = 0;
+    types::uint64_t seen = 0;
+    types::Parser *p = c->p;
+    do {
+        source::Location field_loc;
+        unsigned index = initializer_field(c, record, next, &seen, &field_loc);
+        const Member *member = &record->members[index];
+        if (!next && !index && integer_type(c, member->type) && zero_list(p)) {
+            initialize_zero(c, dest, loc);
+            initialize_fixed_heap_fields(c, dest, loc);
+            return;
+        }
+        if (!record->is_union)
+            initialize_omitted_fields(c, dest, record, next, index, loc);
+        Expr field = field_object(c, dest, member, loc);
+        if (member->default_heap_count)
+            reject_empty_fixed_heap_initializer(p, member, field_loc);
+        initialize(c, field, 1, field_loc);
+        next = index + 1;
+    } while (abi::take(p, ",") && !is(c, "}"));
+    abi::expect(p, "}");
+    if (record->is_union) {
+        unsigned alignment, size = layout(c, record->members[next - 1].type, &alignment, loc);
+        if (size < record->size)
+            clear_initialized_union_tail(c, dest, record, size, loc);
+    } else {
+        initialize_omitted_fields(c, dest, record, next, record->count, loc);
+    }
+}
+
+static void global_named_fields(Frontend *c, Record *record, types::Global *object, unsigned char *bytes)
+{
+    unsigned next = 0;
+    types::uint64_t seen = 0;
+    do {
+        source::Location loc;
+        unsigned index = initializer_field(c, record, next, &seen, &loc);
+        const Member *member = &record->members[index];
+        global_init(c, member->type, object, bytes + member->offset, loc);
+        next = index + 1;
+    } while (abi::take(c->p, ",") && !is(c, "}"));
+    abi::expect(c->p, "}");
+}
