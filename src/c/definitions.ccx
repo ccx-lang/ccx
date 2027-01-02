@@ -8,6 +8,8 @@ static void definition(Frontend *c, unsigned id, const Declarator *decl, unsigne
         abi::fail(loc, "duplicate C function definition", f->name);
     c->reference_origin = origin;
     c->fn = f;
+    if (c->host_c)
+        c->function.host_local_base = scope + 1;
     c->function.id = id;
     c->trace.cold_function = f;
     c->trace.has_cold_trap = 0;
@@ -93,6 +95,7 @@ static void definition(Frontend *c, unsigned id, const Declarator *decl, unsigne
     c->function.temporaries.count = 0;
     c->trace.cold_function = nullptr;
     c->trace.has_cold_trap = 0;
+    c->function.host_local_base = 0;
     c->reference_origin = previous_origin;
 }
 
@@ -548,6 +551,8 @@ static void impl_block(Frontend *c)
         if (c->host_c) {
             types::HostEdit *prototype = host_edit(c, start, start);
             prototype->signature = source.signature.token_start;
+            prototype->signature_line = source.signature.loc.line;
+            prototype->signature_column = source.signature.loc.column;
             prototype->body = p->token_start;
             prototype->function = method->id + 1;
             host_impl_signature(c, method, &source, (unsigned)index);

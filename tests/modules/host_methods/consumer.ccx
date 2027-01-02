@@ -2,6 +2,15 @@ module tests.host_methods.consumer;
 import tests.host_methods.first as first;
 import runtime.text_builder as second;
 
+typedef unsigned char Count;
+enum Mode { CAPACITY = 9, FLOOR = 2 };
+
+static int SIZE(void) { return 2; }
+
+static int from_parameter(int SIZE) { return first::SIZE * SIZE; }
+
+static int from_local(void);
+
 static const int step[2] = {2, 5};
 
 static int add(int value)
@@ -16,7 +25,21 @@ extern "C" int imported_methods(void)
         ::Counter original = {16, {0}};
     const struct second::Counter other = {10, 9, {1}};
     struct first::Span span = {0};
+    struct second::Box box = {0};
     struct second::TextBuilder builder = {3};
+    first::Count left = 7;
+    second::Count right = 3;
+    Count own = 9;
+    enum first::Mode first_mode = first::SIZE;
+    enum second::Mode second_mode = second::SIZE;
+    enum Mode mode = CAPACITY;
+    if (sizeof(left) != sizeof(int) || sizeof(right) != sizeof(long) || sizeof(own) != 1 ||
+        first_mode != left || second_mode != right || mode != own ||
+        first::FLOOR != -2 || FLOOR != 2 || second::INDIRECT != 6)
+        return 1;
+    if (from_local() != 71 || from_parameter(2) != 14 || SIZE() != 2 ||
+        sizeof(span.other) != 3 || sizeof(box.pad) != 4)
+        return 1;
     if (sizeof(span.pad) != 2 || builder.append_unsigned(4) != 7)
         return 1;
     if (empty.get() != 0 || original.next(4).twice() != 42)

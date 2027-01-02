@@ -1,4 +1,10 @@
 module runtime.text_builder;
+import tests.host_methods.extra as extra;
+
+export typedef extra::Count Count;
+export enum Mode { SIZE = 3, INDIRECT = extra::SIZE + 1 };
+enum { CAPACITY = 4 };
+static struct extra::Shape offset = {0};
 
 const int step[2] = {2, 3};
 extern int add(int value);
@@ -12,10 +18,15 @@ struct Hidden { int extra; };
 struct Counter { int left, right; struct Hidden hidden; };
 
 impl Counter {
-    int get(void) const { return add(self->left + self->right + self->hidden.extra); }
+    int get(void) const { return add(self->left + self->right + self->hidden.extra + offset.read()); }
 }
 
-export struct Box { struct Counter counter; };
+export struct Box {
+    struct Counter counter;
+    enum extra::Mode mode;
+    Count total;
+    char pad[CAPACITY];
+};
 export struct Counter;
 
 export struct TextBuilder { unsigned length; };

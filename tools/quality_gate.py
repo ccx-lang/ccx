@@ -831,8 +831,10 @@ def fuzz(clang, cli, host_view, report, runs):
     artifacts = report / "artifacts"
     corpus.mkdir()
     artifacts.mkdir()
+    declarations = (report / "ccx-abi.h.deps.h").read_bytes()
+    abi_flags = ["-DCCX_FUZZ_NAMESPACED_ABI"] if b"} __ccx_c_name_ccx_dmodule_dccx_dtypes_dTarget;" in declarations else []
     build(clang, [ROOT / "tests/quality/fuzz.c", BYTE_MODULE, *CORE],
-          binary, [*host_view, "-O1", "-g", "-fsanitize=fuzzer,address,undefined",
+          binary, [*host_view, *abi_flags, "-O1", "-g", "-fsanitize=fuzzer,address,undefined",
                    "-fno-sanitize-recover=all"], log)
     seed = report / "seed.o"
     env = {**os.environ, "LLVM_PROFILE_FILE": str(report / "seed.profraw")}

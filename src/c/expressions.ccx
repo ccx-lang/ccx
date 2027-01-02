@@ -53,6 +53,8 @@ static Expr primary(Frontend *c)
             }
             if (entry->global_index >= 0)
                 return global_expr(c, (unsigned)entry->global_index, loc);
+            if (!object.lvalue && c->host_c)
+                host_file_name(c, imported, entry, loc);
             if (!imported && kind(c, object.type) == C_RECORD && object.lvalue != HEAP_ELEMENT)
                 object.borrow_root = (unsigned)(entry - c->locals) + 1;
             if (c->function.heap && !imported && object.lvalue == LVALUE && heap_tracking(c) &&

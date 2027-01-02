@@ -40,6 +40,65 @@ static void host_edit_tag(Frontend *c, types::HostEdit *edit, unsigned record)
     abi::strcat(edit->text, host_local_tag(c->records.items[record]));
 }
 
+/* Remove the qualifier tokens individually to keep intervening comments and lines. */
+static const char *host_unqualify(Frontend *c, const char *start)
+{
+    types::Parser name = *c->p;
+    name.cursor = start;
+    abi::next(&name);
+    host_edit(c, start, start + name.token_size);
+    abi::next(&name);
+    host_edit(c, name.token_start, name.token_start + name.token_size);
+    abi::expect(&name, "::");
+    return name.token_start;
+}
+
+static void host_scoped_name(Frontend *c, const char *start, const types::SourceModule *imported,
+                             const char *id, int tag, source::Location loc)
+{
+    char symbol[types::NAME_SIZE];
+    scoped_symbol(symbol, imported ? imported : c->unit, id, loc);
+    if (imported)
+        start = host_unqualify(c, start);
+    types::HostEdit *edit = host_edit(c, start, start + abi::strlen(id));
+    host_c_identifier(edit->text, tag ? "__ccx_c_tag_" : "__ccx_c_name_", symbol);
+    c->unit->host_name_edits = 1;
+}
+
+/* The parser is on the token after the name. Recover the original position
+   only for a projected reference. Module parsers count byte columns in their
+   source file or part. */
+static const char *host_name_token(Frontend *c, source::Location loc)
+{
+    const types::Parser *p = c->p;
+    if (p->loc.line == loc.line)
+        return p->token_start - (p->loc.column - loc.column);
+
+    const types::SourceModule *file = c->unit;
+    while (file && file->path != loc.path)
+        file = file->next_part;
+    if (!file)
+        abi::fail(loc, "cannot locate source for host C projection", nullptr);
+    const char *start = p->token_start - (p->loc.column - 1);
+    for (unsigned line = p->loc.line; line > loc.line; --line) {
+        --start;
+        while (start > file->text && start[-1] != '\n')
+            --start;
+    }
+    return start + (loc.column - 1);
+}
+
+static void host_file_name(Frontend *c, const types::SourceModule *imported, const Local *entry,
+                           source::Location loc)
+{
+    unsigned local_base = c->function.host_local_base;
+    if (imported && imported->kind != types::MODULE_SOURCE)
+        return;
+    if (!imported && local_base && entry >= c->locals + local_base - 1)
+        return;
+    host_scoped_name(c, host_name_token(c, loc), imported, entry->name, 0, loc);
+}
+
 static void host_record_reference(Frontend *c, unsigned record, const char *start, int imported)
 {
     const Record *layout = c->records.items[record];
@@ -49,14 +108,7 @@ static void host_record_reference(Frontend *c, unsigned record, const char *star
     if (imported) {
         if (!host_namespaced_tag(layout))
             return;
-        types::Parser name = *c->p;
-        name.cursor = start;
-        abi::next(&name);
-        host_edit(c, start, start + name.token_size);
-        abi::next(&name);
-        host_edit(c, name.token_start, name.token_start + name.token_size);
-        abi::expect(&name, "::");
-        start = name.token_start;
+        start = host_unqualify(c, start);
     }
     types::HostEdit *edit = host_edit(c, start, start + abi::strlen(tag));
     edit->flags = types::HOST_EDIT_TAG_REFERENCE;
@@ -202,7 +254,7 @@ static void host_finish_method_edits(const Frontend *c, types::SourceModule *uni
         unit->defines_non_method_symbols = 1;
     for (unsigned i = 0; i < unit->host_edit_count; ++i) {
         types::HostEdit *edit = &unit->host_edits[i];
-        if (!unit->host_namespaced_tags &&
+        if (!unit->host_namespaced_tags && !(edit->flags & types::HOST_EDIT_MEMBER_ASSERTION) &&
             (edit->flags & (types::HOST_EDIT_ORDINARY | types::HOST_EDIT_DEPENDENCY_ONLY)))
             edit->flags |= types::HOST_EDIT_SKIP;
         if (edit->record) {

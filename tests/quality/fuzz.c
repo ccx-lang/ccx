@@ -11,6 +11,19 @@
 #undef uint64_t
 #undef int64_t
 
+/* Keep the fixture's type names when the host view qualifies file-scope names. */
+#ifdef CCX_FUZZ_NAMESPACED_ABI
+#define CCX_TYPES_NAME(name) __ccx_c_name_ccx_dmodule_dccx_dtypes_d##name
+typedef CCX_TYPES_NAME(Target) Target;
+typedef CCX_TYPES_NAME(Module) Module;
+typedef CCX_TYPES_NAME(Code) Code;
+typedef CCX_TYPES_NAME(Parser) Parser;
+typedef CCX_TYPES_NAME(uint64_ut) ccx_uint64_t;
+typedef __ccx_c_name_ccx_dmodule_dccx_dlocation_dLocation Location;
+#define OPT_NONE CCX_TYPES_NAME(OPT_uNONE)
+#define OPT_BASIC CCX_TYPES_NAME(OPT_uBASIC)
+#endif
+
 /* Include fortified string macros after the projected function declarations. */
 #include <string.h>
 
