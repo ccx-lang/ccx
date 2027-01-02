@@ -207,6 +207,7 @@ grep -q 'module does not export identifier: legacy_transform' "$tmp/error"
 test ! -e "$tmp/rejected"
 "$ccx" build tests/modules/bytes_target.ccx -o "$tmp/modules_bytes"
 "$ccx" build tests/modules/text_builder_example.build -o "$tmp/text_builder_example"
+"$ccx" build tests/modules/name_table_example.build -o "$tmp/name_table_example"
 "$ccx" build tests/modules/bytes_host.ccx --emit=host-c -o "$tmp/bytes_host.c"
 grep -q '^#line 5 "runtime/bytes.ccx"$' "$tmp/bytes_host.c"
 grep -q '^extern     void \*ccx_runtime_memmove' "$tmp/bytes_host.c"
@@ -2106,6 +2107,7 @@ for profile in aarch64-linux-lp64 x86-64-linux-lp64; do
     "$ccx" build tests/modules/abi_build.ccx --target-file="targets/$profile.target" -o "$tmp/${arch}_modules_abi"
     "$ccx" build tests/modules/bytes_target.ccx --target-file="targets/$profile.target" -o "$tmp/${arch}_modules_bytes"
     "$ccx" build tests/modules/text_builder_example.build --target-file="targets/$profile.target" -o "$tmp/${arch}_text_builder_example"
+    "$ccx" build tests/modules/name_table_example.build --target-file="targets/$profile.target" -o "$tmp/${arch}_name_table_example"
     "$ccx" build tests/modules/impl_host_build.ccx --target-file="targets/$profile.target" -o "$tmp/${arch}_impl_host"
     "$ccx" build tests/modules/layout_build.ccx --target-file="targets/$profile.target" -o "$tmp/${arch}_layout"
     "$ccx" --target="$profile" --emit=exe tests/language/aggregate_views.ccx -o "$tmp/${arch}_aggregate_views"
@@ -2392,6 +2394,7 @@ if find_linux_runner riscv64; then
     run_target "$tmp/modules_abi"
     run_target "$tmp/modules_bytes"
     run_target "$tmp/text_builder_example"
+    run_target "$tmp/name_table_example"
     run_target "$tmp/goto"
     run_target "$tmp/block_static"
     run_target "$tmp/block_static_from_ir"
@@ -2420,7 +2423,7 @@ for machine in aarch64 x86_64; do
         run_source_trap "$native_profile" "$trap_signal" ${runner:+"$runner"}
         run_managed_heap "$native_profile"
         run_union_initializers "$native_profile" ${runner:+"$runner"}
-        for fixture in $ir_execution_fixtures members members_from_ir bitwise boolean nullptr static_assertions integer_widths layout_c11 unions volatile memory_alignment modules modules_platform modules_abi modules_bytes text_builder_example impl_host layout aggregate_views runtime_bootstrap goto aggregate main_args manifest linked string_initializers empty_initializers constant_expressions; do
+        for fixture in $ir_execution_fixtures members members_from_ir bitwise boolean nullptr static_assertions integer_widths layout_c11 unions volatile memory_alignment modules modules_platform modules_abi modules_bytes text_builder_example name_table_example impl_host layout aggregate_views runtime_bootstrap goto aggregate main_args manifest linked string_initializers empty_initializers constant_expressions; do
             run_target "$tmp/${arch}_$fixture"
         done
         if [ "$arch" = x86 ]; then

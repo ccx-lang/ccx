@@ -527,7 +527,7 @@ Windows x64 的 `-g` 对上述四种链接入口生效。`-o program.exe` 同时
 
 PDB 使用 MSF 7 容器，记录参与链接的 COFF 函数定义及其最终节内地址。内部函数沿用 COFF 中的链接名，外部 C 对象的函数与 CCX 函数使用同一个名称索引和地址索引。当前提供函数级符号，源码行列用 `--meta-map` 导出，类型和局部变量没有写入 PDB。[PE 与 PDB 接合](../../src/pdb/pe.ccx) · [PDB 写出](../../src/pdb.ccx) · [数据流格式](https://llvm.org/docs/PDB/index.html)
 
-内置链接器接收包含普通代码、数据、BSS 和展开记录的 AMD64 COFF 对象，支持强符号及 `REL32`、`REL32_1` 至 `REL32_5`、`ADDR64` 和 `ADDR32NB` 重定位。同一输出节内按带 `$` 的输入节名排序，同名按输入顺序合并。链接时丢弃 CodeView 和 DWARF 调试节。当前对 COMDAT 节报出独立诊断，COMDAT 选择、TLS、弱符号和归档留待后续扩展。`tests/pe.sh` 检查 PE 结构、跨对象链接和失败诊断。GitHub Actions 在 Linux 上构建四个回归程序，再由 Windows x64 runner 检查退出码。[PE/COFF 格式](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#grouped-sections-object-only) · [PE 回归脚本](../../tests/pe.sh) · [CI 工作流](../../.github/workflows/ci.yml)
+内置链接器接收包含普通代码、数据、BSS 和展开记录的 AMD64 COFF 对象，支持强符号及 `REL32`、`REL32_1` 至 `REL32_5`、`ADDR64` 和 `ADDR32NB` 重定位。全局符号登记在 [名称表](../reference/name-table.md) 中，表借用各输入的符号记录，并在它们之前释放。同一输出节内按带 `$` 的输入节名排序，同名按输入顺序合并。链接时丢弃 CodeView 和 DWARF 调试节。当前对 COMDAT 节报出独立诊断，COMDAT 选择、TLS、弱符号和归档留待后续扩展。`tests/pe.sh` 检查 PE 结构、跨对象链接和失败诊断。GitHub Actions 在 Linux 上构建四个回归程序，再由 Windows x64 runner 检查退出码。[PE/COFF 格式](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#grouped-sections-object-only) · [PE 回归脚本](../../tests/pe.sh) · [CI 工作流](../../.github/workflows/ci.yml)
 
 Windows 原生套件核对导入描述符、ILT、IAT、入口和跳转桩字节、PE32+ 可选头及分组和页面边界。COFF 和 PE 全套变异门禁当前要求至少 81% 检出率，所有变异体都必须到达。PE 映像布局和写出函数另设 95% 门槛。八个已核实的等价存活项包括以下三种情况。
 
@@ -827,7 +827,7 @@ python3 tools/coverage.py build/bytes.map build/test/run-XXXXXX/result-*.profile
 
 ## 开发门禁
 
-`ccx build MANIFEST --emit=host-c -o FILE` 提供开发验证使用的标准 C 输出。支持使用 C 链接声明的实现模块，以及它导入的声明接口、带 `impl` 方法的模块和目标常量。清单用 `entry` 选择要生成定义的模块，构建器在 C 输出旁生成 `.deps.h`，供宿主编译器读取依赖中的声明。构建先用模块前端检查源码，再生成带源码位置的 C。宿主 `make` 从固定历史版本构建开发用 C 输出工具，生成字节操作、编译器前端、目标描述、IR、机器码、ELF、构建驱动和命令行入口等模块的宿主 C。字节操作模块只导入目标常量，版本模块没有导入，其余模块从共享模块导入类型和 C ABI 声明。`runtime/bytes.ccx` 须使用该固定版本支持的语法。门禁也用本次构建出的编译器投影字节操作模块，供字节操作回归、LLVM 覆盖率、模糊测试和源码变异使用。目标运行回归直接编译同一个模块。宿主种子链中的 `132873d` 引入了 `#attr[noreturn]`，用于投影采用该写法的 ABI、编译器和宿主运行时源码。`6c8eac7` 引入了 `nullptr`，用于投影改用它表示空指针的编译器和运行时源码。宿主种子链中的 `66abf00` 支持投影导入带方法的模块，用于构建依赖 `runtime.text_builder` 的编译器模块。仅提供源码快照的开发环境可通过 `HOST_VIEW_CCX` 指定支持上述语法的宿主工具。自举清单直接链接文本构建器，宿主测试、覆盖率和模糊测试编译它的 C 投影。[字节操作模块](../../runtime/bytes.ccx) · [文本构建器](../reference/text-builder.md)
+`ccx build MANIFEST --emit=host-c -o FILE` 提供开发验证使用的标准 C 输出。支持使用 C 链接声明的实现模块，以及它导入的声明接口、带 `impl` 方法的模块和目标常量。清单用 `entry` 选择要生成定义的模块，构建器在 C 输出旁生成 `.deps.h`，供宿主编译器读取依赖中的声明。构建先用模块前端检查源码，再生成带源码位置的 C。宿主 `make` 从固定历史版本构建开发用 C 输出工具，生成字节操作、编译器前端、目标描述、IR、机器码、ELF、构建驱动和命令行入口等模块的宿主 C。字节操作模块只导入目标常量，版本模块没有导入，其余模块从共享模块导入类型和 C ABI 声明。`runtime/bytes.ccx` 须使用该固定版本支持的语法。门禁也用本次构建出的编译器投影字节操作模块，供字节操作回归、LLVM 覆盖率、模糊测试和源码变异使用。目标运行回归直接编译同一个模块。宿主种子链中的 `132873d` 引入了 `#attr[noreturn]`，用于投影采用该写法的 ABI、编译器和宿主运行时源码。`6c8eac7` 引入了 `nullptr`，用于投影改用它表示空指针的编译器和运行时源码。宿主种子链中的 `66abf00` 支持投影导入带方法的模块，用于构建依赖 `runtime.text_builder` 和 `runtime.name_table` 的编译器模块。仅提供源码快照的开发环境可通过 `HOST_VIEW_CCX` 指定支持上述语法的宿主工具。自举清单直接链接两个模块，宿主测试、覆盖率和模糊测试编译它们的 C 投影。[字节操作模块](../../runtime/bytes.ccx) · [文本构建器](../reference/text-builder.md) · [名称表](../reference/name-table.md)
 
 前端用独立的内部类型检查 `nullptr`，在 IR 中将它表示为指针类型的零值。源码形式的宿主 C 投影将它写成 `((void *)0)`，与其他投影一样按 C11 编译，注释、字符串和同名前缀的标识符保持原样。只有字面量本身具有这一内部类型，条件和逗号表达式不能产生它，所以投影中的 `((void *)0)` 始终是 C 的空指针常量，可以直接转换为函数指针。前端在每个表达式上记录整型常量表达式的限制。用 `nullptr` 的值计算出的整数，以及逗号或赋值表达式的整数结果，即使折叠为零，也不能用于任何要求空指针常量的位置。模块接口继续使用声明中的普通指针类型。
 

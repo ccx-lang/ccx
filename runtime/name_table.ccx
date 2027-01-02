@@ -1,0 +1,112 @@
+module runtime.name_table;
+
+extern "C" void *memset(void *bytes, int value, unsigned long size);
+extern "C" int strcmp(const char *left, const char *right);
+
+export struct NameEntry {
+    const char *name;
+    const void *value;
+};
+
+/* Start empty with a resize callback, or borrow zeroed entries without one.
+   Names and address values borrow storage from the caller. */
+export struct NameTable {
+    struct NameEntry *entries;
+    unsigned size, capacity;
+    void *(*resize)(void *old, unsigned long bytes);
+};
+
+static unsigned hash(unsigned seed, const char *name)
+{
+    for (; *name; ++name)
+        seed = (seed ^ (unsigned char)*name) * 16777619U;
+    return seed;
+}
+
+/* Return capacity for a missing name when there are no empty slots. */
+static unsigned name_slot(const struct NameEntry *entries, unsigned capacity,
+                          unsigned code, const char *name)
+{
+    if (!capacity)
+        return 0;
+    unsigned mask = capacity - 1;
+    unsigned slot = capacity & mask ? code % capacity : code & mask;
+    for (unsigned left = capacity; left; --left) {
+        const char *stored = entries[slot].name;
+        if (!stored || !strcmp(stored, name))
+            return slot;
+        if (++slot == capacity)
+            slot = 0;
+    }
+    return capacity;
+}
+
+static bool grow(struct NameTable *table)
+{
+    if (table->capacity > ~0U / 2)
+        return false;
+    unsigned capacity = table->capacity ? table->capacity * 2 : 16;
+    if ((unsigned long)capacity > ~0UL / sizeof *table->entries)
+        return false;
+    unsigned long bytes = (unsigned long)capacity * sizeof *table->entries;
+    struct NameEntry *entries = table->resize(nullptr, bytes);
+    if (!entries)
+        return false;
+    memset(entries, 0, bytes);
+    for (unsigned i = 0; i < table->capacity; ++i) {
+        const struct NameEntry *entry = &table->entries[i];
+        if (entry->name) {
+            unsigned code = hash(2166136261U, entry->name);
+            unsigned slot = name_slot(entries, capacity, code, entry->name);
+            entries[slot] = *entry;
+        }
+    }
+    if (table->entries)
+        table->resize(table->entries, 0);
+    table->entries = entries;
+    table->capacity = capacity;
+    return true;
+}
+
+impl NameTable {
+    const struct NameEntry *find(const char *name) const
+    {
+        if (!name || !self->size)
+            return nullptr;
+        unsigned slot = name_slot(self->entries, self->capacity, hash(2166136261U, name), name);
+        if (slot == self->capacity || !self->entries[slot].name)
+            return nullptr;
+        return &self->entries[slot];
+    }
+
+    bool put(const char *name, const void *value)
+    {
+        if (!name || (self->capacity && !self->entries))
+            return false;
+        unsigned code = hash(2166136261U, name);
+        unsigned slot = name_slot(self->entries, self->capacity, code, name);
+        if (slot < self->capacity && self->entries[slot].name) {
+            self->entries[slot].value = value;
+            return true;
+        }
+        if (self->resize && self->size >= self->capacity / 2) {
+            if (!grow(self))
+                return false;
+            slot = name_slot(self->entries, self->capacity, code, name);
+        }
+        if (slot == self->capacity)
+            return false;
+        self->entries[slot] = (struct NameEntry){name, value};
+        ++self->size;
+        return true;
+    }
+
+    void release(void)
+    {
+        if (self->resize && self->entries)
+            self->resize(self->entries, 0);
+        self->entries = nullptr;
+        self->size = 0;
+        self->capacity = 0;
+    }
+}
