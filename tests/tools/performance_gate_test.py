@@ -1766,19 +1766,21 @@ class GateTest(unittest.TestCase):
                 self.assertEqual(timing.calls, [])
 
     def test_one_different_candidate_layout_still_compares_history(self):
-        self.workspace.same_candidate = range(LAYOUTS - 1)
         self.workspace.best = {"vm": "best"}
-        timing = Timing(slower={("best", "vm"): -.03}, noise=0)
-        code, report = self.run_gate(timing, "--case", "vm")
-        self.assertEqual((code, report["verdict"]), (1, "slower"))
-        images = report["digests"]["images"]
-        self.assertEqual([layout for layout, pair in enumerate(zip(images["base"], images["candidate"]))
-                          if pair[0] != pair[1]], [LAYOUTS - 1])
-        self.assertEqual(report["cases"][0]["status"], "neutral")
-        [comparison] = report["history"]["comparisons"]
-        [case] = comparison["cases"]
-        self.assertEqual((case["first"]["status"], case["status"]), ("slower", "slower"))
-        self.assertEqual(timing.calls.count(("best", "vm")), 2 * ROUNDS * LAYOUTS)
+        for changed_layout in (0, LAYOUTS - 1):
+            with self.subTest(changed_layout=changed_layout):
+                self.workspace.same_candidate = set(range(LAYOUTS)) - {changed_layout}
+                timing = Timing(slower={("best", "vm"): -.03}, noise=0)
+                code, report = self.run_gate(timing, "--case", "vm")
+                self.assertEqual((code, report["verdict"]), (1, "slower"))
+                images = report["digests"]["images"]
+                self.assertEqual([layout for layout, pair in enumerate(zip(images["base"], images["candidate"]))
+                                  if pair[0] != pair[1]], [changed_layout])
+                self.assertEqual(report["cases"][0]["status"], "neutral")
+                [comparison] = report["history"]["comparisons"]
+                [case] = comparison["cases"]
+                self.assertEqual((case["first"]["status"], case["status"]), ("slower", "slower"))
+                self.assertEqual(timing.calls.count(("best", "vm")), 2 * ROUNDS * LAYOUTS)
 
     def test_identical_history_cannot_report_a_slowdown(self):
         self.workspace.best = {"vm": "best"}

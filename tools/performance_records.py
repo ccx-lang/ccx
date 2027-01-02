@@ -33,6 +33,7 @@ SHA256 = re.compile(r"[0-9a-f]{64}")
 ABSOLUTE = re.compile(r"^/|^[A-Za-z]:\\|/Users/|/home/")
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 SEPARATE = "workload or gate changes need a separate branch from code changes"
+HISTORY_REQUIRED = "record lacks the historical comparison; run make performance without --skip-history"
 # The title of a perf commit, which claims a gain whatever its branch.
 PERF_TITLE = re.compile(r"perf(\([^)]*\))?!?:")
 UNRELATED = "shares no history with origin/main; run git fetch --unshallow origin, or git fetch origin main"
@@ -195,7 +196,23 @@ def changes(parent, new, repo=None):
 
 
 def check_change(parent, new, branch, *, staged, require_history, repo=None, amended=None):
-    """Problems of the change from PARENT to NEW (a commit, or the staged tree when STAGED).
+    """Problems of the change from PARENT to NEW, including history when required."""
+    errors, record = _check_change(parent, new, branch, staged=staged, repo=repo, amended=amended)
+    if require_history and _changes_products(record) and record["history"]["skipped"]:
+        label = "staged change" if staged else new[:12]
+        errors.append(f"{label}: {HISTORY_REQUIRED}")
+    return errors
+
+
+def _changes_products(record):
+    if record is None:
+        return False
+    settings = record["settings"]
+    return not isinstance(settings, dict) or settings.get("identical_images") is not True
+
+
+def _check_change(parent, new, branch, *, staged, repo=None, amended=None):
+    """Return problems and the selected record of NEW (a commit, or the staged tree).
 
     AMENDED is PARENT's own parent: a staged change may be an amend of PARENT, so a record measured
     against AMENDED is accepted as well. The pushed commit is checked against its real parent."""
@@ -226,7 +243,7 @@ def check_change(parent, new, branch, *, staged, require_history, repo=None, ame
         # A size-opt/ branch keeps local backups, so its commits pass with any passing verdict.
         allowed = PASSING
     if not code or allowed is None:
-        return errors
+        return errors, None
     base_trees = {measured_tree(parent, repo=repo) if parent else EMPTY_TREE}
     if amended:
         base_trees.add(measured_tree(amended, repo=repo))
@@ -236,7 +253,7 @@ def check_change(parent, new, branch, *, staged, require_history, repo=None, ame
     if not matching:
         errors.append(f"{label}: no performance record for this change; run make performance and commit the "
                       f"record with it")
-        return errors
+        return errors, None
     record = max(matching, key=lambda item: item["time"])
     for attempt in record["attempts"]:
         path = attempt.get("record") if isinstance(attempt, dict) else None
@@ -252,10 +269,7 @@ def check_change(parent, new, branch, *, staged, require_history, repo=None, ame
         # A staged change has no message yet, so the pre-push hook and CI check the commit type.
         errors.append(f"{label}: verdict {record['verdict']} may not be committed as a perf change; "
                       f"allowed: {', '.join(sorted(GAINS))}")
-    if require_history and record["history"]["skipped"]:
-        errors.append(f"{label}: head record lacks the historical comparison; run make performance without "
-                      f"--skip-history")
-    return errors
+    return errors, record
 
 
 def check_range(base, head, branch, repo=None):
@@ -273,10 +287,17 @@ def check_range(base, head, branch, repo=None):
         return [f"{branch}: the branch has merge commits; rebase onto origin/main"]
     commits = git("rev-list", "--reverse", f"{base}..{head}", repo=repo).split()
     errors = []
+    last_product_change = None
     for commit in commits:
         parents = git("rev-list", "--parents", "-n", "1", commit, repo=repo).split()[1:]
-        errors += check_change(parents[0] if parents else None, commit, branch, staged=False,
-                               require_history=commit == commits[-1], repo=repo)
+        problems, record = _check_change(parents[0] if parents else None, commit, branch, staged=False, repo=repo)
+        errors += problems
+        if _changes_products(record):
+            last_product_change = commit, record
+    if last_product_change is not None:
+        commit, record = last_product_change
+        if record["history"]["skipped"]:
+            errors.append(f"{commit[:12]}: {HISTORY_REQUIRED}")
     try:
         fork = git("merge-base", base, head, repo=repo)
     except subprocess.CalledProcessError:

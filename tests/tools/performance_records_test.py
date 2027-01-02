@@ -15,7 +15,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 from performance_build import FROZEN_REVISION
-from performance_records import (check_change, check_range, gate_paths, history_best, measured_tree,
+from performance_records import (check_change, check_push, check_range, gate_paths, history_best, measured_tree,
                                  record_name, validate_record, write_record)
 
 
@@ -155,6 +155,67 @@ class RecordTest(unittest.TestCase):
             self.assertEqual(path.parent, Path(folder) / "performance" / "records")
             self.assertEqual(path.name, "20261219T000000Z-cccccccccccc.json")
             self.assertEqual(json.loads(path.read_text()), sample_record())
+
+
+class BranchHistoryTest(Repository):
+    def setUp(self):
+        super().setUp()
+        self.base = self.commit({"src/a.ccx": "original"})
+        self.branch = "fix/history"
+        self.git("update-ref", "refs/remotes/origin/main", self.base)
+        self.git("switch", "-q", "-c", self.branch)
+
+    def code_commit(self, text, *, identical_images, skip_history):
+        parent = self.git("rev-parse", "HEAD")
+        (self.repo / "src/a.ccx").write_text(text)
+        self.git("add", "src/a.ccx")
+        record = sample_record(verdict="neutral", exit_code=3, branch=self.branch,
+                               base={"commit": parent, "tree": measured_tree(parent, repo=self.repo)},
+                               candidate={"tree": measured_tree(self.git("write-tree"), repo=self.repo)})
+        if identical_images is not None:
+            record["settings"]["identical_images"] = identical_images
+        record["history"]["skipped"] = skip_history
+        write_record(record, self.repo)
+        return self.commit({})
+
+    def assert_branch_history(self, head, missing=None):
+        errors = check_range(self.base, head, self.branch, repo=self.repo)
+        ref = f"refs/heads/{self.branch}"
+        self.assertEqual(check_push([f"{ref} {head} {ref} {'0' * 40}"], repo=self.repo), errors)
+        if missing is None:
+            self.assertEqual(errors, [])
+        else:
+            self.assertEqual(len(errors), 1, errors)
+            [error] = errors
+            self.assertTrue(error.startswith(f"{missing[:12]}:"), error)
+            self.assertIn("lacks the historical comparison", error)
+
+    def test_unchanged_tail_does_not_supply_missing_history(self):
+        first = self.code_commit("changed", identical_images=False, skip_history=True)
+        head = self.code_commit("same product", identical_images=True, skip_history=False)
+        self.assert_branch_history(head, missing=first)
+
+    def test_test_only_tail_does_not_supply_missing_history(self):
+        first = self.code_commit("changed", identical_images=None, skip_history=True)
+        head = self.commit({"tests/extra.ccx": "new test"})
+        self.assert_branch_history(head, missing=first)
+
+    def test_unchanged_and_test_only_tails_use_prior_history(self):
+        self.code_commit("changed", identical_images=False, skip_history=False)
+        head = self.code_commit("same product", identical_images=True, skip_history=True)
+        self.assert_branch_history(head)
+        head = self.commit({"tests/extra.ccx": "new test"})
+        self.assert_branch_history(head)
+
+    def test_last_changed_products_supply_history(self):
+        self.code_commit("first change", identical_images=False, skip_history=True)
+        head = self.code_commit("last change", identical_images=False, skip_history=False)
+        self.assert_branch_history(head)
+
+    def test_branch_with_only_unchanged_products_can_skip_history(self):
+        self.code_commit("first unchanged product", identical_images=True, skip_history=True)
+        head = self.code_commit("last unchanged product", identical_images=True, skip_history=True)
+        self.assert_branch_history(head)
 
 
 class HistoryTest(Repository):
