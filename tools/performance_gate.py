@@ -643,6 +643,14 @@ def host_info():
     return {"platform": platform.platform(), "machine": platform.machine(), "model": model}
 
 
+def sync_directory(directory):
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def new_run(cache):
     cache.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -650,14 +658,25 @@ def new_run(cache):
         run = cache / f"run-{stamp}-{number:03d}"
         try:
             run.mkdir()
-            return run
         except FileExistsError:
             continue
+        sync_directory(cache)
+        return run
     raise OSError(f"no free run directory in {cache}")
 
 
+def write_report(path, report):
+    # A run owns this directory. Readers only open report.json, which is replaced after the write.
+    temporary = path.with_suffix(".json.tmp")
+    temporary.write_text(json.dumps(report, indent=1) + "\n")
+    with temporary.open("r+b") as stream:
+        os.fsync(stream.fileno())
+    temporary.replace(path)
+    sync_directory(path.parent)
+
+
 def earlier_attempts(cache, run, base_tree, candidate_tree):
-    """Earlier runs in CACHE that measured the same base and candidate trees as RUN, oldest first."""
+    """Reports for other runs with the same trees, ordered by run directory name."""
     attempts = []
     for path in sorted(Path(cache).glob("run-*/report.json")):
         if path.parent == run:
@@ -856,15 +875,19 @@ def gate(args, workspace, measure, run, report, log):
         if workspace.measured("HEAD") == candidate_tree:
             base = "HEAD^"
     base_tree = workspace.measured(base)
+    report["base"] = {"revision": base, "commit": None, "tree": base_tree}
+    report["candidate"] = {"revision": args.candidate or "working tree", "tree": candidate_tree}
+    # Keep a recoverable report before looking up frozen inputs or starting any builds.
+    write_report(run / "report.json", report | {"interrupted": True})
+
     frozen_tree = workspace.measured(FROZEN_REVISION)
     skip_history = args.skip_history or args.candidate is not None
     report.update(
         branch=workspace.branch(),
-        base={"revision": base, "commit": workspace.revision(base), "tree": base_tree},
-        candidate={"revision": args.candidate or "working tree", "tree": candidate_tree},
         frozen={"commit": FROZEN_REVISION, "tree": frozen_tree},
         history={"skipped": skip_history, "comparisons": []},
     )
+    report["base"]["commit"] = workspace.revision(base)
     report["attempts"] = earlier_attempts(workspace.cache, run, base_tree, candidate_tree)
     kept = report["samples"] = {"compile": [], "warmup": [], "main": [], "remeasure": [], "rerun": [], "confirm": []}
 
@@ -1268,13 +1291,13 @@ def main(argv=None, measure=measurement, workspace=None):
         verdict = gate(args, workspace, measure, run, report, log)
     except KeyboardInterrupt:
         report["interrupted"] = True
-        report_path.write_text(json.dumps(report, indent=1) + "\n")
+        write_report(report_path, report)
         log("interrupted; no record was written")
         return 130
     except (BuildError, GateFailure, HostBusy, subprocess.CalledProcessError, OSError, ValueError) as error:
         verdict = "failed" if isinstance(error, GateFailure) else "unreliable"
         report |= {"verdict": verdict, "exit_code": EXIT_CODES[verdict], "error": str(error)}
-        report_path.write_text(json.dumps(report, indent=1) + "\n")
+        write_report(report_path, report)
         log(f"{verdict}: {error}")
         return EXIT_CODES[verdict]
     report |= {"verdict": verdict, "exit_code": EXIT_CODES[verdict],
@@ -1287,7 +1310,7 @@ def main(argv=None, measure=measurement, workspace=None):
         else:
             path = records.write_record(record, workspace.root)
             report["record"] = str(path.relative_to(workspace.root))
-    report_path.write_text(json.dumps(report, indent=1) + "\n")
+    write_report(report_path, report)
     print(summary(report))
     if report["record"]:
         print(f"record: {report['record']}")
