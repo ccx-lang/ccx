@@ -1272,6 +1272,13 @@ if [ -n "$clang" ]; then
 else
     skip_check clang 'no Clang for the C11 boolean projection; set CCX_TEST_CLANG'
 fi
+
+if [ -n "$clang" ]; then
+    "$ccx" build tools/abi.ccx --emit=host-c -o "$tmp/ccx-abi.h"
+    "$clang" -std=c11 -fsyntax-only -Werror -DCCX_FUZZ_NAMESPACED_ABI -I"$tmp" tests/quality/fuzz.c
+else
+    skip_check clang 'no Clang for the projected fuzz ABI; set CCX_TEST_CLANG'
+fi
 "$ccx" --emit=exe tests/language/nullptr.ccx -o "$tmp/nullptr"
 "$ccx" --emit=ir tests/language/nullptr.ccx -o "$tmp/nullptr.ir"
 grep -Fq 'load volatile ptr' "$tmp/nullptr.ir"

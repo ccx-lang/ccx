@@ -34,10 +34,13 @@ def prepare(directory):
     shutil.copyfile(ROOT / "Makefile", directory / "Makefile")
     (directory / "tools").mkdir()
     (directory / "src").mkdir()
+    shutil.copyfile(FIXTURES / "consumer-local.ccx", directory / "src/consumer-local.ccx")
     for name, (module, fixture) in MODULES.items():
         shutil.copyfile(FIXTURES / f"{fixture}.ccx", directory / f"src/{name}.ccx")
         included = {"target": MODULES, "ir": ("ir", "parse")}.get(name, (name,))
         sources = "".join(f"module {MODULES[stem][0]} src/{stem}.ccx\n" for stem in included)
+        if name == "target":
+            sources += f"module-part {module} src/consumer-local.ccx\n"
         (directory / f"tools/{name}.ccx").write_text(f"target {TARGET}\n{sources}entry {module}\n")
         if name == "target":
             (directory / "native.ccx").write_text(f"target {TARGET}\n{sources}"
@@ -144,6 +147,17 @@ def check_unsupported(compiler, directory):
     diagnostic = run(command, directory, expected=1)
     line = original.count("\n") + 3
     if f"src/c.ccx:{line}:22: reserved host C name prefix: __ccx_c_name_reserved" not in diagnostic:
+        raise AssertionError(diagnostic)
+    (directory / "reserved-import.ccx").write_text(f"module {ENTRY}reserved;\n"
+                                                   f"import {ENTRY}extra as extra;\n"
+                                                   'extern "C" int __ccx_c_user(void) { return 0; }\n')
+    (directory / "reserved-import.build").write_text(f"target {TARGET}\n"
+                                                    f"module {ENTRY}extra src/parse.ccx\n"
+                                                    f"module {ENTRY}reserved reserved-import.ccx\n"
+                                                    f"entry {ENTRY}reserved\n")
+    diagnostic = run([compiler, "build", "reserved-import.build", "--emit=host-c",
+                      "-o", "reserved-import.c"], directory, expected=1)
+    if "reserved-import.ccx:3:16: reserved host C name prefix: __ccx_c_user" not in diagnostic:
         raise AssertionError(diagnostic)
     (directory / "long-name.ccx").write_text(f"module {ENTRY}limit;\nint {'a' * 80}(void) {{ return 0; }}\n")
     diagnostic = run([compiler, f"--target-file={TARGET}", "--emit=ir", "long-name.ccx",

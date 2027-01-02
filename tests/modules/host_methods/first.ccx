@@ -34,6 +34,10 @@ int add(int value)
     return value ? value + step[1] - bias + state.extra : 0;
 }
 
+typedef int ExtraCount;
+enum { EXTRA_COUNT = 2 };
+static const ExtraCount extra_counts[EXTRA_COUNT] = {0, 1};
+
 export struct Counter { int value; struct State state; };
 
 struct Hidden { int value; };
@@ -47,7 +51,7 @@ impl Counter {
     int get(void) const
     {
         const struct Hidden value = {self->value};
-        return clamp(add(value.read(0)));
+        return clamp(add(value.read(extra_counts[0])));
     }
 
     struct Counter next(int increment) const
